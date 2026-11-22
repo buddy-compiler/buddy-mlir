@@ -139,6 +139,7 @@ void registerConvertStridedMemrefCopyToLinalgPass();
 void registerLegalizeShmemOutliningPass();
 void registerMatMulTransposeBVecPass();
 void registerMatMulTransposeBVecDecodePass();
+void registerFuseMatMulTransposeBPass();
 void registerLegalizeShmemOutliningPass();
 void registerVIRSchedulePass();
 void registerVIRToVectorPass();
@@ -148,6 +149,8 @@ void registerMatMulVectorizationBLISPass();
 void registerSimplifyTosaReshapePass();
 void registerSiLUFusionPass();
 void registerVectorExpApproximationPass();
+void registerFuseAttentionSoftmaxPass();
+void registerLowerVectorSoftmaxErfPass();
 void registerPrefillElementwiseFusionPass();
 void registerSimplifyTosaMatmulScalarPass();
 void registerElideMaskedTileCopiesPass();
@@ -242,6 +245,7 @@ int main(int argc, char **argv) {
   mlir::buddy::registerStaticizeMemRefLayoutPass();
   mlir::buddy::registerMatMulTransposeBVecPass();
   mlir::buddy::registerMatMulTransposeBVecDecodePass();
+  mlir::buddy::registerFuseMatMulTransposeBPass();
   mlir::buddy::registerVIRSchedulePass();
   mlir::buddy::registerVIRToVectorPass();
   mlir::buddy::registerLinalgToVIRPass();
@@ -262,6 +266,8 @@ int main(int argc, char **argv) {
   mlir::buddy::registerConvertTraceToLLVMPass();
   mlir::buddy::registerSiLUFusionPass();
   mlir::buddy::registerVectorExpApproximationPass();
+  mlir::buddy::registerFuseAttentionSoftmaxPass();
+  mlir::buddy::registerLowerVectorSoftmaxErfPass();
   mlir::buddy::registerPrefillElementwiseFusionPass();
   // Register gpu passes
   mlir::buddy::registerConvertMemcpyToGPUPass();
