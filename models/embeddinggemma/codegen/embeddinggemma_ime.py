@@ -13,7 +13,6 @@ runner ABI is unchanged. Encoder RMSNorm reuses the existing F32 RVV body.
 
 import math
 from collections import Counter
-from types import SimpleNamespace
 
 import numpy
 import torch
@@ -27,6 +26,7 @@ from buddy.compiler.graph.operation import (
     ViewOp,
 )
 from buddy.compiler.graph.transform import k3_w4 as k3
+from buddy.compiler.graph.transform.rmsnorm import emit_rmsnorm
 from buddy_mlir import ir
 from buddy_mlir.dialects import arith, bufferization, cf, func, memref, scf
 from buddy_mlir.dialects import math as mlir_math
@@ -565,14 +565,15 @@ def _rms_kernel(ty, spec):
         destination = memref.CastOp(
             k3._memref([spec["m"], spec["k"]], ty.f32), out
         ).result
-        # Map the shared helper's x and effective-weight argument positions.
-        args = SimpleNamespace(
-            args=[x, None, None, None, weight], idx=fn.idx, const=fn.const
+        emit_rmsnorm(
+            x,
+            weight,
+            rows=spec["m"],
+            width=spec["k"],
+            epsilon=spec["norm_eps"],
+            vector_size=32,
+            output=destination,
         )
-        value = k3._moe_norm(args, ty, spec)
-        allocation = value.owner
-        value.replace_all_uses_with(destination)
-        allocation.erase()
         func.ReturnOp([])
 
 

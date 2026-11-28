@@ -91,6 +91,7 @@ from ..operation import (
 )
 from ..operation import AddOp as _AddOp
 from ..type import TensorDType
+from .rmsnorm import emit_rmsnorm
 
 # The version of the packed weight layout below (pack_tiles, pack_ime). Bump
 # it whenever the bytes of the packed weights change: import_model.py records
@@ -1762,39 +1763,14 @@ def _moe_norm(fn, ty, spec):
     eps = spec.get("norm_eps")
     if eps is None:
         return None
-    m, k = spec["m"], spec["k"]
-    x, nw = fn.args[0], fn.args[4]
-    vg = _vec(G, ty.f32)
-    f0 = fn.const(ty.f32, 0.0)
-    xn = _alloc(_memref([m, k], ty.f32))
-    if m == 1:
-        rl = scf.ForOp(fn.idx(0), fn.idx(1), fn.idx(1))
-        body, r = rl.body, rl.induction_variable
-    else:
-        body, (r,) = _parallel(fn, [fn.idx(m)])
-    with ir.InsertionPoint(body):
-        ss = scf.ForOp(
-            fn.idx(0), fn.idx(k // G), fn.idx(1), [fn.const(vg, 0.0)]
-        )
-        with ir.InsertionPoint(ss.body):
-            xv = _read(vg, x, [r, _muli(ss.induction_variable, fn.idx(G))], f0)
-            scf.YieldOp([_fma(xv, xv, ss.inner_iter_args[0])])
-        total = _reduce(ty.f32, "add", ss.results[0], reassoc=True)
-        mean = _divf(total, fn.const(ty.f32, float(k)))
-        rinv = math.RsqrtOp(_addf(mean, fn.const(ty.f32, eps))).result
-        rinv = _bcast(vg, rinv)
-        gl = scf.ForOp(fn.idx(0), fn.idx(k // G), fn.idx(1))
-        with ir.InsertionPoint(gl.body):
-            kc = _muli(gl.induction_variable, fn.idx(G))
-            xv = _read(vg, x, [r, kc], f0)
-            xv = _mulf(_mulf(xv, rinv), _read(vg, nw, [kc], f0))
-            vector.StoreOp(xv, xn, [r, kc])
-            scf.YieldOp([])
-        if m == 1:
-            scf.YieldOp([])
-        else:
-            scf.ReduceOp([], 0)
-    return xn
+    return emit_rmsnorm(
+        fn.args[0],
+        fn.args[4],
+        rows=spec["m"],
+        width=spec["k"],
+        epsilon=eps,
+        vector_size=G,
+    )
 
 
 def _moe_route(fn, ty, spec, x, wr, idx, wts):
