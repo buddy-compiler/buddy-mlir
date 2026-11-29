@@ -72,6 +72,7 @@ void registerLowerBuckyballPass();
 void registerBatchMatMulOptimizePass();
 void registerMatMulOptimizePass();
 void registerMatMulParallelVectorizationPass();
+void registerMatMulToCBlasPass();
 void registerMatMulVectorizationPass();
 void registerMatMulVectorizationDecodePass();
 void registerMatMulVectorizationDecodePackedPass();
@@ -148,6 +149,7 @@ void mlir::buddy::registerAllPasses() {
   mlir::buddy::registerBatchMatMulOptimizePass();
   mlir::buddy::registerMatMulOptimizePass();
   mlir::buddy::registerMatMulParallelVectorizationPass();
+  mlir::buddy::registerMatMulToCBlasPass();
   mlir::buddy::registerMatMulVectorizationPass();
   mlir::buddy::registerMatMulVectorizationDecodePass();
   mlir::buddy::registerMatMulVectorizationDecodePackedPass();
