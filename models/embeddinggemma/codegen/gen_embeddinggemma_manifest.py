@@ -48,8 +48,15 @@ def gen_manifest(
 ) -> str:
     model_family = spec["model_family"]
     variant = spec.get("variant", "f32")
+    weight_layout = {"f32": "f32_v1", "fp16_comp3": "fp16_comp3_v1"}.get(
+        variant
+    )
+    if weight_layout is None:
+        raise ValueError(f"Unsupported EmbeddingGemma variant: {variant}")
     model_id = spec.get("model_id", f"{model_family}_{variant}")
     params_size = int(spec["params_size"])
+    if params_size < 1:
+        raise ValueError("params_size must be positive")
     max_seq_len = int(spec["max_seq_len"])
     batch_size = int(spec.get("batch_size", 1))
     if min(batch_size, max_seq_len) < 1:
@@ -65,6 +72,8 @@ def gen_manifest(
     p(f"rhal.module @{model_family} attributes {{")
     p(f'    version = "{version}",')
     p(f'    model_name = "{model_id}",')
+    p(f'    params_size = "{params_size}",')
+    p(f'    weight_layout = "{weight_layout}",')
     p(f'    vocab_uri = "file:{tokenizer_file}",')
     p(f'    max_seq_len = "{max_seq_len}",')
     p(f'    batch_size = "{batch_size}",')
