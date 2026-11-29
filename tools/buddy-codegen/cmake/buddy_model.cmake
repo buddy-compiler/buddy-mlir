@@ -209,12 +209,11 @@ endfunction()
 #                                           by the importer
 #   [LOWER_SCRIPT <path>]                   single_forward: lowers subgraph0.mlir
 #                                           to subgraph0.o (lower_to_obj.sh
-#                                           arguments, PYTHON in the
+#                                           arguments, PYTHON and
+#                                           BUDDY_MODEL_SPEC in the
 #                                           environment) instead of the
 #                                           default pipeline
 #   [LOWER_EXTRA_DEPS <file>...]            extra files read by LOWER_SCRIPT
-#   [LOWER_LINKER <path>]                   linker exported to LOWER_SCRIPT as
-#                                           BUDDY_MODEL_OBJECT_LINKER
 #   [MANIFEST_SCRIPT <path>]                custom RHAL manifest generator
 #   [LOCAL_MODEL_ENV <name>]                env var used for LOCAL_MODEL in importer
 #   [MODEL_SO_NAME <name>]                  output model shared library basename
@@ -387,7 +386,7 @@ function(buddy_add_model)
   cmake_parse_arguments(
     MDL                                      # prefix
     ""                                       # flags
-    "NAME;SPEC;RUNNER_SRC;RUNNER_PLUGIN_SRC;RUNNER_HDR;MODEL_PLUGIN_SRC;MODEL_PLUGIN_LIBRARY;HF_CONFIG;LOCAL_MODEL;BUILD_DIR;MLIR_DIR;NUM_THREADS;LLC_ATTRS;COMPILE_JOBS;TIERED_KV_CACHE;MODEL_KIND;IMPORT_SCRIPT;LOWER_SCRIPT;MANIFEST_SCRIPT;LOCAL_MODEL_ENV;MODEL_SO_NAME;TEMPLATE_PARTITION_CAPABLE;LOWER_LINKER"
+    "NAME;SPEC;RUNNER_SRC;RUNNER_PLUGIN_SRC;RUNNER_HDR;MODEL_PLUGIN_SRC;MODEL_PLUGIN_LIBRARY;HF_CONFIG;LOCAL_MODEL;BUILD_DIR;MLIR_DIR;NUM_THREADS;LLC_ATTRS;COMPILE_JOBS;TIERED_KV_CACHE;MODEL_KIND;IMPORT_SCRIPT;LOWER_SCRIPT;MANIFEST_SCRIPT;LOCAL_MODEL_ENV;MODEL_SO_NAME;TEMPLATE_PARTITION_CAPABLE"
     "EXTRA_SRCS;TIERED_CACHE_SIZES;ASSET_FILES;RUNTIME_LINK_LIBS;IMPORT_EXTRA_DEPS;IMPORT_EXTRA_BYPRODUCTS;LOWER_EXTRA_DEPS" # multi-value
     ${ARGN}
   )
@@ -1177,16 +1176,11 @@ function(buddy_add_model)
         LLC_ATTRS ${MDL_LLC_ATTRS_LIST}
       )
     elseif(MDL_LOWER_SCRIPT)
-      set(_MDL_LOWER_ENV)
-      if(MDL_LOWER_LINKER)
-        list(APPEND _MDL_LOWER_ENV
-          "BUDDY_MODEL_OBJECT_LINKER=${MDL_LOWER_LINKER}")
-      endif()
       add_custom_command(
         OUTPUT "${BIN}/subgraph0.o"
         COMMAND ${CMAKE_COMMAND} -E env
                 "PYTHON=${Python3_EXECUTABLE}"
-                ${_MDL_LOWER_ENV}
+                "BUDDY_MODEL_SPEC=${MDL_SPEC}"
                 bash "${MDL_LOWER_SCRIPT}"
                 "${BUDDY_BINARY_DIR}/buddy-opt" "${LLVM_TOOLS_BINARY_DIR}"
                 "${BIN}/subgraph0.mlir" "${BIN}/subgraph0.o"

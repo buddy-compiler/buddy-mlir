@@ -6,6 +6,7 @@
 # As in the other BLIS model pipelines, omit affine-loop-fusion: combining it
 # with the BLIS rewrite produces non-finite embeddings for this graph.
 # Usage: lower_to_obj.sh <buddy-opt> <llvm-bin-dir> <in.mlir> <out.o> [threads] [llc-attrs...]
+# Environment: PYTHON and BUDDY_MODEL_SPEC are supplied by buddy_add_model.
 set -euo pipefail
 BUDDY_OPT="$1"; LLVM_BIN="$2"; IN="$3"; OUT="$4"
 THREADS="${5:-1}"
@@ -14,17 +15,35 @@ if [[ $# -gt 0 ]]; then
   shift
 fi
 LLC_ATTRS=("$@")
+CODEGEN="$(dirname "$0")/../../../tools/buddy-codegen"
+: "${BUDDY_MODEL_SPEC:?buddy_add_model must supply BUDDY_MODEL_SPEC}"
+VARIANT="$("${PYTHON:-python3}" -c 'import json, sys; print(json.load(open(sys.argv[1])).get("variant", "f32"))' "$BUDDY_MODEL_SPEC")"
 MATH_TRANSFORMS="$(dirname "$0")/tanh-approx.mlir"
 KERNELS="$(dirname "$IN")/embeddinggemma_ime.mlir"
-GRAPH_OUT="$OUT"
 SOFTMAX_TRANSFORM=()
-if [[ -f "$KERNELS" ]]; then
+A100_LLC_ATTRS=()
+if [[ "$VARIANT" == fp16_comp3 ]]; then
+  if [[ ! -s "$KERNELS" ]]; then
+    echo "lower_to_obj.sh: fp16_comp3 requires $KERNELS" >&2
+    exit 1
+  fi
   SOFTMAX_TRANSFORM=(-transform-interpreter=entry-point=__vectorize_softmax_exp)
-  : "${BUDDY_MODEL_OBJECT_LINKER:?buddy_add_model must supply LOWER_LINKER}"
-  TMP="$(mktemp -d)"
-  trap 'rm -rf "$TMP"' EXIT
-  GRAPH_OUT="$TMP/graph.o"
+  A100="$("${PYTHON:-python3}" -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from compile_pipeline import a100_llc_args
+try:
+    print("\n".join(a100_llc_args(sys.argv[2:])))
+except ValueError as e:
+    sys.exit(f"lower_to_obj.sh: {e}")
+' "$CODEGEN" "${LLC_ATTRS[@]}")"
+  mapfile -t A100_LLC_ATTRS <<< "$A100"
+elif [[ "$VARIANT" != f32 ]]; then
+  echo "lower_to_obj.sh: unsupported variant $VARIANT" >&2
+  exit 1
 fi
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
 
 TOSA="builtin.module(func.func(tosa-to-linalg-named, tosa-to-linalg, tosa-to-tensor, tosa-to-arith))"
 
@@ -54,21 +73,24 @@ TOSA="builtin.module(func.func(tosa-to-linalg-named, tosa-to-linalg, tosa-to-ten
       -convert-openmp-to-llvm -convert-arith-to-llvm -convert-math-to-llvm \
       -convert-math-to-libm -convert-ub-to-llvm -convert-func-to-llvm \
       -reconcile-unrealized-casts \
-  | "$LLVM_BIN/mlir-translate" -mlir-to-llvmir \
-  | "$LLVM_BIN/llvm-as" \
-  | "$LLVM_BIN/llc" "${LLC_ATTRS[@]}" \
-      -filetype=obj -relocation-model=pic -O3 -o "$GRAPH_OUT"
+  | "$LLVM_BIN/mlir-translate" -mlir-to-llvmir -o "$TMP/subgraph.ll"
 
-if [[ -f "$KERNELS" ]]; then
-  # Reuse the existing IME pipeline and A100/VLEN validation, with the same
-  # compile-time thread count as the F32 graph.
-  CODEGEN="$(dirname "$0")/../../../tools/buddy-codegen"
-  "${PYTHON:-python3}" -c '
+if [[ "$VARIANT" == f32 ]]; then
+  "$LLVM_BIN/llvm-as" "$TMP/subgraph.ll" -o - \
+    | "$LLVM_BIN/llc" "${LLC_ATTRS[@]}" \
+        -filetype=obj -relocation-model=pic -O3 -o "$OUT"
+  exit 0
+fi
+
+# Reuse the shared IME pipeline up to LLVM IR, then compile one linked module.
+"${PYTHON:-python3}" -c '
 import shlex, sys
 sys.path.insert(0, sys.argv[1])
 from compile_pipeline import build_stages, run_pipeline
 stages = build_stages("kernels_ime", int(sys.argv[6]), shlex.join(sys.argv[7:]))
-run_pipeline(stages, sys.argv[4], sys.argv[5], sys.argv[2], sys.argv[3])
-' "$CODEGEN" "$BUDDY_OPT" "$LLVM_BIN" "$KERNELS" "$TMP/kernels.o" "$THREADS" "${LLC_ATTRS[@]}"
-  "$BUDDY_MODEL_OBJECT_LINKER" -r "$GRAPH_OUT" "$TMP/kernels.o" -o "$OUT"
-fi
+stop = next(i for i, (tool, _) in enumerate(stages) if tool == "llvm-as")
+run_pipeline(stages[:stop], sys.argv[4], sys.argv[5], sys.argv[2], sys.argv[3])
+' "$CODEGEN" "$BUDDY_OPT" "$LLVM_BIN" "$KERNELS" "$TMP/kernels.ll" "$THREADS" "${LLC_ATTRS[@]}"
+"$LLVM_BIN/llvm-link" "$TMP/subgraph.ll" "$TMP/kernels.ll" -o "$TMP/all.bc"
+"$LLVM_BIN/llc" "${LLC_ATTRS[@]}" "${A100_LLC_ATTRS[@]}" \
+    -filetype=obj -relocation-model=pic -O3 -o "$OUT" "$TMP/all.bc"
