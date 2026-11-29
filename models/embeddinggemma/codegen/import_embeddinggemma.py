@@ -245,14 +245,16 @@ with open(os.path.join(a.output_dir, "subgraph0.mlir"), "w") as module_file:
 with open(os.path.join(a.output_dir, "forward.mlir"), "w") as module_file:
     print(forward_module, file=module_file)
 
-all_param = numpy.concatenate(
-    [param.detach().cpu().numpy().reshape([-1]) for param in params]
-).astype(numpy.float32, copy=False)
-if all_param.size != int(spec["params_size"]):
+param_count = sum(param.numel() for param in params)
+if param_count != int(spec["params_size"]):
     raise ValueError("Exported parameter count differs from the model spec")
-all_param.tofile(os.path.join(a.output_dir, "arg0.data"))
+with open(os.path.join(a.output_dir, "arg0.data"), "wb") as weight_file:
+    for param in params:
+        param.detach().cpu().numpy().reshape([-1]).astype(
+            numpy.float32, copy=False
+        ).tofile(weight_file)
 
 print(
     f"[import-embeddinggemma] Wrote forward.mlir, subgraph0.mlir, "
-    f"arg0.data ({all_param.size} f32 elems) to {a.output_dir}"
+    f"arg0.data ({param_count} f32 elems) to {a.output_dir}"
 )
