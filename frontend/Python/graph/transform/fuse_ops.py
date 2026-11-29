@@ -347,6 +347,7 @@ def gqa_attention_fusion(graph: Graph):
     """
     new_op_group = []
     device = DeviceType.CPU
+    explicit_gqa_attention_fusion(graph)
     gqa_attention_fusion_check(graph)
     for op in graph.body:
         if isinstance(op, PlaceholderOp):
@@ -536,3 +537,172 @@ def replace_gqa_attention_with_fused_op(
 
     # Keep both IndexPut ops alive. GQAAttentionFusedOp now uses them as direct
     # parents and deleting either one here can leave dangling parent names.
+
+
+def explicit_gqa_attention_fusion(graph: Graph):
+    """Fuse decomposed FP16 decode attention before MLIR export.
+
+    Recognize QK + additive mask -> FP32 stable softmax -> FP16 PV, with
+    grouped KV expansion. Q is already scaled; keep that multiply (and its
+    FP16 rounding) outside the fused operation. Shapes are derived from the
+    graph, not a model/template. Return the number of fused regions.
+    """
+    from ..operation import (
+        AmaxOp,
+        BatchMatmulOp,
+        ConvertElementTypeOp,
+        DivOp,
+        ExpOp,
+        SubOp,
+        SumDimOp,
+    )
+    from ..type import TensorDType
+
+    class NoMatch(Exception):
+        pass
+
+    def require(condition):
+        if not condition:
+            raise NoMatch
+
+    def shape(node):
+        return tuple(node.tensor_meta.get("shape", ()))
+
+    def dtype(node):
+        return node.tensor_meta.get("dtype")
+
+    count = 0
+    for root in list(graph.body):
+        if not isinstance(root, ViewOp) or len(shape(root)) != 4:
+            continue
+        absorbed = set()
+
+        def get(name, cls, absorbed=absorbed):
+            node = graph.node_table.get(str(name))
+            require(isinstance(node, cls))
+            absorbed.add(node)
+            return node
+
+        def flattened(name):
+            view = get(name, ViewOp)
+            expand = get(view.args[0], ExpandOp)
+            source = graph.node_table[str(expand.args[0])]
+            dims = shape(source)
+            require(len(dims) == 4 and shape(expand) == dims)
+            require(shape(view) == (dims[0] * dims[1], dims[2], dims[3]))
+            return source
+
+        def unrepeated(node, target):
+            view = get(node.name, ViewOp)
+            clone = get(view.args[0], CloneOp)
+            expand = get(clone.args[0], ExpandOp)
+            unsqueeze = get(expand.args[0], UnsqueezeOp)
+            require(unsqueeze.args[1] == 2)
+            source = graph.node_table[str(unsqueeze.args[0])]
+            dims = shape(source)
+            require(len(dims) == 4 and dims[0] == target[0])
+            require(dims[1] > 0 and target[1] % dims[1] == 0)
+            require(dims[2:] == target[2:] and shape(view) == target)
+            require(shape(unsqueeze) == (dims[0], dims[1], 1, *dims[2:]))
+            require(
+                shape(expand)
+                == (dims[0], dims[1], target[1] // dims[1], *dims[2:])
+            )
+            require(shape(clone) == shape(expand))
+            require(dtype(source) == TensorDType.Float16)
+            return source
+
+        try:
+            batch, heads, rows, dim = shape(root)
+            require(
+                rows == 1
+                and dim % 16 == 0
+                and dtype(root) == TensorDType.Float16
+            )
+            pv = get(root.args[0], BatchMatmulOp)
+            require(shape(pv) == (batch * heads, rows, dim))
+            probs = flattened(pv.args[0])
+            cast_back = get(probs.name, ConvertElementTypeOp)
+            require(dtype(cast_back) == TensorDType.Float16)
+            divide = get(cast_back.args[0], DivOp)
+            exponential = get(divide.args[0], ExpOp)
+            total = get(divide.args[1], SumDimOp)
+            require(total.args == [exponential.name, [-1], True])
+            sub = get(exponential.args[0], SubOp)
+            maximum = get(sub.args[1], AmaxOp)
+            cast_up = get(sub.args[0], ConvertElementTypeOp)
+            require(maximum.args == [cast_up.name, [-1], True])
+            require(dtype(cast_up) == TensorDType.Float32)
+            require(
+                all(
+                    dtype(n) == TensorDType.Float32
+                    for n in [divide, exponential, total, sub, maximum]
+                )
+            )
+            add = get(cast_up.args[0], AddOp)
+            require(len(add.args) == 2 and add.kwargs.get("alpha", 1) == 1)
+            qk_view = get(add.args[0], ViewOp)
+            qk = get(qk_view.args[0], BatchMatmulOp)
+            query = flattened(qk.args[0])
+            transpose = get(flattened(qk.args[1]).name, PermuteOp)
+            require(list(transpose.args[1]) == [0, 1, 3, 2])
+            repeated_k = graph.node_table[str(transpose.args[0])]
+            require(len(shape(repeated_k)) == 4)
+            length = shape(repeated_k)[2]
+            require(length > 0 and length % 16 == 0)
+            target = (batch, heads, length, dim)
+            key = unrepeated(repeated_k, target)
+            value = unrepeated(flattened(pv.args[1]), target)
+            require(shape(key) == shape(value))
+            require(
+                shape(query) == (batch, heads, 1, dim)
+                and dtype(query) == TensorDType.Float16
+            )
+            require(shape(qk) == (batch * heads, 1, length))
+            require(shape(qk_view) == (batch, heads, 1, length))
+            require(
+                shape(add) == shape(qk_view)
+                and dtype(add) == TensorDType.Float16
+            )
+            mask = graph.node_table[str(add.args[1])]
+            require(
+                shape(mask)
+                in ((batch, 1, 1, length), (batch, heads, 1, length))
+            )
+            require(dtype(mask) == TensorDType.Float16)
+        except (NoMatch, KeyError, IndexError):
+            continue
+
+        fused = GQAAttentionFusedOp()
+        fused.name = root.name + "_gqa"
+        source_meta = merge_source_meta(
+            *(n._source_meta for n in graph.body if n in absorbed or n is root)
+        )
+        graph.displace_node(root, fused)
+        for parent in list(fused._parents):
+            producer = graph.node_table[parent]
+            producer._children[:] = [
+                n for n in producer._children if n != fused.name
+            ]
+        fused._arguments = [query.name, key.name, value.name]
+        fused._args_index = [0, 0, 0]
+        fused._keyword_arguments = {
+            "attn_mask": mask.name,
+            "scale": 1.0,
+            "kv_splits": 1,
+        }
+        fused._parents = [query.name, key.name, value.name, mask.name]
+        fused._tensor_meta = {
+            "shape": [shape(root)],
+            "dtype": [TensorDType.Float16],
+        }
+        fused._source_meta = source_meta
+        for name in fused._parents:
+            graph.node_table[name].add_children(fused.name)
+        for node in reversed(list(graph.body)):
+            if node in absorbed and not node._children:
+                graph.delete_node(
+                    node, [graph.node_table[p] for p in node._parents]
+                )
+        count += 1
+    return count

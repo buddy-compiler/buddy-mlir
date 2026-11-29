@@ -147,3 +147,98 @@ def pack_decode_matmul_weights(
         )
 
     return packed_indices
+
+
+def pack_quantized_matmul_weights(graphs, vecsize=64):
+    """Pack shared W8A16 parameters once for all consuming graphs.
+
+    Recognize parameter -> FP16 cast -> per-column scale -> matmul at graph
+    level. Validate every INT8 parameter/consumer in every graph before any
+    mutation. Both phases receive the same packed tensor object. The graph
+    retains logical [K,N] shapes; the lowering carries the explicit panel
+    attribute to the dedicated GEMV/GEMM passes. No wrapper IR is inspected.
+    """
+    import torch
+
+    from ..operation import ConvertElementTypeOp, MulOp
+    from ..type import TensorDType
+
+    if type(vecsize) is not int or vecsize <= 0:
+        raise ValueError("Panel width must be a positive integer")
+    plans = []
+    sources = {}
+    for graph in graphs:
+        if graph._params_ref is None:
+            raise ValueError("Packing requires imported graph parameters")
+        indices = {node.name: i for i, node in enumerate(graph.params)}
+        plan = {}
+        for node in graph.body:
+            if not isinstance(node, MatmulOp):
+                continue
+            mul = graph.node_table.get(str(node.args[1]))
+            if not isinstance(mul, MulOp):
+                continue
+            for cast_name, scale_name in (mul.args, mul.args[::-1]):
+                cast = graph.node_table.get(str(cast_name))
+                if not isinstance(cast, ConvertElementTypeOp):
+                    continue
+                index = indices.get(str(cast.args[0]))
+                if index is None:
+                    continue
+                weight = graph._params_ref[index]
+                if weight.dtype != torch.int8:
+                    continue
+                scale = graph.node_table.get(str(scale_name))
+                placeholder = graph.node_table[str(cast.args[0])]
+                if "packed_panel" in node.kwargs:
+                    raise ValueError("Matmul weight is already packed")
+                if (
+                    weight.dim() != 2
+                    or not weight.is_contiguous()
+                    or cast.tensor_meta["dtype"] != TensorDType.Float16
+                    or not isinstance(scale, PlaceholderOp)
+                    or scale.tensor_meta["dtype"] != TensorDType.Float16
+                    or tuple(scale.tensor_meta["shape"]) != (1, weight.shape[1])
+                    or weight.shape[1] % vecsize
+                    or weight.shape[0] % 128
+                    or set(placeholder._children) != {cast.name}
+                    or set(cast._children) != {mul.name}
+                    or set(mul._children) != {node.name}
+                ):
+                    raise ValueError("Unsupported W8A16 packed weight/consumer")
+                if index in plan:
+                    raise ValueError("Repeated INT8 weight consumer")
+                key = (weight.data_ptr(), tuple(weight.shape))
+                sources[key] = weight
+                plan[index] = (key, node)
+                break
+        expected = {
+            i for i, p in enumerate(graph._params_ref) if p.dtype == torch.int8
+        }
+        if set(plan) != expected or not expected:
+            raise ValueError(
+                "Not every INT8 parameter has a supported matmul consumer"
+            )
+        plans.append(plan)
+    if not plans or any(
+        {v[0] for v in p.values()} != set(sources) for p in plans
+    ):
+        raise ValueError("Graphs do not share the same INT8 weight set")
+
+    packed = {}
+    for key, weight in sources.items():
+        k, n = weight.shape
+        data = (
+            weight.detach()
+            .reshape(k, n // vecsize, vecsize)
+            .permute(1, 0, 2)
+            .contiguous()
+        )
+        if not torch.equal(data.permute(1, 0, 2).reshape(k, n), weight):
+            raise RuntimeError("Packed weight round-trip failed")
+        packed[key] = data.reshape(k, n)
+    for graph, plan in zip(graphs, plans):
+        for index, (key, node) in plan.items():
+            graph._params_ref[index] = packed[key]
+            node.kwargs["packed_panel"] = vecsize
+    return [sorted(plan) for plan in plans]
