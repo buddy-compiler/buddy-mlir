@@ -12,6 +12,13 @@ implement audio input processing or waveform synthesis. The current runner
 supports one prompt and greedy decoding, with static shape limits from the
 selected spec.
 
+The C++ tokenizer reads the checkpoint's BPE merge ranks, but its
+word/space/punctuation pre-segmentation is an approximation. Exact token-ID
+parity with the official tokenizer is not established, particularly for
+Unicode punctuation, contractions and whitespace. The performance and
+packing-equivalence checks use the same tokenizer on both sides; they
+do not establish official-model quality parity.
+
 Use the exact Kimi-Audio-7B-Instruct snapshot identified above. Before reusing
 a local download, check its model configuration and checkpoint tensor names;
 a similarly named DeepSeek, Qwen, or other model is not interchangeable.
