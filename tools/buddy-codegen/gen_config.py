@@ -764,6 +764,13 @@ def derive_fp16_optimizations(spec: dict, variant: str) -> dict:
                 "A100 Prefill packing only supports 32-column panels"
             )
         prefill_shapes = list(prefill_widths)
+    preserve_subnormals = spec.get("ime_prefill_preserve_subnormals", False)
+    if type(preserve_subnormals) is not bool:
+        raise ValueError("ime_prefill_preserve_subnormals must be a boolean")
+    if preserve_subnormals and not prefill_shapes:
+        raise ValueError(
+            "ime_prefill_preserve_subnormals requires selected Prefill GEMM shapes"
+        )
     kernel = spec.get("ime_decode_kernel", "gemv" if has_packing else "generic")
     vlen = spec.get("prefill_rvv_vlen_bits", 0)
     width = spec.get("prefill_rvv_vector_size", 0)
@@ -822,6 +829,8 @@ def derive_fp16_optimizations(spec: dict, variant: str) -> dict:
         }
     if prefill_widths is not None:
         result["prefill"]["ime_widths"] = prefill_widths
+    if preserve_subnormals:
+        result["prefill"]["ime_preserve_subnormals"] = True
     return result
 
 

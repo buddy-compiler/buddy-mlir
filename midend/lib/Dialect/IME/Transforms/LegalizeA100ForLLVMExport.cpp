@@ -286,6 +286,9 @@ struct IMEPackBF16Lowering : public ConvertOpToLLVMPattern<PackBF16Op> {
         getF16Pointer(rewriter, loc, op.getPacked(), zero),
         getF16Pointer(rewriter, loc, op.getSource(), offset), rowBytes,
         colBytes, blocks};
+    bool scaled = static_cast<bool>(op.getScale());
+    if (scaled)
+      operands.push_back(op.getScale());
     std::string assembly = "mv t1, $1\n\tmv t2, $0\n\tmv t3, $4\n\t"
                            "slli t0, $2, 3\n\t"
                            "li t4, 2\n\tbne $3, t4, 3f\n\t"
@@ -294,24 +297,32 @@ struct IMEPackBF16Lowering : public ConvertOpToLLVMPattern<PackBF16Op> {
     for (int reg = 8; reg < 16; ++reg)
       assembly +=
           "vle16.v v" + std::to_string(reg) + ", (t5)\n\tadd t5, t5, $2\n\t";
+    if (scaled)
+      for (int reg = 8; reg < 16; ++reg) {
+        std::string vector = "v" + std::to_string(reg);
+        assembly += "vfmul.vf " + vector + ", " + vector + ", $5\n\t";
+      }
     assembly += "vsseg8e16.v v8, (t2)\n\t"
                 "add t1, t1, t0\n\taddi t2, t2, 512\n\t"
                 "addi t3, t3, -1\n\tbnez t3, 1b\n\tj 5f\n\t"
                 // Non-unit column strides retain the same packed layout.
                 "3:\n\tvsetivli zero, 8, e16, m1, ta, ma\n\t"
                 "mv t5, t1\n\tmv t6, t2\n\tli t4, 32\n\t"
-                "4:\n\tvlse16.v v8, (t5), $2\n\tvse16.v v8, (t6)\n\t"
+                "4:\n\tvlse16.v v8, (t5), $2\n\t";
+    if (scaled)
+      assembly += "vfmul.vf v8, v8, $5\n\t";
+    assembly += "vse16.v v8, (t6)\n\t"
                 "add t5, t5, $3\n\taddi t6, t6, 16\n\t"
                 "addi t4, t4, -1\n\tbnez t4, 4b\n\t"
                 "add t1, t1, t0\n\taddi t2, t2, 512\n\t"
                 "addi t3, t3, -1\n\tbnez t3, 3b\n\t5:";
+    std::string constraints = scaled ? "r,r,r,r,r,f," : "r,r,r,r,r,";
+    constraints += "~{t0},~{t1},~{t2},~{t3},~{t4},~{t5},~{t6},"
+                   "~{v8},~{v9},~{v10},~{v11},~{v12},~{v13},~{v14},~{v15},"
+                   "~{vl},~{vtype},~{memory}";
     LLVM::InlineAsmOp::create(
-        rewriter, loc, Type{}, operands, assembly,
-        "r,r,r,r,r,~{t0},~{t1},~{t2},~{t3},~{t4},~{t5},~{t6},"
-        "~{v8},~{v9},~{v10},~{v11},~{v12},~{v13},~{v14},~{v15},"
-        "~{vl},~{vtype},~{memory}",
-        true, false, LLVM::TailCallKind::None, false, LLVM::AsmDialectAttr{},
-        ArrayAttr{});
+        rewriter, loc, Type{}, operands, assembly, constraints, true, false,
+        LLVM::TailCallKind::None, false, LLVM::AsmDialectAttr{}, ArrayAttr{});
     rewriter.eraseOp(op);
     return success();
   }
@@ -349,17 +360,26 @@ struct IMEGemmF16Lowering : public ConvertOpToLLVMPattern<GemmF16Op> {
         getF16Pointer(rewriter, loc, op.getVd(), cOffset),
         arith::ConstantIntOp::create(rewriter, loc, k / 8, 64),
         arith::ConstantIntOp::create(rewriter, loc, n * 2, 64)};
+    bool scaled = static_cast<bool>(op.getInverseScale());
+    if (scaled)
+      operands.push_back(op.getInverseScale());
     std::string assembly =
         "mv t1, $0\n\tmv t2, $1\n\tmv t3, $2\n\tmv t4, $3\n\t"
         "vsetvli t0, zero, e32, m2, ta, ma\n\t"
         "vid.v v4\n\tvsrl.vi v4, v4, 3\n\tvmul.vx v4, v4, $4\n\t"
         "vid.v v6\n\tvand.vi v6, v6, 7\n\tvsll.vi v6, v6, 1\n\t"
-        "vadd.vv v4, v4, v6\n\t"
-        "vsetvli t0, zero, e16, m1, ta, ma\n\t";
-    for (int panel = 0; panel < 4; ++panel) {
-      assembly += "addi t0, t3, " + std::to_string(panel * 16) +
-                  "\n\tvluxei32.v v6, (t0), v4\n\tvfwcvt.f.f.v v" +
-                  std::to_string(16 + panel * 2) + ", v6\n\t";
+        "vadd.vv v4, v4, v6\n\t";
+    if (scaled) {
+      assembly += "vmv.v.i v16, 0\n\tvmv.v.i v18, 0\n\t"
+                  "vmv.v.i v20, 0\n\tvmv.v.i v22, 0\n\t"
+                  "vsetvli t0, zero, e16, m1, ta, ma\n\t";
+    } else {
+      assembly += "vsetvli t0, zero, e16, m1, ta, ma\n\t";
+      for (int panel = 0; panel < 4; ++panel) {
+        assembly += "addi t0, t3, " + std::to_string(panel * 16) +
+                    "\n\tvluxei32.v v6, (t0), v4\n\tvfwcvt.f.f.v v" +
+                    std::to_string(16 + panel * 2) + ", v6\n\t";
+      }
     }
     assembly += "1:\n\tvle16.v v2, (t1)\n\tmv t6, t2\n\t";
     for (int panel = 0; panel < 4; ++panel) {
@@ -372,19 +392,33 @@ struct IMEGemmF16Lowering : public ConvertOpToLLVMPattern<GemmF16Op> {
                 ".word 0x9ee14b2b # smt.vfwmadot v22, v2, v14\n\t"
                 "addi t1, t1, 128\n\taddi t2, t2, 512\n\t"
                 "addi t4, t4, -1\n\tbnez t4, 1b\n\t";
-    for (int panel = 0; panel < 4; ++panel) {
-      assembly += "addi t0, t3, " + std::to_string(panel * 16) +
-                  "\n\tvfncvt.f.f.w v6, v" + std::to_string(16 + panel * 2) +
-                  "\n\tvsuxei32.v v6, (t0), v4\n\t";
+    if (scaled) {
+      // The K loop is done, so its operand registers hold the widened C
+      // panels. Restore all four products with one vector-state change.
+      for (int panel = 0; panel < 4; ++panel)
+        assembly += "addi t0, t3, " + std::to_string(panel * 16) +
+                    "\n\tvluxei32.v v6, (t0), v4\n\tvfwcvt.f.f.v v" +
+                    std::to_string(8 + 2 * panel) + ", v6\n\t";
+      assembly += "vsetvli t6, zero, e32, m2, ta, ma\n\t";
+      for (int panel = 0; panel < 4; ++panel)
+        assembly += "vfmacc.vf v" + std::to_string(8 + 2 * panel) + ", $5, v" +
+                    std::to_string(16 + 2 * panel) + "\n\t";
+      assembly += "vsetvli t6, zero, e16, m1, ta, ma\n\t";
     }
+    for (int panel = 0; panel < 4; ++panel) {
+      std::string acc = "v" + std::to_string((scaled ? 8 : 16) + panel * 2);
+      assembly += "addi t0, t3, " + std::to_string(panel * 16) + "\n\t";
+      assembly += "vfncvt.f.f.w v6, " + acc + "\n\tvsuxei32.v v6, (t0), v4\n\t";
+    }
+    std::string constraints =
+        scaled ? "r,r,r,r,r,f,~{v9},~{v11},~{v13},~{v15}," : "r,r,r,r,r,";
+    constraints += "~{t0},~{t1},~{t2},~{t3},~{t4},~{t6},"
+                   "~{v2},~{v4},~{v5},~{v6},~{v7},~{v8},~{v10},~{v12},~{v14},"
+                   "~{v16},~{v17},~{v18},~{v19},~{v20},~{v21},~{v22},~{v23},"
+                   "~{vl},~{vtype},~{memory}";
     LLVM::InlineAsmOp::create(
-        rewriter, loc, Type{}, operands, assembly,
-        "r,r,r,r,r,~{t0},~{t1},~{t2},~{t3},~{t4},~{t6},"
-        "~{v2},~{v4},~{v5},~{v6},~{v7},~{v8},~{v10},~{v12},~{v14},"
-        "~{v16},~{v17},~{v18},~{v19},~{v20},~{v21},~{v22},~{v23},"
-        "~{vl},~{vtype},~{memory}",
-        true, false, LLVM::TailCallKind::None, false, LLVM::AsmDialectAttr{},
-        ArrayAttr{});
+        rewriter, loc, Type{}, operands, assembly, constraints, true, false,
+        LLVM::TailCallKind::None, false, LLVM::AsmDialectAttr{}, ArrayAttr{});
     rewriter.eraseOp(op);
     return success();
   }
