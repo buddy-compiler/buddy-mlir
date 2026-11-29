@@ -1330,6 +1330,11 @@ def matmul_op(
         ],
         cast="cast_signed",
     )
+    known_b = getattr(node, "_ime_prefill_b_exponents", None)
+    if known_b is not None and known_b[0] == str(node.args[1]):
+        op.operation.attributes["ime.prefill_b_exponents"] = (
+            ir.DenseI8ArrayAttr.get(known_b[1])
+        )
     linalg.fill_builtin_region(op.operation)
     return op
 
