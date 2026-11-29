@@ -18,16 +18,27 @@ LLC_ATTRS=("$@")
 CODEGEN="$(dirname "$0")/../../../tools/buddy-codegen"
 : "${BUDDY_MODEL_SPEC:?buddy_add_model must supply BUDDY_MODEL_SPEC}"
 VARIANT="$("${PYTHON:-python3}" -c 'import json, sys; print(json.load(open(sys.argv[1])).get("variant", "f32"))' "$BUDDY_MODEL_SPEC")"
-MATH_TRANSFORMS="$(dirname "$0")/tanh-approx.mlir"
 KERNELS="$(dirname "$IN")/embeddinggemma_ime.mlir"
-SOFTMAX_TRANSFORM=()
+K3_TENSOR_PASSES=()
+K3_BUFFER_PASSES=()
 A100_LLC_ATTRS=()
 if [[ "$VARIANT" == fp16_comp3 ]]; then
   if [[ ! -s "$KERNELS" ]]; then
     echo "lower_to_obj.sh: fp16_comp3 requires $KERNELS" >&2
     exit 1
   fi
-  SOFTMAX_TRANSFORM=(-transform-interpreter=entry-point=__vectorize_softmax_exp)
+  MATH_TRANSFORMS="$(dirname "$0")/tanh-approx.mlir"
+  K3_TENSOR_PASSES=(
+    "-transform-preload-library=transform-library-paths=$MATH_TRANSFORMS"
+    -linalg-inline-scalar-operands
+    -transform-interpreter=entry-point=__flatten_scalar_muls
+  )
+  K3_BUFFER_PASSES=(
+    -transform-interpreter
+    -transform-interpreter=entry-point=__vectorize_softmax_exp
+    -polynomial-approximate-math=ops=tanh
+    -approximate-vector-exp
+  )
   A100="$("${PYTHON:-python3}" -c '
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -52,17 +63,13 @@ TOSA="builtin.module(func.func(tosa-to-linalg-named, tosa-to-linalg, tosa-to-ten
   | "$BUDDY_OPT" \
       -arith-expand -eliminate-empty-tensors -convert-elementwise-to-linalg \
       -linalg-fold-into-elementwise \
-      "-transform-preload-library=transform-library-paths=$MATH_TRANSFORMS" \
-      -linalg-inline-scalar-operands \
-      -transform-interpreter=entry-point=__flatten_scalar_muls \
+      "${K3_TENSOR_PASSES[@]}" \
       -empty-tensor-to-alloc-tensor \
       -one-shot-bufferize=bufferize-function-boundaries \
       -ownership-based-buffer-deallocation \
       -buffer-deallocation-simplification -bufferization-lower-deallocations \
       -matmul-vectorization-blis -batchmatmul-optimize \
-      -transform-interpreter "${SOFTMAX_TRANSFORM[@]}" \
-      -polynomial-approximate-math=ops=tanh \
-      -approximate-vector-exp -cse \
+      "${K3_BUFFER_PASSES[@]}" -cse \
       -convert-linalg-to-affine-loops \
       -affine-parallelize -lower-affine -canonicalize \
       -optimize-allocation-liveness \
