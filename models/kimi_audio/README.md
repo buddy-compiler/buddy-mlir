@@ -139,12 +139,7 @@ Profiling scratch files belong in that build directory, not model sources.
 
 For further K3 work, establish a board baseline before changing SIMD widths,
 register blocking or thread placement. Confirm GQA lowering independently.
-The earlier x86 measurements and limitations are recorded in
-[the x86 performance reference](../../.agents/skills/llm-inference-optimization/references/x86-kimi-w8a16-packed.md).
 
 Shared frontend regression tests: `tests/Python/test_explicit_gqa_attention.py`
 and `tests/Python/test_quantized_weight_packing.py`. The existing plain weight
 export remains an import cache; the packaged model contains only one INT8 payload.
-
-K3 measurements and numerical constraints are recorded in
-[the K3 performance reference](../../.agents/skills/llm-inference-optimization/references/spacemit-k3-kimi-w8a16.md).
