@@ -15,9 +15,7 @@
 //===----------------------------------------------------------------------===//
 
 module attributes {transform.with_named_sequence} {
-  // Shape-specific tiling and vectorization live here. The shared
-  // polynomial-approximate-math and approximate-vector-exp passes run after
-  // these sequences and own the math rewrites.
+  // Tile and vectorize tanh before the shared polynomial approximation.
   transform.named_sequence @__transform_main(%root: !transform.any_op {transform.readonly}) {
     %tanh = transform.structured.match ops{["math.tanh"]} in %root
       : (!transform.any_op) -> !transform.any_op
@@ -41,27 +39,6 @@ module attributes {transform.with_named_sequence} {
     } in %root : (!transform.any_op) -> !transform.any_op
     %flat = transform.structured.flatten_elementwise %binary
       : (!transform.any_op) -> !transform.any_op
-    transform.yield
-  }
-
-  transform.named_sequence @__vectorize_softmax_exp(%root: !transform.any_op {transform.readonly}) {
-    %exp = transform.structured.match ops{["math.exp"]} in %root
-      : (!transform.any_op) -> !transform.any_op
-    %parents = transform.get_parent_op %exp <deduplicate>
-      : (!transform.any_op) -> !transform.any_op
-    transform.foreach %parents : !transform.any_op {
-    ^bb0(%parent: !transform.any_op):
-      // Softmax scores are [batch, head, query, key]. Tile the contiguous key axis.
-      %tiled, %forall = transform.structured.tile_using_forall %parent tile_sizes [1, 1, 1, 32]
-        : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
-      transform.structured.vectorize %tiled vector_sizes [1, 1, 1, 32] : !transform.any_op
-      %parallel = transform.loop.forall_to_parallel %forall
-        : (!transform.any_op) -> !transform.any_op
-      transform.apply_patterns to %parallel {
-        transform.apply_patterns.vector.lower_masked_transfers
-      } : !transform.any_op
-      transform.yield
-    }
     transform.yield
   }
 

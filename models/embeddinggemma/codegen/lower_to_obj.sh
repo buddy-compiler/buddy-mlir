@@ -33,22 +33,26 @@ if [[ "$VARIANT" == fp16_comp3 ]]; then
     -linalg-inline-scalar-operands
     -transform-interpreter=entry-point=__flatten_scalar_muls
   )
-  K3_BUFFER_PASSES=(
-    -transform-interpreter
-    -transform-interpreter=entry-point=__vectorize_softmax_exp
-    -polynomial-approximate-math=ops=tanh
-    -approximate-vector-exp
-  )
-  A100="$("${PYTHON:-python3}" -c '
+  K3_OPTION_LINES="$("${PYTHON:-python3}" -c '
 import sys
 sys.path.insert(0, sys.argv[1])
-from compile_pipeline import a100_llc_args
+from compile_pipeline import a100_llc_args, kernels_lower_vir
 try:
-    print("\n".join(a100_llc_args(sys.argv[2:])))
+    llc_args = sys.argv[2:]
+    print(kernels_lower_vir(llc_args), *a100_llc_args(llc_args), sep="\n")
 except ValueError as e:
     sys.exit(f"lower_to_obj.sh: {e}")
 ' "$CODEGEN" "${LLC_ATTRS[@]}")"
-  mapfile -t A100_LLC_ATTRS <<< "$A100"
+  # The first option lowers VIR. The remaining options target the A100 in llc.
+  mapfile -t K3_OPTIONS <<< "$K3_OPTION_LINES"
+  A100_LLC_ATTRS=("${K3_OPTIONS[@]:1}")
+  K3_BUFFER_PASSES=(
+    -transform-interpreter
+    -lower-linalg-to-vir=exp-only=true
+    "${K3_OPTIONS[0]}"
+    -polynomial-approximate-math=ops=tanh
+    -approximate-vector-exp
+  )
 elif [[ "$VARIANT" != f32 ]]; then
   echo "lower_to_obj.sh: unsupported variant $VARIANT" >&2
   exit 1
