@@ -15,21 +15,7 @@
 //===----------------------------------------------------------------------===//
 
 module attributes {transform.with_named_sequence} {
-  // Tile and vectorize tanh before the shared polynomial approximation.
   transform.named_sequence @__transform_main(%root: !transform.any_op {transform.readonly}) {
-    %tanh = transform.structured.match ops{["math.tanh"]} in %root
-      : (!transform.any_op) -> !transform.any_op
-    %parents = transform.get_parent_op %tanh <deduplicate>
-      : (!transform.any_op) -> !transform.any_op
-    transform.foreach %parents : !transform.any_op {
-    ^bb0(%parent: !transform.any_op):
-      %tiled, %forall = transform.structured.tile_using_forall %parent tile_sizes [1, 1, 32]
-        : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
-      transform.structured.vectorize %tiled vector_sizes [1, 1, 32] : !transform.any_op
-      %parallel = transform.loop.forall_to_parallel %forall
-        : (!transform.any_op) -> !transform.any_op
-      transform.yield
-    }
     // Flatten contiguous binary elementwise loops before OpenMP collapsing:
     // otherwise B > 1 leaves expensive per-element coordinate reconstruction.
     %binary = transform.structured.match ops{["linalg.generic"]} attributes {
@@ -43,7 +29,7 @@ module attributes {transform.with_named_sequence} {
   }
 
   // Run on tensors after scalar inlining, before tensor.extract becomes a
-  // memref.load. Match multiplication only, keeping tanh's tiled path intact.
+  // memref.load. Match multiplication only.
   transform.named_sequence @__flatten_scalar_muls(%root: !transform.any_op {transform.readonly}) {
     %unary = transform.structured.match ops{["linalg.generic"]} attributes {
       indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d1, d2)>,

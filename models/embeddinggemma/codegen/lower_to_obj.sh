@@ -48,7 +48,7 @@ except ValueError as e:
   A100_LLC_ATTRS=("${K3_OPTIONS[@]:1}")
   K3_BUFFER_PASSES=(
     -transform-interpreter
-    -lower-linalg-to-vir=exp-only=true
+    -lower-linalg-to-vir=elementwise-ops=math.exp,math.tanh
     "${K3_OPTIONS[0]}"
     -polynomial-approximate-math=ops=tanh
     -approximate-vector-exp
