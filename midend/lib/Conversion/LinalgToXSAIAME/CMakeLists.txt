@@ -1,4 +1,5 @@
 add_mlir_library(LinalgToXSAIAMEPass
+  LinalgPromoteXSAIAMEAccumulatorPass.cpp
   LinalgTensorMatmulPadTilePass.cpp
   LinalgToXSAIAMEPass.cpp
 

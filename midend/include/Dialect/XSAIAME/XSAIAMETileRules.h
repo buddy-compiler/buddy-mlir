@@ -102,11 +102,12 @@ inline bool hasXSAIAMEOperandLayout(mlir::Type type) {
   return integerSpace && integerSpace.getValue().isZero();
 }
 
-/// Whether an XSAIAME Linalg pass may take `matmul`: C += A x B with default
-/// indexing maps, signed casts (mma multiplies signed integers), element types
-/// mma computes and rank-2 operands mma loads, with tensor or buffer
-/// semantics. Every XSAIAME Linalg pass uses exactly this predicate.
-inline bool isXSAIAMEMatmul(mlir::linalg::MatmulOp matmul) {
+/// Whether an XSAIAME Linalg pass may take `matmul` once C accumulates in
+/// `accumulator`: C += A x B with default indexing maps, signed casts (mma
+/// multiplies signed integers), element types mma computes and rank-2
+/// operands mma loads, with tensor or buffer semantics.
+inline bool isXSAIAMEMatmul(mlir::linalg::MatmulOp matmul,
+                            mlir::Type accumulator) {
   if (matmul.getInputs().size() != 2 || matmul.getOutputs().size() != 1 ||
       matmul.hasUserDefinedMaps() ||
       matmul.getCast() != mlir::linalg::TypeFn::cast_signed ||
@@ -117,7 +118,15 @@ inline bool isXSAIAMEMatmul(mlir::linalg::MatmulOp matmul) {
     return llvm::cast<mlir::ShapedType>(matmul->getOperand(index).getType())
         .getElementType();
   };
-  return isSupportedMmaTypes(elementType(0), elementType(1), elementType(2));
+  return isSupportedMmaTypes(elementType(0), elementType(1), accumulator);
+}
+
+/// Whether an XSAIAME Linalg pass may take `matmul` as it is. Every XSAIAME
+/// Linalg pass that tiles or lowers uses exactly this predicate.
+inline bool isXSAIAMEMatmul(mlir::linalg::MatmulOp matmul) {
+  return isXSAIAMEMatmul(
+      matmul, llvm::cast<mlir::ShapedType>(matmul.getOutputs()[0].getType())
+                  .getElementType());
 }
 
 } // namespace buddy::xsaiame
