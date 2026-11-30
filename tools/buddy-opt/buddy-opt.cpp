@@ -124,6 +124,7 @@ void registerLowerLinalgToIMEPass();
 void registerLowerIMEPass();
 void registerLowerXSAIAMEPass();
 void registerLinalgToXSAIAMEPass();
+void registerLinalgTensorMatmulPadTilePass();
 void registerLowerAMEPass();
 void registerLowerXTAMEPass();
 void registerLowerBOSCAMEPass();
@@ -202,6 +203,7 @@ int main(int argc, char **argv) {
   mlir::buddy::registerLowerAMEPass();
   mlir::buddy::registerLowerXSAIAMEPass();
   mlir::buddy::registerLinalgToXSAIAMEPass();
+  mlir::buddy::registerLinalgTensorMatmulPadTilePass();
   mlir::buddy::registerLowerXTAMEPass();
   mlir::buddy::registerLowerBOSCAMEPass();
   mlir::buddy::registerLowerBOSCAMETilePass();
