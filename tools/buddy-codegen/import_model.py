@@ -94,6 +94,7 @@ try:
         flash_attention_prefill,
         gqa_attention_fusion,
         pack_decode_matmul_weights,
+        promote_matmul_accumulator,
         simply_fuse,
     )
     from buddy.compiler.graph.type import DeviceType
@@ -410,6 +411,14 @@ def apply_attention_options(
                 node.kwargs["kv_splits"] = decode_options["kv_splits"]
 
 
+def apply_prefill_xsai_ame(graph, config: dict):
+    """gen_config.derive_prefill_xsai_ame: the f16 matmuls of the prefill
+    graph accumulate in f32, as the XSAI matrix unit computes them. Runs
+    after fusion, like apply_attention_options."""
+    if config.get("compilation", {}).get("prefill", {}).get("xsai_ame"):
+        promote_matmul_accumulator(graph)
+
+
 def compile_and_export_tiered_graphs(
     model,
     config: dict,
@@ -489,6 +498,7 @@ def compile_and_export_tiered_graphs(
         else:
             graph.fuse_ops(pattern_prefill_no_flash)
         apply_attention_options(graph, config, "prefill")
+        apply_prefill_xsai_ame(graph, config)
 
         name = (
             f"subgraph0_prefill_{prefill_size}_"
@@ -1674,6 +1684,7 @@ def import_model(
         )
 
     apply_attention_options(graphs_prefill[0], config, "prefill")
+    apply_prefill_xsai_ame(graphs_prefill[0], config)
     apply_attention_options(
         graphs_decode[0], config, "decode", config["shape"]["max_token_len"]
     )
