@@ -81,10 +81,10 @@ IME requires `batch_size * max_seq_len` divisible by 8. An F32 spec may set
 - **RVV and lowering.** Use BLIS-style MatMul and RVV attention BatchMatMul,
   fold transposes, and release temporary buffers after their last use. The
   default F32 spec uses standard math lowering. The K3 spec adds fused encoder
-  RMSNorm, elementwise flattening, and vectorized GELU and Softmax using
+  RMSNorm, `linalg-flatten-elementwise`, and vectorized GELU and Softmax using
   `polynomial-approximate-math=ops=tanh` and `approximate-vector-exp`.
-  `tanh-approx.mlir` provides the K3 scheduling. Attention QK/PV, pooling, both
-  final dense layers, and final L2 normalization remain F32.
+  Attention QK/PV, pooling, both final dense layers, and final L2 normalization
+  remain F32.
 - **Runner.** Integer-ID BPE looks up symbol pairs while preserving vocabulary
   IDs and merge order. A read-only `mmap` of `arg0.data` avoids the heap copy.
   Keep the weight file intact during inference and publish replacements

@@ -91,6 +91,7 @@ from ..operation import (
 )
 from ..operation import AddOp as _AddOp
 from ..type import TensorDType
+from .a100_mma import emit_fp16_mma_8x64
 from .rmsnorm import emit_rmsnorm
 
 # The version of the packed weight layout below (pack_tiles, pack_ime). Bump
@@ -3227,7 +3228,7 @@ def _ptr_i64(ty, mem):
     ).result
 
 
-def _attn_mma_fns(ty, emulate=False):
+def _attn_mma_fns(emulate=False):
     """The two matrix loops of the IME attention, functions of raw pointers
     and sizes (i64), with Q and P as A operands (8 rows) and C stored as
     8 blocks of 64 f32 at `out`:
@@ -3241,102 +3242,7 @@ def _attn_mma_fns(ty, emulate=False):
     blocks of 64 f16) and 8 smt.vfwmadot. With `emulate`, the same with
     scalar f32 arithmetic, without the IME (tests on a host)."""
     for name in (ATTN_QK_FN, ATTN_PV_FN):
-        _attn_mma_fn(ty, name, emulate)
-
-
-def _attn_mma_fn(ty, name, emulate):
-    """One of the loops of _attn_mma_fns."""
-    i64, ptr = ty.i64, _llvm_ptr()
-    v4h, v4f, v32h = _svec(4, ty.f16), _svec(4, ty.f32), _svec(32, ty.f16)
-    fn = _Fn(name, [i64] * 5, [], public=False)
-    ap, bp, outp, steps, bstride = fn.args
-    with ir.InsertionPoint(fn.entry):
-        a = llvm.IntToPtrOp(ptr, ap).result
-        b = llvm.IntToPtrOp(ptr, bp).result
-        out = llvm.IntToPtrOp(ptr, outp).result
-        n = arith.IndexCastOp(ty.index, steps).result
-        c0, c1, c8 = fn.idx(0), fn.idx(1), fn.idx(8)
-        if emulate:
-            f0 = fn.const(ty.f32, 0.0)
-
-            def f16_at(base, index):
-                p = _gep(base, _muli(index, fn.const(i64, 2)))
-                v = llvm.LoadOp(ty.f16, p, alignment=2).result
-                return arith.ExtFOp(ty.f32, v).result
-
-            def i64_of(v):
-                return arith.IndexCastOp(i64, v).result
-
-            jl = scf.ForOp(c0, c8, c1)
-            with ir.InsertionPoint(jl.body):
-                j = i64_of(jl.induction_variable)
-                rl = scf.ForOp(c0, c8, c1)
-                with ir.InsertionPoint(rl.body):
-                    r = i64_of(rl.induction_variable)
-                    cl = scf.ForOp(c0, c8, c1)
-                    with ir.InsertionPoint(cl.body):
-                        c = i64_of(cl.induction_variable)
-                        sl = scf.ForOp(c0, n, c1, [f0])
-                        with ir.InsertionPoint(sl.body):
-                            st = i64_of(sl.induction_variable)
-                            bs = _gep(b, _muli(st, bstride))
-                            kl = scf.ForOp(c0, c8, c1, [sl.inner_iter_args[0]])
-                            with ir.InsertionPoint(kl.body):
-                                k = i64_of(kl.induction_variable)
-                                ai = _addi(
-                                    _muli(st, fn.const(i64, 64)),
-                                    _addi(_muli(r, fn.const(i64, 8)), k),
-                                )
-                                bi = _addi(
-                                    _muli(j, fn.const(i64, 64)),
-                                    _addi(_muli(c, fn.const(i64, 8)), k),
-                                )
-                                acc = _fma(
-                                    f16_at(a, ai),
-                                    f16_at(bs, bi),
-                                    kl.inner_iter_args[0],
-                                )
-                                scf.YieldOp([acc])
-                            scf.YieldOp([kl.results[0]])
-                        at = _addi(
-                            _muli(j, fn.const(i64, 64)),
-                            _addi(_muli(r, fn.const(i64, 8)), c),
-                        )
-                        llvm.StoreOp(
-                            sl.results[0],
-                            _gep(out, _muli(at, fn.const(i64, 4))),
-                            alignment=4,
-                        )
-                        scf.YieldOp([])
-                    scf.YieldOp([])
-                scf.YieldOp([])
-        else:
-            zero = fn.const(v4f, 0.0)
-            sl = scf.ForOp(c0, n, c1, [zero] * 8)
-            with ir.InsertionPoint(sl.body):
-                st = arith.IndexCastOp(i64, sl.induction_variable).result
-                av = llvm.LoadOp(
-                    v4h, _gep(a, _muli(st, fn.const(i64, 128))), alignment=2
-                ).result
-                bv = llvm.LoadOp(
-                    v32h, _gep(b, _muli(st, bstride)), alignment=2
-                ).result
-                accs = []
-                for j, acc in enumerate(sl.inner_iter_args):
-                    bj = vector.ScalableExtractOp(v4h, bv, 4 * j).result
-                    accs.append(
-                        ir.Operation.create(
-                            "ime.intr.vfmadot",
-                            results=[v4f],
-                            operands=[acc, av, bj],
-                        ).result
-                    )
-                scf.YieldOp(accs)
-            for j, acc in enumerate(sl.results):
-                llvm.StoreOp(
-                    acc, _gep(out, fn.const(i64, 256 * j)), alignment=4
-                )
-        func.ReturnOp([])
+        emit_fp16_mma_8x64(name, emulate=emulate)
 
 
 def _attn_prefill_ime_fn(ty, spec):
@@ -3597,10 +3503,10 @@ def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
             if ime_mm:
                 _ime_step_fn(ty)
             if ime_attn:
-                _attn_mma_fns(ty)
+                _attn_mma_fns()
         if part != "ime" and ime_attn:
             if emulate_ime:
-                _attn_mma_fns(ty, emulate=True)
+                _attn_mma_fns(emulate=True)
             else:
                 for name in (ATTN_QK_FN, ATTN_PV_FN):
                     _declare(ty, name, [ty.i64] * 5)

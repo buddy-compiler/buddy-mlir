@@ -26,6 +26,7 @@ from buddy.compiler.graph.operation import (
     ViewOp,
 )
 from buddy.compiler.graph.transform import k3_w4 as k3
+from buddy.compiler.graph.transform.a100_mma import emit_fp16_mma_8x64
 from buddy.compiler.graph.transform.rmsnorm import emit_rmsnorm
 from buddy_mlir import ir
 from buddy_mlir.dialects import arith, bufferization, cf, func, memref, scf
@@ -583,7 +584,7 @@ def gen_kernels(specs):
         module = ir.Module.create()
         with ir.InsertionPoint(module.body):
             ty = k3._Types()
-            k3._attn_mma_fn(ty, MMA, False)
+            emit_fp16_mma_8x64(MMA)
             for spec in specs:
                 if spec.get("kind") == "rms":
                     _rms_kernel(ty, spec)
