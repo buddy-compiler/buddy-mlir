@@ -72,16 +72,13 @@ from ..operation import (
     GetItemOp,
     IndexPutOp,
     MatmulOp,
-    MeanOp,
     MoEExpertsOp,
     MulOp,
     NegOp,
     OutputOp,
     PermuteOp,
     PlaceholderOp,
-    PowOp,
     ReshapeOp,
-    RsqrtOp,
     ScaledDotProductFlashAttentionForCpuOp,
     SigmoidOp,
     SubOp,
@@ -92,7 +89,7 @@ from ..operation import (
 from ..operation import AddOp as _AddOp
 from ..type import TensorDType
 from .a100_mma import emit_fp16_mma_8x64
-from .rmsnorm import emit_rmsnorm
+from .rmsnorm import emit_rmsnorm, match_rmsnorm
 
 # The version of the packed weight layout below (pack_tiles, pack_ime). Bump
 # it whenever the bytes of the packed weights change: import_model.py records
@@ -765,7 +762,7 @@ class _Rewriter:
         norm = None
         while True:
             if not isinstance(node, self._HEAD_VIEWS):
-                found = None if norm else self._rmsnorm_of(node.name)
+                found = None if norm else match_rmsnorm(self.g, node.name)
                 if found is None:
                     break
                 x, w, eps = found
@@ -885,35 +882,6 @@ class _Rewriter:
             self.getitem(vput, call, 3, cshape)
             self.getitem(out, call, 0, [m, heads * dim])
 
-    def _rmsnorm_of(self, name):
-        """If `name` is view(w * (x * rsqrt(mean(x^2) + eps))) with a
-        parameter w, return (x, w, eps), else None."""
-        v = self.g.node_table.get(name)
-        if isinstance(v, ViewOp):
-            v = self.g.node_table.get(str(v.args[0]))
-        while v is not None and type(v).__name__ == "AliasOp":
-            v = self.g.node_table.get(str(v.args[0]))
-        if not isinstance(v, MulOp):
-            return None
-        a, b = (self.g.node_table.get(str(x)) for x in v.args[:2])
-        w, inner = (a, b) if isinstance(a, PlaceholderOp) else (b, a)
-        if not isinstance(w, PlaceholderOp) or not isinstance(inner, MulOp):
-            return None
-        x = self.g.node_table.get(str(inner.args[0]))
-        r = self.g.node_table.get(str(inner.args[1]))
-        if not isinstance(r, RsqrtOp):
-            return None
-        ad = self.g.node_table.get(str(r.args[0]))
-        if not isinstance(ad, _AddOp):
-            return None
-        mean = self.g.node_table.get(str(ad.args[0]))
-        if not isinstance(mean, MeanOp):
-            return None
-        pw = self.g.node_table.get(str(mean.args[0]))
-        if not (isinstance(pw, PowOp) and str(pw.args[0]) == x.name):
-            return None
-        return x.name, w.name, float(ad.args[1])
-
     def fuse_rmsnorm(self):
         """call(view(rmsnorm(x)), W, ...) -> call(view(x), W, ..., norm_w),
         for the matmul and the MoE kernels."""
@@ -923,7 +891,7 @@ class _Rewriter:
                 or node.call_func_name.startswith("k3_moe_")
             ):
                 continue
-            found = self._rmsnorm_of(str(node.args[0]))
+            found = match_rmsnorm(self.g, str(node.args[0]))
             if found is None:
                 continue
             x, w, eps = found

@@ -27,7 +27,7 @@ from buddy.compiler.graph.operation import (
 )
 from buddy.compiler.graph.transform import k3_w4 as k3
 from buddy.compiler.graph.transform.a100_mma import emit_fp16_mma_8x64
-from buddy.compiler.graph.transform.rmsnorm import emit_rmsnorm
+from buddy.compiler.graph.transform.rmsnorm import emit_rmsnorm, match_rmsnorm
 from buddy_mlir import ir
 from buddy_mlir.dialects import arith, bufferization, cf, func, memref, scf
 from buddy_mlir.dialects import math as mlir_math
@@ -80,7 +80,7 @@ def _rewrite_rmsnorm(rw, rows):
             rw.g.node_table[weight]._children.append(node.name)
             add._children.remove(node.name)
             rw.delete(add)
-            found = rw._rmsnorm_of(node.name)
+            found = match_rmsnorm(rw.g, node.name)
             if found is None:
                 raise ValueError("Unexpected Gemma RMSNorm structure")
             x, norm_weight, eps = found

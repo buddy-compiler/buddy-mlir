@@ -1,4 +1,4 @@
-# ===- rmsnorm.py - Shared F32 RMSNorm kernel generation ------------------===//
+# ===- rmsnorm.py - Shared RMSNorm matching and lowering ----------------===//
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,10 +12,56 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Generate RMSNorm independently of model-specific argument layouts."""
+"""Match and emit RMSNorm independently of model-specific argument layouts."""
 
 from buddy_mlir import ir
 from buddy_mlir.dialects import arith, math, memref, scf, vector
+
+from ..operation import (
+    AddOp,
+    MeanOp,
+    MulOp,
+    PlaceholderOp,
+    PowOp,
+    RsqrtOp,
+    ViewOp,
+)
+
+
+def match_rmsnorm(graph, name: str):
+    """Match a weighted RMSNorm chain ending at ``name``.
+
+    Return ``(input_name, weight_name, epsilon)`` or ``None``. The result
+    checks the graph connections, with an optional View and aliases at the
+    output. Callers should check the exponent, reduction axes, and tensor
+    layout for their kernels.
+    """
+    nodes = graph.node_table
+    v = nodes.get(name)
+    if isinstance(v, ViewOp):
+        v = nodes.get(str(v.args[0]))
+    while v is not None and type(v).__name__ == "AliasOp":
+        v = nodes.get(str(v.args[0]))
+    if not isinstance(v, MulOp):
+        return None
+    a, b = (nodes.get(str(x)) for x in v.args[:2])
+    w, inner = (a, b) if isinstance(a, PlaceholderOp) else (b, a)
+    if not isinstance(w, PlaceholderOp) or not isinstance(inner, MulOp):
+        return None
+    x = nodes.get(str(inner.args[0]))
+    r = nodes.get(str(inner.args[1]))
+    if not isinstance(r, RsqrtOp):
+        return None
+    ad = nodes.get(str(r.args[0]))
+    if not isinstance(ad, AddOp):
+        return None
+    mean = nodes.get(str(ad.args[0]))
+    if not isinstance(mean, MeanOp):
+        return None
+    pw = nodes.get(str(mean.args[0]))
+    if not (isinstance(pw, PowOp) and str(pw.args[0]) == x.name):
+        return None
+    return x.name, w.name, float(ad.args[1])
 
 
 def emit_rmsnorm(
