@@ -263,6 +263,9 @@ def build_stages(
     ime_shapes = (ime or {}).get("decode_shapes", [])
     use_ime = bool(ime_shapes) and pipeline_type == "subgraph_decode"
     fast_ime = use_ime and ime.get("kernel") == "gemv"
+    # gen_config.derive_prefill_xsai_ame: the matmul of the prefill subgraph
+    # run on the XSAI matrix unit.
+    xsai_ame = bool(prefill.get("xsai_ame")) and pipeline_type == "subgraph"
     if (use_ime or prefill_shapes) and variant != "f16":
         raise ValueError("A100 FP16 kernels require variant=f16")
     if native_vlen:
@@ -321,6 +324,10 @@ def build_stages(
             )
         features = ["+xsmtvdotii"] + (["+zicbop"] if fast_ime else [])
         llc_base_args.append("-mattr=" + ",".join(features))
+    if xsai_ame:
+        if not any("riscv" in arg for arg in llc_base_args):
+            raise ValueError("XSAIAME prefill requires a RISC-V target")
+        llc_base_args.append("-mattr=+zames,+zmasync")
     if variant.startswith("w") and not any(
         arg.startswith(("-code-model", "--code-model")) for arg in llc_base_args
     ):
@@ -416,6 +423,19 @@ def build_stages(
 
     # ── Stage 3: buddy-opt (bufferize → vectorize → lower) ──────────────────
     opts = [
+        # The matrix unit computes complete tiles in f32: on tensors, each
+        # f16 matmul accumulates in f32 and is tiled into complete tiles,
+        # zero-padding the tails.
+        *(
+            [
+                "-linalg-promote-xsai-ame-accumulator",
+                "-linalg-tensor-matmul-pad-tile",
+                "-canonicalize",
+                "-cse",
+            ]
+            if xsai_ame
+            else []
+        ),
         *(["-fuse-prefill-elementwise"] if optimize_silu else []),
         "-eliminate-empty-tensors",
         "-empty-tensor-to-alloc-tensor",
@@ -539,6 +559,18 @@ def build_stages(
             ]
         )
     elif pipeline_type == "subgraph":
+        if xsai_ame:
+            opts.extend(
+                [
+                    # The weights are views into the parameter buffer whose
+                    # descriptors keep a dynamic offset and strides; their
+                    # rows are contiguous, as the matrix loads need.
+                    "-assume-tight-memref-layout",
+                    "-linalg-to-xsai-ame",
+                    # Scalar and vector code reads what the matrix stores.
+                    "-lower-xsai-ame=synchronous=true",
+                ]
+            )
         opts.extend(
             [
                 blis_option,

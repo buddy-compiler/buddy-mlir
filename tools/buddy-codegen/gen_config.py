@@ -339,6 +339,23 @@ def derive_prefill_ime(spec: dict, variant: str, prefill_chunk: int) -> bool:
     return raw
 
 
+def derive_prefill_xsai_ame(spec: dict, variant: str) -> bool:
+    """Opt-in "prefill_xsai_ame" (docs/XSAIAMEQwen3.md): the f16 matmul of
+    prefill run on the XSAI matrix unit (Zames, Zmasync) in complete tiles,
+    accumulating in f32. Decode, whose matmul have one row, stays on RVV."""
+    raw = spec.get("prefill_xsai_ame", False)
+    if not isinstance(raw, bool):
+        raise ValueError(f"prefill_xsai_ame must be true or false, got {raw!r}")
+    if raw and variant != "f16":
+        raise ValueError("prefill_xsai_ame needs the variant f16")
+    if raw and ("ime_prefill_shapes" in spec or "ime_prefill_packing" in spec):
+        raise ValueError(
+            "prefill_xsai_ame and the A100 IME prefill both take the prefill "
+            "matmul"
+        )
+    return raw
+
+
 # "kernels": which collection of w4g32 kernels the model uses: "k3"
 # (graph/transform/k3_w4.py, docs/K3DeepSeekR1.md) or "a210"
 # (graph/transform/a210_w4.py, docs/A210DeepSeekR1.md).
@@ -891,6 +908,9 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
     tokens = derive_tokens(hf, spec)
     for phase, options in derive_attention_optimizations(hf, spec).items():
         fp16_optimizations.setdefault(phase, {}).update(options)
+    prefill_xsai_ame = derive_prefill_xsai_ame(spec, variant)
+    if prefill_xsai_ame:
+        fp16_optimizations.setdefault("prefill", {})["xsai_ame"] = True
     separate_output_embedding = spec.get("separate_output_embedding", False)
     if type(separate_output_embedding) is not bool:
         raise ValueError("separate_output_embedding must be a boolean")
@@ -957,6 +977,8 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
         model_id = f"{model_id}_packed_ffn"
     if prefill_chunk:
         model_id = f"{model_id}_prefill_chunk{prefill_chunk}"
+    if prefill_xsai_ame:
+        model_id = f"{model_id}_xsai_ame"
 
     return {
         "model_family": model_family,
