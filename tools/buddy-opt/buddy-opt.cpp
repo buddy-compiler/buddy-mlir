@@ -140,6 +140,7 @@ void registerSimplifyTosaReshapePass();
 void registerSiLUFusionPass();
 void registerVectorExpApproximationPass();
 void registerPrefillElementwiseFusionPass();
+void registerFlattenElementwisePass();
 void registerSimplifyTosaMatmulScalarPass();
 void registerEliminateMemRefCopyPass();
 void registerEliminateLargeZeroConstantsPass();
@@ -240,6 +241,7 @@ int main(int argc, char **argv) {
   mlir::buddy::registerSiLUFusionPass();
   mlir::buddy::registerVectorExpApproximationPass();
   mlir::buddy::registerPrefillElementwiseFusionPass();
+  mlir::buddy::registerFlattenElementwisePass();
   // Register gpu passes
   mlir::buddy::registerConvertMemcpyToGPUPass();
   mlir::buddy::registerConvertStridedMemrefCopyToLinalgPass();

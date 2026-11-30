@@ -27,11 +27,9 @@ if [[ "$VARIANT" == fp16_comp3 ]]; then
     echo "lower_to_obj.sh: fp16_comp3 requires $KERNELS" >&2
     exit 1
   fi
-  MATH_TRANSFORMS="$(dirname "$0")/tanh-approx.mlir"
   K3_TENSOR_PASSES=(
-    "-transform-preload-library=transform-library-paths=$MATH_TRANSFORMS"
     -linalg-inline-scalar-operands
-    -transform-interpreter=entry-point=__flatten_scalar_muls
+    -linalg-flatten-elementwise
   )
   K3_OPTION_LINES="$("${PYTHON:-python3}" -c '
 import sys
@@ -47,7 +45,6 @@ except ValueError as e:
   mapfile -t K3_OPTIONS <<< "$K3_OPTION_LINES"
   A100_LLC_ATTRS=("${K3_OPTIONS[@]:1}")
   K3_BUFFER_PASSES=(
-    -transform-interpreter
     -lower-linalg-to-vir=elementwise-ops=math.exp,math.tanh
     "${K3_OPTIONS[0]}"
     -polynomial-approximate-math=ops=tanh
