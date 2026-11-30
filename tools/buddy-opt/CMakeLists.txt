@@ -54,6 +54,7 @@ target_link_libraries(buddy-opt
   BuddyKernelContract
   LowerLinalgToGemminiPass
   LowerLinalgToIMEPass
+  LinalgToXSAIAMEPass
   BuddyIME
   BuddyIMETransforms
   LowerIMEPass
