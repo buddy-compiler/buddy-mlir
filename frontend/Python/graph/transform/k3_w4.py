@@ -1140,6 +1140,7 @@ class _Types:
         self.bytes = _memref([d], self.i8, [1])
         self.row = _memref([d], self.f32, [1])
         self.cache = _memref([d, d, d, d], self.f32, [None, None, None, 1])
+        self.cache_f16 = _memref([d, d, d, d], self.f16, [None, None, None, 1])
         self.pos = _memref([d], self.i64, [None])
 
 
@@ -2098,7 +2099,10 @@ def _attn_fn(ty, spec, q_norm=True, rope_rows=1):
     the !vir.vec<2x?xf32> heads of _attn_decode_vir_fn."""
     m, h, kvh, d = spec["m"], spec["heads"], spec["kv_heads"], spec["dim"]
     hd = d // 2
-    cache = _memref([1, kvh, spec["ctx"], d], ty.f32)
+    kv_f16 = spec.get("kv_dtype", "f32") == "f16"
+    kv_el = ty.f16 if kv_f16 else ty.f32
+    cache = _memref([1, kvh, spec["ctx"], d], kv_el)
+    cache_in = ty.cache_f16 if kv_f16 else ty.cache
     outs = [
         _memref([m, h * d], ty.f32),
         _memref([1, h, m], ty.f32),
@@ -2106,7 +2110,7 @@ def _attn_fn(ty, spec, q_norm=True, rope_rows=1):
         cache,
     ]
     names = ["q", "kp", "vp", "kc", "vc", "pos", "if"]
-    types = [ty.mat, ty.mat, ty.mat, ty.cache, ty.cache, ty.pos, ty.row]
+    types = [ty.mat, ty.mat, ty.mat, cache_in, cache_in, ty.pos, ty.row]
     qk_norm = spec.get("qk_norm_eps") is not None
     if qk_norm:
         names += ["qn", "kn"]
@@ -2162,18 +2166,18 @@ def _attn_fn(ty, spec, q_norm=True, rope_rows=1):
                 rlo = _fma(klo, cv, arith.NegFOp(_mulf(khi, sv)).result)
                 rhi = _fma(khi, cv, _mulf(klo, sv))
                 at = [fn.idx(0), hl.induction_variable, pp]
+                vlo = _read(vh, a["vp"], [ri, c_lo], f0)
+                vhi = _read(vh, a["vp"], [ri, c_hi], f0)
+                if kv_f16:
+                    vh16 = _vec(hd, ty.f16)
+                    rlo = arith.TruncFOp(vh16, rlo).result
+                    rhi = arith.TruncFOp(vh16, rhi).result
+                    vlo = arith.TruncFOp(vh16, vlo).result
+                    vhi = arith.TruncFOp(vh16, vhi).result
                 _write(rlo, a["kc"], at + [fn.idx(0)])
                 _write(rhi, a["kc"], at + [fn.idx(hd)])
-                _write(
-                    _read(vh, a["vp"], [ri, c_lo], f0),
-                    a["vc"],
-                    at + [fn.idx(0)],
-                )
-                _write(
-                    _read(vh, a["vp"], [ri, c_hi], f0),
-                    a["vc"],
-                    at + [fn.idx(hd)],
-                )
+                _write(vlo, a["vc"], at + [fn.idx(0)])
+                _write(vhi, a["vc"], at + [fn.idx(hd)])
                 scf.YieldOp([])
             if q_norm:
                 ql = scf.ForOp(fn.idx(0), fn.idx(h), fn.idx(1))
@@ -2298,10 +2302,22 @@ def _attn_decode_fn(ty, spec, block=16):
             nblk = _divui(length, fn.idx(B))
             ninf = fn.const(ty.f32, float("-inf"))
 
+            kv_f16 = spec.get("kv_dtype", "f32") == "f16"
+            vd16 = _vec(d, ty.f16)
+            f0_16 = fn.const(ty.f16, 0.0) if kv_f16 else None
+
             def key(j):
+                if kv_f16:
+                    return arith.ExtFOp(
+                        vd, _read(vd16, a["kc"], [c0, kh, j, c0], f0_16)
+                    ).result
                 return _read(vd, a["kc"], [c0, kh, j, c0], f0)
 
             def value(j):
+                if kv_f16:
+                    return arith.ExtFOp(
+                        vd, _read(vd16, a["vc"], [c0, kh, j, c0], f0_16)
+                    ).result
                 return _read(vd, a["vc"], [c0, kh, j, c0], f0)
 
             def score(qs, kv):
@@ -2693,8 +2709,11 @@ def _attn_prefill_fn(ty, spec):
                     j = jl.induction_variable
                     old = vector.LoadOp(vr, sp, [j, c0]).result
                     acc = arith.SelectOp(first, zero, old).result
+                    kv_f16 = spec.get("kv_dtype", "f32") == "f16"
                     for di, qv in zip(dims, qs):
                         kd = memref.LoadOp(a["kc"], [c0, kh, j, di]).result
+                        if kv_f16:
+                            kd = arith.ExtFOp(ty.f32, kd).result
                         acc = _fma(qv, _bcast(vr, kd), acc)
                     vector.StoreOp(acc, sp, [j, c0])
                     scf.YieldOp([])
@@ -2735,8 +2754,11 @@ def _attn_prefill_fn(ty, spec):
                     j = vl.induction_variable
                     pj = vector.LoadOp(vr, sp, [j, c0]).result
                     accs = []
+                    kv_f16 = spec.get("kv_dtype", "f32") == "f16"
                     for di, acc in zip(dims, vl.inner_iter_args):
                         vd = memref.LoadOp(a["vc"], [c0, kh, j, di]).result
+                        if kv_f16:
+                            vd = arith.ExtFOp(ty.f32, vd).result
                         accs.append(_fma(pj, _bcast(vr, vd), acc))
                     scf.YieldOp(accs)
                 for di, acc in zip(dims, vl.results):
@@ -3424,11 +3446,18 @@ def _attn_prefill_ime_fn(ty, spec):
                         len32,
                     ).result
                     rows = []
+                    kv_f16 = spec.get("kv_dtype", "f32") == "f16"
+                    f0_16 = fn.const(f16, 0.0) if kv_f16 else None
                     for cache in ("kc", "vc"):
-                        row = _read(
-                            _vec(d, f32), a[cache], [c0, kh, key, c0], f0
-                        )
-                        row = arith.TruncFOp(_vec(d, f16), row).result
+                        if kv_f16:
+                            row = _read(
+                                _vec(d, f16), a[cache], [c0, kh, key, c0], f0_16
+                            )
+                        else:
+                            row = _read(
+                                _vec(d, f32), a[cache], [c0, kh, key, c0], f0
+                            )
+                            row = arith.TruncFOp(_vec(d, f16), row).result
                         rows.append(
                             arith.SelectOp(inside, row, zero_row).result
                         )
@@ -3637,7 +3666,10 @@ def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
                 _moe_fn(ty, s)
             elif s["kind"] == "attn":
                 if s["m"] == 1:
-                    _attn_decode_vir_fn(ty, s)
+                    if s.get("kv_dtype", "f32") == "f16":
+                        _attn_decode_fn(ty, s)
+                    else:
+                        _attn_decode_vir_fn(ty, s)
                 elif ime:
                     _attn_prefill_ime_fn(ty, s)
                 else:
