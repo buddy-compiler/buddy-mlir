@@ -61,7 +61,7 @@ namespace runtime {
 namespace {
 
 constexpr size_t kDefaultMaxSeqLen = 128;
-constexpr size_t kDefaultHiddenSize = 768;
+constexpr size_t kHiddenSize = 768;
 
 /// Single-result ABI: the wrapper takes one pointer to the output embedding
 /// descriptor first, then one pointer per input descriptor.
@@ -156,7 +156,6 @@ void EmbeddinggemmaRunner::run(const RunConfig &cfg) {
   std::string weightsPath;
   std::string tokenizerPath;
   size_t maxSeqLen = kDefaultMaxSeqLen;
-  size_t hiddenSize = kDefaultHiddenSize;
   size_t batchSize = 1;
   size_t paramsSize = 0;
 
@@ -182,7 +181,9 @@ void EmbeddinggemmaRunner::run(const RunConfig &cfg) {
           "EmbeddinggemmaRunner: manifest has no weight file");
     tokenizerPath = manifest.vocabPath;
     maxSeqLen = parseSizeAttr(manifest, "max_seq_len", maxSeqLen);
-    hiddenSize = parseSizeAttr(manifest, "hidden_size", hiddenSize);
+    if (parseSizeAttr(manifest, "hidden_size", kHiddenSize) != kHiddenSize)
+      throw std::runtime_error(
+          "EmbeddinggemmaRunner: expected hidden_size=768");
     batchSize = parseSizeAttr(manifest, "batch_size", batchSize);
   } else {
     if (cfg.modelSoPath.empty() || cfg.weightsPath.empty() ||
@@ -197,7 +198,7 @@ void EmbeddinggemmaRunner::run(const RunConfig &cfg) {
   if (tokenizerPath.empty())
     throw std::runtime_error("EmbeddinggemmaRunner: tokenizer path is empty");
 
-  if (batchSize == 0 || maxSeqLen == 0 || hiddenSize == 0)
+  if (batchSize == 0 || maxSeqLen < 2)
     throw std::runtime_error("EmbeddinggemmaRunner: invalid tensor dimensions");
   if (cfg.batchSize < 0 ||
       (cfg.batchSize > 0 && static_cast<size_t>(cfg.batchSize) != batchSize))
@@ -244,15 +245,21 @@ void EmbeddinggemmaRunner::run(const RunConfig &cfg) {
         ": " + std::string(err));
 
   MappedWeights paramsContainer(weightsPath, paramsSize);
-  MemRef<float, 2> embedding({batchSize, hiddenSize}, false, 0);
+  MemRef<float, 2> embedding({batchSize, kHiddenSize}, false, 0);
 
   const auto t0 = std::chrono::high_resolution_clock::now();
   forward(&embedding, &paramsContainer, &inputIds, &attentionMask);
   const auto t1 = std::chrono::high_resolution_clock::now();
 
+  const auto *shape = embedding.getSizes();
+  const auto *strides = embedding.getStrides();
+  if (shape[0] != static_cast<intptr_t>(batchSize) || shape[1] != kHiddenSize ||
+      strides[0] != kHiddenSize || strides[1] != 1 || !embedding.getData())
+    throw std::runtime_error("EmbeddinggemmaRunner: invalid output descriptor");
+
   const float *data = embedding.getData();
   double norm2 = 0.0;
-  for (size_t d = 0; d < hiddenSize; ++d)
+  for (size_t d = 0; d < kHiddenSize; ++d)
     norm2 += static_cast<double>(data[d]) * static_cast<double>(data[d]);
 
   if (!suppress) {
@@ -261,7 +268,7 @@ void EmbeddinggemmaRunner::run(const RunConfig &cfg) {
     std::cerr << "  seq_len : " << maxSeqLen << "\n";
     std::cerr << "  batch_size : " << batchSize << "\n";
     std::cerr << "  valid_tokens : " << validTokens << "\n";
-    std::cerr << "  dim     : " << hiddenSize << "\n";
+    std::cerr << "  dim     : " << kHiddenSize << "\n";
     std::cerr << "  time    : " << seconds << "s\n";
     std::cerr << "  |emb|   : " << std::sqrt(norm2) << " (L2-normalized)\n";
   }
@@ -272,10 +279,10 @@ void EmbeddinggemmaRunner::run(const RunConfig &cfg) {
     if (row)
       std::cout << ", ";
     std::cout << "[";
-    for (size_t d = 0; d < hiddenSize; ++d) {
+    for (size_t d = 0; d < kHiddenSize; ++d) {
       if (d)
         std::cout << ", ";
-      std::cout << data[row * hiddenSize + d];
+      std::cout << data[row * kHiddenSize + d];
     }
     std::cout << "]";
   }

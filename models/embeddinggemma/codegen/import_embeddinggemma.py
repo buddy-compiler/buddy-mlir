@@ -139,8 +139,10 @@ model_path = (
 )
 max_seq_len = int(spec.get("max_seq_len", 128))
 batch_size = int(spec.get("batch_size", 1))
-if min(batch_size, max_seq_len) < 1:
-    raise ValueError("batch_size and max_seq_len must be positive")
+if batch_size < 1 or max_seq_len < 2:
+    raise ValueError(
+        "batch_size must be positive and max_seq_len must be at least 2"
+    )
 os.makedirs(a.output_dir, exist_ok=True)
 
 # ==============================================================================

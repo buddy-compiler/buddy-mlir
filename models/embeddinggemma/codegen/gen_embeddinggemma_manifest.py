@@ -59,13 +59,24 @@ def gen_manifest(
         raise ValueError("params_size must be positive")
     max_seq_len = int(spec["max_seq_len"])
     batch_size = int(spec.get("batch_size", 1))
-    if min(batch_size, max_seq_len) < 1:
-        raise ValueError("batch_size and max_seq_len must be positive")
+    if batch_size < 1 or max_seq_len < 2:
+        raise ValueError(
+            "batch_size must be positive and max_seq_len must be at least 2"
+        )
     max_position_embeddings = int(spec.get("max_position_embeddings", 2048))
     hidden_size = int(spec["hidden_size"])
-    so_name = spec.get("so_name", f"{model_family}_model.so")
-    weight_file = spec.get("weight_file", "arg0.data")
-    tokenizer_file = spec.get("tokenizer_file", "tokenizer.json")
+    if hidden_size != 768:
+        raise ValueError("EmbeddingGemma requires hidden_size=768")
+    so_name = "embeddinggemma_model.so"
+    weight_file = "arg0.data"
+    tokenizer_file = "tokenizer.json"
+    for key, name in (
+        ("so_name", so_name),
+        ("weight_file", weight_file),
+        ("tokenizer_file", tokenizer_file),
+    ):
+        if spec.get(key, name) != name:
+            raise ValueError(f"EmbeddingGemma requires {key}={name}")
 
     lines = []
     p = lines.append
