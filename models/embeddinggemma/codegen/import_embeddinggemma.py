@@ -44,10 +44,10 @@ class EmbeddingGemmaWrapper(nn.Module):
         st_model.eval()
 
         # Extract sub-modules
-        self.transformer = st_model._first_module()
-        self.dense1 = st_model._modules["2"]
-        self.dense2 = st_model._modules["3"]
-        self.normalize = st_model._modules["4"]
+        self.transformer = st_model[0]
+        self.dense1 = st_model.get_submodule("2")
+        self.dense2 = st_model.get_submodule("3")
+        self.normalize = st_model.get_submodule("4")
 
         # Force float32
         for p in self.parameters():
