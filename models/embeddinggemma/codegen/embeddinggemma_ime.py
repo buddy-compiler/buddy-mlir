@@ -47,7 +47,6 @@ from buddy_mlir.dialects import (
 )
 from buddy_mlir.dialects import math as mlir_math
 
-KERNELS_MLIR = "embeddinggemma_ime.mlir"
 MMA = "embeddinggemma_comp3_mma"
 PROJECTION_COUNTS = {
     (768, 1152): 48,  # FFN gate/up.
@@ -129,7 +128,7 @@ def _rewrite_rmsnorm(rw, rows):
             if norm_rows != rows * (shape[1] if len(shape) == 4 else 1):
                 raise ValueError("Unexpected RMSNorm row count")
             name = f"embeddinggemma_rms_m{norm_rows}_k{width}_e{int(numpy.float32(eps).view(numpy.uint32))}"
-            rw.kernels[name] = {
+            spec = {
                 "name": name,
                 "kind": "rms",
                 "m": norm_rows,
@@ -146,7 +145,7 @@ def _rewrite_rmsnorm(rw, rows):
             rw.insert_before(node, view)
             rw.link(view, [x])
             call = rw.call(
-                rw.kernels[name],
+                spec,
                 [view.name, norm_weight],
                 [[norm_rows, width]],
                 node,

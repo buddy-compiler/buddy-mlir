@@ -26,6 +26,7 @@ from ..operation import (
     RsqrtOp,
     ViewOp,
 )
+from .kernel_builder import transfer_read
 
 
 def match_rmsnorm(graph, name: str):
@@ -136,14 +137,7 @@ def emit_rmsnorm(
         squares = scf.ForOp(c0, count, c1, [vector_zero])
         with ir.InsertionPoint(squares.body):
             column = arith.MulIOp(squares.induction_variable, step).result
-            xv = vector.TransferReadOp(
-                lanes,
-                x,
-                [row, column],
-                ir.AffineMap.get_minor_identity(2, 1),
-                zero,
-                [True],
-            ).result
+            xv = transfer_read(lanes, x, [row, column], zero)
             scf.YieldOp([math.FmaOp(xv, xv, squares.inner_iter_args[0]).result])
         total = vector.ReductionOp(
             f32,
@@ -157,23 +151,9 @@ def emit_rmsnorm(
         columns = scf.ForOp(c0, count, c1)
         with ir.InsertionPoint(columns.body):
             column = arith.MulIOp(columns.induction_variable, step).result
-            xv = vector.TransferReadOp(
-                lanes,
-                x,
-                [row, column],
-                ir.AffineMap.get_minor_identity(2, 1),
-                zero,
-                [True],
-            ).result
+            xv = transfer_read(lanes, x, [row, column], zero)
             normalized = arith.MulFOp(xv, inverse).result
-            wv = vector.TransferReadOp(
-                lanes,
-                weight,
-                [column],
-                ir.AffineMap.get_minor_identity(1, 1),
-                zero,
-                [True],
-            ).result
+            wv = transfer_read(lanes, weight, [column], zero)
             vector.StoreOp(
                 arith.MulFOp(normalized, wv).result, output, [row, column]
             )

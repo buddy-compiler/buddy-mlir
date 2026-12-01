@@ -41,7 +41,6 @@ class EmbeddingGemmaWrapper(nn.Module):
     def __init__(self, model_path):
         super().__init__()
         st_model = SentenceTransformer(model_path, device="cpu")
-        st_model.eval()
 
         # Extract sub-modules
         self.transformer = st_model[0]

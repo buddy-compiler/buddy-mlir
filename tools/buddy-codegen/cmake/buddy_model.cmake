@@ -1120,18 +1120,18 @@ function(buddy_add_model)
       set(_SINGLE_FORWARD_MLIR_DIR "${BIN}/layer_partitioned")
       set(_SINGLE_FORWARD_BYPRODUCTS
         "${BIN}/layer_partitioned/forward.mlir"
-        "${BIN}/layer_partitioned/partition_manifest.json"
-        "${BIN}/arg0.data")
+        "${BIN}/layer_partitioned/partition_manifest.json")
     else()
       set(_SINGLE_FORWARD_MLIR_DIR "${BIN}")
       set(_SINGLE_FORWARD_BYPRODUCTS
         "${BIN}/forward.mlir"
-        "${BIN}/subgraph0.mlir"
-        "${BIN}/arg0.data")
+        "${BIN}/subgraph0.mlir")
     endif()
 
+    # The RAX pack rule depends on the weights directly, so Makefile builds
+    # need an explicit rule for arg0.data.
     add_custom_command(
-      OUTPUT "${IMPORT_STAMP}"
+      OUTPUT "${IMPORT_STAMP}" "${BIN}/arg0.data"
       BYPRODUCTS ${_SINGLE_FORWARD_BYPRODUCTS} ${MDL_IMPORT_EXTRA_BYPRODUCTS}
       COMMAND ${_IMPORT_ENV}
               "${Python3_EXECUTABLE}" "${MDL_IMPORT_SCRIPT}"
