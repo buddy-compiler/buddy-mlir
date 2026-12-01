@@ -35,14 +35,11 @@ shape. For direct CMake builds, select the spec with `BUDDY_EMBEDDINGGEMMA_SPEC`
 the build target is `embeddinggemma_rax`.
 
 For a compiled batch of size B, pass `--prompt-file` with exactly B input
-lines and `--batch-size B`. Use `--no-stats` for JSON output only; keep stats
-enabled when benchmarking.
+lines and `--batch-size B`. Use `--no-stats` for JSON output only.
 
-Both checked-in specs set `num_threads` to 4; CMake defaults to 1 when the
-field is absent. This count is compiled into the model's OpenMP regions.
-Changing `OMP_NUM_THREADS` or benchmark `--threads` does not override it.
-To change it, update the spec and rebuild. Match benchmark `--threads` and
-the native HF thread count to this value.
+Both checked-in specs compile the model's OpenMP regions for four threads.
+Update `num_threads` in the spec and rebuild to change this count. CMake uses
+one thread if the field is omitted.
 
 ## SpacemiT K3
 
@@ -90,50 +87,25 @@ IME requires `batch_size * max_seq_len` divisible by 8. An F32 spec may set
   Keep the weight file intact during inference and publish replacements
   atomically, since truncating the mapped file in place can cause `SIGBUS`.
 
-`embeddinggemma_ime.py` retains the high/low split, scaling, three-product
-correction, and packed layout that `lower-linalg-to-ime` does not implement.
-It reuses the existing `k3_w4` matrix/RMSNorm bodies and shared `kernels_ime`
-lowering pipeline, including `lower-ime` and A100/VLEN validation. Its
-dependency on internal `k3_w4` helpers remains.
-
-## Benchmark and validate
-
-Evaluation tools and the full procedure are archived in the
-[reproducibility snapshot](https://github.com/buddy-compiler/buddy-mlir/blob/720b6ecf8c526208a623c502105bea8d5015af64/models/embeddinggemma/README.md#benchmark-and-validate).
-When testing the current checkout, use those tools with the **current source
-and specs**. Pass the current spec's absolute path through `prepare_workloads.py`
-`--spec`; archived default specs predate compile-time thread selection.
-Build the RAX from the current checkout, even if the tools run in a separate
-worktree. To reproduce historical measurements, use their recorded revisions.
-
-1. Generate workloads for B=1/2/4 and S=128/256/512 with `prepare_workloads.py`.
-   Generate golden outputs on the build host using `validate_accuracy.py` with
-   `--mode reference`, using the original HF SentenceTransformer in F32 and
-   matching tokenization, padding, truncation, and fixed shapes.
-2. Build a RAX for each spec, then run `benchmark.py` with native `buddy-cli`
-   on K3. Match inputs, CPU placement, and thread counts across configurations;
-   label F32 and `fp16_comp3` explicitly. The tools need Python 3.10+, NumPy,
-   and GNU `time`; a native HF comparison additionally needs PyTorch,
-   Transformers, SentenceTransformers, and `threadpoolctl`.
-3. Accept results only when `report.json` has `validation_passed: true`:
-   every embedding row must have cosine similarity > 0.99 and maximum
-   absolute error < 1e-5 against the HF golden. Logs and embeddings are in `runs/`.
-
-Each measured run starts a fresh process and times the first complete forward,
-excluding tokenization and model setup. Mapped-weight page faults may occur
-inside that interval. Peak RSS covers the whole process. Throughput derives
-from forward latency; tokens/s counts valid tokens including BOS/EOS.
+`embeddinggemma_ime.py` implements the compensated operand split, scaling,
+correction, and packed layout. It reuses the shared A100 MMA and F32 RMSNorm
+emitters and MLIR kernel builders. The shared `kernels_ime` pipeline lowers
+the generated module for A100.
 
 ## Recorded K3 results
 
 The final comparison covered batches 1, 2, and 4 at 128, 256, and 512 tokens on
 four A100 cores with four threads. Each configuration had three measured runs
-per shape with warm weight pages and a fresh process per run. The optimized RAX
-(`51b8ba5a`, `fp16_comp3`) was 23.24–38.24× faster on the first forward than
-the F32 RAX baseline (`9c8e15c7`) and 7.11–19.03× faster than native HF F32.
-Peak process RSS fell 71.6–93.5% relative to the RAX baseline. All 81 measured
-runs passed the embedding gate. The optimized RAX reached a maximum absolute
-error of 5.66e-7 and a minimum cosine similarity of 0.9999999999976 against HF F32.
+per shape with warm weight pages and a fresh process per run. First-forward
+latency excludes tokenization and model setup. Peak RSS covers the whole
+process.
+
+The optimized RAX (`51b8ba5a`, `fp16_comp3`) was 23.24–38.24× faster on the
+first forward than the F32 RAX baseline (`9c8e15c7`) and 7.11–19.03× faster
+than native HF F32. Peak process RSS fell 71.6–93.5% relative to the RAX
+baseline. All 81 measured runs met the HF F32 accuracy gate of cosine
+similarity > 0.99 and maximum absolute error < 1e-5. The optimized RAX reached
+a maximum absolute error of 5.66e-7 and a minimum cosine similarity of
+0.9999999999976.
 These speedups include a change in precision. Full workload tables and
-profiling are in [PR #1070](https://github.com/buddy-compiler/buddy-mlir/pull/1070);
-stage-by-stage measurements remain in the reproducibility snapshot above.
+profiling are in [PR #1070](https://github.com/buddy-compiler/buddy-mlir/pull/1070).
