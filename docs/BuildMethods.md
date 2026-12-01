@@ -53,7 +53,7 @@ $ ninja check-buddy
 
 ## Build with Nix
 
-This repository provides Nix flake support for reproducible builds. Follow the [Nix installation instructions](https://nixos.org/manual/nix/stable/installation/installation.html) and enable [flake features](https://nixos.wiki/wiki/Flakes#Other_Distros.2C_without_Home-Manager) to set up Nix on your system.
+This repository provides Nix flake support for reproducible builds. Follow the [Nix installation instructions](https://nixos.org/manual/nix/stable/installation/index.html) and enable [flake features](https://nixos.org/manual/nix/stable/command-ref/new-cli/nix3-flake.html) to set up Nix on your system.
 
 ### Development Environment
 

@@ -327,7 +327,7 @@ vfmadot3 vd, vs1, vs2
 - `vs1` (source 1): Input matrix A (reads VS1 and VS1+1, 64 elements for sliding)
 - `vs2` (source 2): Input matrix B
 
-> **Note**: The `vmadot1/2/3` instructions currently have a funct7 encoding issue (see [SpacemiT Issue #2](https://github.com/user/repo/issues/2)). Assembly generation works, but machine code may be incorrect until resolved.
+> **Note**: The `vmadot1/2/3` instructions currently have a funct7 encoding issue (see SpacemiT Issue #2). Assembly generation works, but machine code may be incorrect until resolved.
 
 #### 4. Dynamic Sliding-Window Instructions (vmadotn/vfmadotn)
 

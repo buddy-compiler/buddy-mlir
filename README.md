@@ -230,8 +230,8 @@ builds LLVM and buddy_mlir, and writes artifacts to:
 - `./build-docker/x86_64/<py_tag>/target`
 - `./build-docker/riscv64/<py_tag>/target`
 
-See [Manylinux release notes](./docs/ManylinuxReleaseNotes.md) for current
-known build notes.
+See the [manylinux build workflow](.github/workflows/build-manylinux.yml) for the
+current build and release steps.
 
 Install and test the wheel:
 
@@ -254,7 +254,7 @@ frontend. Buddy consumes verified standard buffer Contracts and owns BOSCAME
 planning, emission and firmware construction. All Triton Python examples and the
 ViT model live in `triton-riscv/examples/BOSCAMEFPGA`. Buddy's three standalone
 examples live in `examples/BOSCAMEFPGA` and start at `kernel.frontend.mlir`.
-See [Triton Contract handoff](docs/TritonContract.md).
+See [Kernel Contract v1](docs/KernelContract.md).
 
 BOSCAME reading map:
 
@@ -274,6 +274,10 @@ To maintain code quality, this project provides pre-commit checks:
 ```
 pre-commit install
 ```
+
+The checks include a dead link check for the Markdown documentation (`node` >= 20
+and network access are required for it); its exceptions and timeouts live in
+[`.markdown-link-check.config`](./.markdown-link-check.config).
 
 ## How to Cite
 

@@ -30,7 +30,7 @@ Host-side dialect demos:
 | Example | Status | Notes |
 | --- | --- | --- |
 | [`hello/`](hello/) | Working | NH UART; no RA / AME |
-| [`layernorm_197x768/`](layernorm_197x768/) | Contract backend | Starts from checked-in `kernel.frontend.mlir` |
+| `layernorm_197x768/` | Contract backend | Starts from checked-in `kernel.frontend.mlir` |
 | [`matmul_i8_*`](./) | Contract backend | Same handoff pattern |
 
 Add new operators as sibling directories with their own short README for build
