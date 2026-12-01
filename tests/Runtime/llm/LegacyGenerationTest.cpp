@@ -51,9 +51,9 @@ void require(bool condition, const std::string &message) {
 }
 
 void checkTokenCapacity(const std::string &vocabPath) {
-  const std::vector<size_t> expected = {151646, 151646, 151644, kA,
+  const std::vector<size_t> expected = {151646, 151644, kA,
                                         151645, 151648, 198};
-  for (size_t capacity : {1, 6, 7, 8}) {
+  for (size_t capacity : {1, 5, 6, 7}) {
     Text<size_t, 2> tokens("A");
     tokens.tokenizeDeepSeekR1(vocabPath, capacity);
     require(tokens.getTokenCnt() == 1 && tokens.getData()[0] == kA,
@@ -95,7 +95,7 @@ void checkTokenCapacity(const std::string &vocabPath) {
   require(rejected && tooLong.getTokenCnt() == 0,
           "oversized text was not rejected before writing tokens");
 
-  // An empty sequence still needs room for all six template tokens.
+  // An empty sequence still needs room for all five template tokens.
   Text<size_t, 2> empty("");
   empty.tokenizeDeepSeekR1(vocabPath, 0);
   rejected = false;
@@ -106,6 +106,16 @@ void checkTokenCapacity(const std::string &vocabPath) {
   }
   require(rejected && empty.getTokenCnt() == 0,
           "zero-capacity template was not rejected");
+
+  Text<size_t, 2> emptyExactFit("");
+  emptyExactFit.tokenizeDeepSeekR1(vocabPath, 5);
+  applyDefaultDeepSeekR1Template(emptyExactFit);
+  const std::vector<size_t> emptyExpected = {151646, 151644, 151645, 151648,
+                                             198};
+  require(emptyExactFit.getTokenCnt() == emptyExpected.size() &&
+              std::equal(emptyExpected.begin(), emptyExpected.end(),
+                         emptyExactFit.getData()),
+          "empty prompt template token sequence changed");
 }
 
 Frame logits(size_t vocabSize,
@@ -283,15 +293,14 @@ void checkRun(FakeSession &session, Sampler &sampler, const TextCodec &codec,
   require(session.decodedTokens == golden.decodedTokens,
           label + " decode token order mismatch");
   require(session.promptTokens ==
-              std::vector<size_t>(
-                  {151646, 151646, 151644, kA, 151645, 151648, 198}),
+              std::vector<size_t>({151646, 151644, kA, 151645, 151648, 198}),
           label + " real DeepSeek prompt encoding changed");
   std::vector<int> expectedOffsets(golden.decodedTokens.size() + 1, 0);
-  expectedOffsets.front() = 6;
+  expectedOffsets.front() = 5;
   require(session.logitOffsets == expectedOffsets,
           label + " prefill/decode logits offset mismatch");
   require(session.position() ==
-              7 + static_cast<int>(golden.decodedTokens.size()),
+              6 + static_cast<int>(golden.decodedTokens.size()),
           label + " session position mismatch");
 }
 
@@ -336,20 +345,20 @@ int main(int argc, char **argv) {
     // These are historical CLI semantics: the budget includes prompt tokens,
     // the prefill sample is unconditional, and only decode calls are counted.
     for (bool jsonl : {false, true}) {
-      for (int budget : {1, 7})
+      for (int budget : {1, 6})
         checkRun(session, sampler, codec, vocabPath, fixtureDir, budget, jsonl,
                  {"prefill-limit", "A", {}, true});
-      checkRun(session, sampler, codec, vocabPath, fixtureDir, 8, jsonl,
+      checkRun(session, sampler, codec, vocabPath, fixtureDir, 7, jsonl,
                {"decode-limit", "AB", {kA}, true});
-      for (int budget : {9, 0, -1})
+      for (int budget : {8, 0, -1})
         checkRun(session, sampler, codec, vocabPath, fixtureDir, budget, jsonl,
                  greedy);
       FakeSession eosSession({logits(vocabSize, {{kEos, 10.0f}})});
       checkRun(eosSession, sampler, codec, vocabPath, fixtureDir, 1, jsonl,
                {"first-eos", "", {}});
     }
-    // CHECK: legacy budgets 1/7/8/9/0/-1 and first-token EOS: passed
-    std::cout << "legacy budgets 1/7/8/9/0/-1 and first-token EOS: passed\n";
+    // CHECK: legacy budgets 1/6/7/8/0/-1 and first-token EOS: passed
+    std::cout << "legacy budgets 1/6/7/8/0/-1 and first-token EOS: passed\n";
 
     // The prompt's A is absent from repetition history. Two generated As apply
     // the penalty twice: 8 / 2 / 2 < 3. Deduplicating history would produce A.
