@@ -27,6 +27,7 @@ from buddy.compiler.graph.operation import (
 )
 from buddy.compiler.graph.transform import k3_w4 as k3
 from buddy.compiler.graph.transform.a100_mma import emit_fp16_mma_8x64
+from buddy.compiler.graph.transform.graph_rewriter import GraphRewriter
 from buddy.compiler.graph.transform.rmsnorm import emit_rmsnorm, match_rmsnorm
 from buddy_mlir import ir
 from buddy_mlir.dialects import arith, bufferization, cf, func, memref, scf
@@ -213,7 +214,7 @@ def rewrite_graph(graph, rows):
         raise ValueError(
             "Linear IME requires batch_size * max_seq_len divisible by 8"
         )
-    rw = k3._Rewriter(graph, rows, 0)
+    rw = GraphRewriter(graph, call_prefix="k3call")
     _rewrite_rmsnorm(rw, rows)
     counts = Counter()
     for node in list(graph.body):

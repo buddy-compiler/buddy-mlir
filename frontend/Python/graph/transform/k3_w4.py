@@ -75,7 +75,6 @@ from ..operation import (
     MoEExpertsOp,
     MulOp,
     NegOp,
-    OutputOp,
     PermuteOp,
     PlaceholderOp,
     ReshapeOp,
@@ -89,6 +88,7 @@ from ..operation import (
 from ..operation import AddOp as _AddOp
 from ..type import TensorDType
 from .a100_mma import emit_fp16_mma_8x64
+from .graph_rewriter import GraphRewriter
 from .rmsnorm import emit_rmsnorm, match_rmsnorm
 
 # The version of the packed weight layout below (pack_tiles, pack_ime). Bump
@@ -250,7 +250,7 @@ def kernel_spec(
 # ---------------------------------------------------------------------------
 
 
-class _Rewriter:
+class _Rewriter(GraphRewriter):
     """The graph rewrite. The weight packing and the kernel names are those
     of the K3 kernels; another kernel collection (graph/transform/a210_w4.py)
     subclasses it with its own (PREFIX, pack_q4, pack_glu, kernel_spec)."""
@@ -266,12 +266,9 @@ class _Rewriter:
         ime_weights=None,
         cache=None,
     ):
-        self.g = graph
+        super().__init__(graph, call_prefix="k3call")
         self.m = m
         self.threads = threads
-        self.refs = graph._params_ref
-        self.kernels = {}
-        self.uid = 0
         # The kernels of m rows run on the matrix engine and record their
         # weights in ime_weights; or (the other graph) the weights in
         # ime_weights get the same second, IME-layout copy, unused.
@@ -329,91 +326,12 @@ class _Rewriter:
 
     # -- bookkeeping helpers ------------------------------------------------
 
-    def param_index(self, name):
-        for i, p in enumerate(self.g.params):
-            if p.name == name:
-                return i
-        return None
-
-    def weight(self, name) -> numpy.ndarray:
-        return self.refs[self.param_index(name)].detach().float().numpy()
-
-    def set_param(self, name, array: numpy.ndarray, dtype: TensorDType):
-        i = self.param_index(name)
-        node = self.g.node_table[name]
-        node.tensor_meta["shape"] = torch.Size(list(array.shape))
-        node.tensor_meta["dtype"] = dtype
-        self.refs[i] = torch.from_numpy(numpy.ascontiguousarray(array))
-
     def drop_param(self, name):
         i = self.param_index(name)
         node = self.g.node_table[name]
         assert not node._children, (name, node._children)
         self.g.delete_node(node, [])
         del self.refs[i]
-
-    def unlink(self, node):
-        for p in node._parents:
-            pn = self.g.node_table.get(p)
-            if pn is not None and node.name in pn._children:
-                pn._children.remove(node.name)
-
-    def delete(self, node):
-        """Delete a node whose children are all gone."""
-        assert not node._children, (node.name, node._children)
-        self.unlink(node)
-        self.g.delete_node(node, [])
-
-    def link(self, node, parents):
-        node._parents = list(parents)
-        for p in parents:
-            self.g.node_table[p]._children.append(node.name)
-
-    def insert_before(self, anchor, node):
-        idx = self.g.body.index(anchor)
-        self.g.body.insert(idx, node)
-        self.g.node_table[node.name] = node
-        # body indices of inputs / params after idx shift by one
-        self.g._inputs = [i + 1 if i >= idx else i for i in self.g._inputs]
-        self.g._fake_params = [
-            i + 1 if i >= idx else i for i in self.g._fake_params
-        ]
-
-    def replace(self, old, new):
-        """Put `new` in place of `old` (same name): keeps old's children."""
-        assert new.name == old.name
-        self.unlink(old)
-        idx = self.g.body.index(old)
-        self.g.body[idx] = new
-        self.g.node_table[new.name] = new
-        new._children = old._children
-
-    def call(self, spec, args, out_shapes, anchor):
-        self.kernels[spec["name"]] = spec
-        self.uid += 1
-        multi = len(out_shapes) > 1
-        node = CallExternalOp(
-            call_func_name=spec["name"],
-            args=args,
-            args_index=[0] * len(args),
-            tensor_meta={
-                "shape": (
-                    [list(s) for s in out_shapes]
-                    if multi
-                    else list(out_shapes[0])
-                ),
-                "dtype": (
-                    [TensorDType.Float32] * len(out_shapes)
-                    if multi
-                    else TensorDType.Float32
-                ),
-            },
-            name=f"k3call_{self.uid}",
-            written_args=[],  # the kernels only read their arguments
-        )
-        self.insert_before(anchor, node)
-        self.link(node, args)
-        return node
 
     def getitem(self, old, call, index, shape):
         """Put call[index] in place of `old`."""
@@ -429,24 +347,6 @@ class _Rewriter:
         self.replace(old, gi)
         gi._parents = [call.name]
         call._children.append(gi.name)
-
-    @staticmethod
-    def _weight_arg(node):
-        if isinstance(node, MatmulOp):
-            return 0, 1, None
-        if isinstance(node, AddMMOp):
-            return 1, 2, 0
-        return None
-
-    def is_linear(self, node):
-        pos = self._weight_arg(node)
-        if pos is None:
-            return False
-        w = str(node.args[pos[1]])
-        return (
-            isinstance(self.g.node_table.get(w), PlaceholderOp)
-            and self.param_index(w) is not None
-        )
 
     # -- rewrites -----------------------------------------------------------
 
@@ -1011,18 +911,6 @@ class _Rewriter:
             if isinstance(n, CallExternalOp)
         }
         self.kernels = {k: v for k, v in self.kernels.items() if k in used}
-
-    def remove_dead(self):
-        """Delete computed nodes nothing uses (outputs are children)."""
-        changed = True
-        while changed:
-            changed = False
-            for node in list(self.g.body):
-                if isinstance(node, (PlaceholderOp, OutputOp)):
-                    continue
-                if not node._children:
-                    self.delete(node)
-                    changed = True
 
 
 def k3_w4_rewrite(
