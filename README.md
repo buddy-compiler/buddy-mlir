@@ -275,10 +275,6 @@ To maintain code quality, this project provides pre-commit checks:
 pre-commit install
 ```
 
-The checks include a dead link check for the Markdown documentation (`node` >= 20
-and network access are required for it); its exceptions and timeouts live in
-[`.markdown-link-check.config`](./.markdown-link-check.config).
-
 ## How to Cite
 
 If you find our project and research useful or refer to it in your own work, please cite the survey paper in which the Buddy Compiler design was first proposed:
