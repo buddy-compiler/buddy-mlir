@@ -51,6 +51,7 @@ target_link_libraries(buddy-opt
   BuddyGemmini
   LowerGemminiPass
   LowerLinalgToBOSCAMEPass
+  LowerLinalgToAMEPass
   BuddyKernelContract
   LowerLinalgToGemminiPass
   LowerLinalgToIMEPass
@@ -59,6 +60,8 @@ target_link_libraries(buddy-opt
   LowerIMEPass
   BuddyAME
   BuddyAMETransforms
+  BuddyXSAIAME
+  BuddyXSAIAMETransforms
   BuddyXTAME
   BuddyXTAMETransforms
   BuddyBOSCAME
@@ -78,6 +81,9 @@ target_link_libraries(buddy-opt
   TosaElementwiseFusion
   AssumeTightMemRefLayoutPass
   StaticizeMemRefLayoutPass
+  ElideMaskedTileCopiesPass
+  OptimizeMaskedTileMemoryPasses
+  OptimizeLinalgReductionPasses
   EliminateMemRefCopyPass
   EliminateLargeZeroConstants
   TraceInsert

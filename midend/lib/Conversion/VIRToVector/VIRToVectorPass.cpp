@@ -69,6 +69,8 @@
 #include "VIR/VIROps.h"
 #include "VIR/VIRTypes.h"
 
+#include "RegisterPressure.h"
+
 using namespace mlir;
 using namespace buddy;
 
@@ -154,6 +156,23 @@ static std::optional<vector::CombiningKind> combiningKindOf(StringRef kind) {
 /// The reductions the active-length (VP) lowering handles: floating-point add
 /// (ordered, or reassociable) and maxnum. A region with any other reduction
 /// keeps the fixed-VL lowering with its halving tail.
+// The matmul loop computes VL from its vector width and, for RVV, vscale.
+static bool isFullMatmulTile(Value vl, int64_t width, bool scalable) {
+  if (!scalable)
+    return getConstantIntValue(vl) == width;
+  if (width == 1 && vl.getDefiningOp<vector::VectorScaleOp>())
+    return true;
+  auto product = vl.getDefiningOp<arith::MulIOp>();
+  if (!product)
+    return false;
+  auto matches = [&](Value multiplier, Value scale) {
+    return getConstantIntValue(multiplier) == width &&
+           scale.getDefiningOp<vector::VectorScaleOp>();
+  };
+  return matches(product.getLhs(), product.getRhs()) ||
+         matches(product.getRhs(), product.getLhs());
+}
+
 static bool isAVLReduction(vir::ReduceOp op) {
   auto kind = op->getAttrOfType<StringAttr>("kind");
   if (!kind || (kind.getValue() != "add" && kind.getValue() != "maxnum"))
@@ -561,7 +580,8 @@ static int hostRvvVlen() {
 /// live at once fit in the registers.
 VectorType vectorTypeHelper(Region &srcRegion, Type anchorType,
                             bool useScalable, bool verbose, int rvvVlen,
-                            unsigned indexBitWidth, int64_t rows = 1,
+                            unsigned indexBitWidth, int targetVectorBits = 0,
+                            int targetVectorRegs = 0, int64_t rows = 1,
                             bool *fits = nullptr) {
 #define VERBOSE_ANALYSIS_INFO(info)                                            \
   if (verbose) {                                                               \
@@ -573,7 +593,14 @@ VectorType vectorTypeHelper(Region &srcRegion, Type anchorType,
   // a reasonable generic SIMD nominal.
   int vectorRegBitWidth = 128;
   int totalVectorRegs = 16;
-  if (rvvVlen > 0) {
+  if (targetVectorBits > 0) {
+    // Use the explicit target register file for the pressure analysis.
+    vectorRegBitWidth = targetVectorBits;
+    totalVectorRegs = targetVectorRegs;
+    VERBOSE_ANALYSIS_INFO("--- Fixed vector target: "
+                          << targetVectorBits << " bits x " << targetVectorRegs
+                          << " registers ---\n");
+  } else if (rvvVlen > 0) {
     // A RISC-V Vector target (e.g. a cross compilation): the host is not
     // looked at.
     vectorRegBitWidth = rvvVlen;
@@ -633,33 +660,11 @@ VectorType vectorTypeHelper(Region &srcRegion, Type anchorType,
   //
   // On RVV, a broadcast scalar that only feeds the scalar operand of
   // arithmetic (vfmul.vf, vfmacc.vf, ...) stays in a scalar register and is
-  // not counted. Such an instruction has one scalar operand: if the other
-  // operand (the other multiplicand of an fma) is a broadcast too, both are
-  // counted.
+  // not counted (isRVVScalarOperand).
   Operation *setVL = srcRegion.getParentOp();
   Liveness liveness(setVL);
-  auto isScalarOperand = [](Value v) {
-    if (!v.getDefiningOp<vir::BroadcastOp>())
-      return false;
-    return llvm::all_of(v.getUses(), [](OpOperand &use) {
-      Operation *user = use.getOwner();
-      unsigned n = use.getOperandNumber();
-      // a multiplicand of an fma, not the addend, or an operand of a binary
-      // op
-      bool binary =
-          isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
-              arith::MaximumFOp, arith::MinimumFOp, arith::MaxNumFOp,
-              arith::MinNumFOp, arith::AddIOp, arith::SubIOp, arith::MulIOp>(
-              user);
-      if (!(isa<vir::FMAOp>(user) && n < 2) && !binary)
-        return false;
-      Value other = user->getOperand(1 - n);
-      return !other.getDefiningOp<vir::BroadcastOp>();
-    });
-  };
   auto isDynamic = [&](Value v) {
-    return isa<vir::DynamicVectorType>(v.getType()) &&
-           !(rvvVlen > 0 && isScalarOperand(v));
+    return vir::takesVectorRegisters(v, /*rvv=*/rvvVlen > 0);
   };
   // the live range in each block of its dynamic vectors, as
   // LivenessBlockInfo::currentlyLiveValues has them, found once per block
@@ -834,11 +839,12 @@ public:
   VIRSetVLLowering(LLVMTypeConverter &converter, bool useScalable,
                    int vectorWidth, bool verbose, bool useCustomVecWid,
                    int rvvVlen, bool rvvVlenExact, bool zvfbfmin,
-                   bool useAVLLoop)
+                   bool useAVLLoop, int targetVectorBits, int targetVectorRegs)
       : ConvertOpToLLVMPattern<vir::SetVLOp>(converter),
         useScalable(useScalable), vectorWidth(vectorWidth), verbose(verbose),
         useCustomVecWid(useCustomVecWid), rvvVlen(rvvVlen),
-        rvvVlenExact(rvvVlenExact), zvfbfmin(zvfbfmin), useAVLLoop(useAVLLoop) {
+        rvvVlenExact(rvvVlenExact), zvfbfmin(zvfbfmin), useAVLLoop(useAVLLoop),
+        targetVectorBits(targetVectorBits), targetVectorRegs(targetVectorRegs) {
   }
 
 private:
@@ -854,6 +860,8 @@ private:
   // the target has Zvfbfmin (rvv-mattr): RVV holds bf16 vectors
   bool zvfbfmin;
   bool useAVLLoop;
+  int targetVectorBits;
+  int targetVectorRegs;
   // set when lowerBlock meets an op it does not lower
   mutable bool unsupportedOp = false;
 
@@ -888,6 +896,46 @@ private:
       }
     }
     return Type{};
+  }
+
+  /// Whether a value of `region`, or of a region nested in it, is a dynamic
+  /// vector (of any scaling factor)
+  static bool hasDynamicVector(Region &region) {
+    auto isDynamic = [](Type type) {
+      return isa<vir::DynamicVectorType>(type);
+    };
+    return region
+        .walk([&](Operation *op) {
+          if (llvm::any_of(op->getOperandTypes(), isDynamic) ||
+              llvm::any_of(op->getResultTypes(), isDynamic))
+            return WalkResult::interrupt();
+          for (Region &inner : op->getRegions())
+            for (Block &block : inner)
+              if (llvm::any_of(block.getArgumentTypes(), isDynamic))
+                return WalkResult::interrupt();
+          return WalkResult::advance();
+        })
+        .wasInterrupted();
+  }
+
+  /// Whether the ops of `region`, and of the regions nested in it, have no
+  /// memory effect but reads
+  static bool onlyReads(Region &region) {
+    return !region
+                .walk([](Operation *op) {
+                  if (op->hasTrait<OpTrait::HasRecursiveMemoryEffects>())
+                    return WalkResult::advance();
+                  auto iface = dyn_cast<MemoryEffectOpInterface>(op);
+                  if (!iface)
+                    return WalkResult::interrupt();
+                  SmallVector<MemoryEffects::EffectInstance> effects;
+                  iface.getEffects(effects);
+                  for (auto &effect : effects)
+                    if (!isa<MemoryEffects::Read>(effect.getEffect()))
+                      return WalkResult::interrupt();
+                  return WalkResult::advance();
+                })
+                .wasInterrupted();
   }
 
   /// Recursively lower operations within a given block
@@ -2435,10 +2483,10 @@ private:
     int64_t width =
         useCustomVecWid
             ? vectorWidth
-            : vectorTypeHelper(op.getRegion(), anchorType, scalable, verbose,
-                               rvvVlen,
-                               getTypeConverter()->getIndexTypeBitwidth(),
-                               llvm::product_of(layout))
+            : vectorTypeHelper(
+                  op.getRegion(), anchorType, scalable, verbose, rvvVlen,
+                  getTypeConverter()->getIndexTypeBitwidth(), targetVectorBits,
+                  targetVectorRegs, llvm::product_of(layout))
                   .getShape()[0];
     // Scalable vectors have width * vscale lanes at the vscale of the
     // target, rvv-vlen / 64: the code is for that VLEN only. Without it, a
@@ -2522,12 +2570,38 @@ private:
   matchAndRewrite(vir::SetVLOp op, vir::SetVLOp::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
+    Region &region = op.getRegion();
+
+    // A region of no dynamic vector (e.g. its unused vector ops erased by
+    // DCE): the vector length applies to none of its ops.
+    // - Without results, it runs once per chunk of lanes (none for vl 0),
+    //   and its only writes are stores of vir.reduce results (the verifier):
+    //   with none left, it reads and computes nothing it gives. It is
+    //   erased; its ops are not moved where they may not have run.
+    // - With results (a constant vl), its scalar ops run once: they are
+    //   those of the parent block, its results those of its yield.
+    bool noVector = !hasDynamicVector(region);
+    if (noVector && op.getNumResults() == 0) {
+      if (!onlyReads(region))
+        return op.emitError("a vir.set_vl without results and with no "
+                            "dynamic vector writes memory");
+      rewriter.eraseOp(op);
+      return success();
+    }
+    if (noVector) {
+      Block &block = region.front();
+      Operation *yield = block.getTerminator();
+      SmallVector<Value> results(yield->getOperands());
+      rewriter.inlineBlockBefore(&block, op);
+      rewriter.eraseOp(yield);
+      rewriter.replaceOp(op, results);
+      return success();
+    }
 
     //===------------------------------------------------------------------===//
     // Step 1: Recursive search for anchor type.
     //===------------------------------------------------------------------===//
     unsupportedOp = false;
-    Region &region = op.getRegion();
     Type anchorType = findAnchorTypeRecursive(region);
     if (anchorType)
       anchorType =
@@ -2621,7 +2695,16 @@ private:
     // scalable vectors but for the floats RVV does not hold
     bool scalable = useScalable && !needsFixedVectors(region, zvfbfmin);
     VectorType targetVectorType;
-    if (useCustomVecWid) {
+    auto matmulWidth = op->getAttrOfType<IntegerAttr>("vir.matmul_width");
+    if (matmulWidth) {
+      if (!matmulWidth.getValue().isSignedIntN(32) ||
+          matmulWidth.getInt() <= 0 ||
+          scalable != op->hasAttr("vir.matmul_scalable") ||
+          !leadingStaticDims.empty())
+        return op.emitError("incompatible VIR matmul tile width or layout");
+      vectorWid = matmulWidth.getInt();
+      targetVectorType = VectorType::get({vectorWid}, anchorType, {scalable});
+    } else if (useCustomVecWid) {
       if (verbose) {
         llvm::outs() << "Use user custom vector width = " << vectorWidth
                      << "\n";
@@ -2638,7 +2721,8 @@ private:
     } else {
       targetVectorType =
           vectorTypeHelper(region, anchorType, scalable, verbose, rvvVlen,
-                           getTypeConverter()->getIndexTypeBitwidth());
+                           getTypeConverter()->getIndexTypeBitwidth(),
+                           targetVectorBits, targetVectorRegs);
       vectorWid = int(targetVectorType.getShape()[0]);
     }
 
@@ -2671,14 +2755,24 @@ private:
       auto vecTy = cast<VectorType>(targetVectorType);
       std::optional<int64_t> constVl = getConstantIntValue(vlValue);
 
+      // A full tile already covers exactly one vector. Check its VL before
+      // bypassing strip mining so a width hint cannot change its extent.
+      if (matmulWidth && isFullMatmulTile(vlValue, vectorWid, scalable)) {
+        DenseMap<Value, Value> virSymbolTable;
+        lowerBlock(b, loc, &region.front(), virSymbolTable, zero, leadingIVs,
+                   targetVectorType, /*isTailLoop=*/false);
+        return;
+      }
+
       // A constant region that fits in one register group at the target's
       // minimum VLEN needs neither strip mining nor a scalar tail. Fixed
       // vectors carry the exact AVL through vector-to-LLVM lowering and stay
       // correct when executed with a larger hardware VLEN as well.
       // Fixed i1 memory vectors are scalarized lane by lane; preserve their
       // scalable byte-vector lowering instead of unrolling those accesses.
-      if (vecTy.isScalable() && rvvVlenExact && !hasI1Memory && constVl &&
-          *constVl > 0 && *constVl <= int64_t(vectorWid) * (rvvVlen / 64)) {
+      if (!matmulWidth && vecTy.isScalable() && rvvVlenExact && !hasI1Memory &&
+          constVl && *constVl > 0 &&
+          *constVl <= int64_t(vectorWid) * (rvvVlen / 64)) {
         DenseMap<Value, Value> virSymbolTable;
         lowerBlock(b, loc, &region.front(), virSymbolTable, zero, leadingIVs,
                    VectorType::get({*constVl}, vecTy.getElementType()),
@@ -2719,8 +2813,10 @@ private:
       // target VLEN. The accepted one-group constant path above stays first.
       // Longer/unknown regions retain the unpredicated, fixed-VL main loop:
       // VP arithmetic can prevent strength reduction and dead-copy removal.
-      bool useShortAVL = canUseAVL && rvvVlenExact && constVl && *constVl > 0 &&
-                         *constVl <= 2 * int64_t(vectorWid) * (rvvVlen / 64);
+      bool useShortAVL =
+          canUseAVL && (matmulWidth ||
+                        (rvvVlenExact && constVl && *constVl > 0 &&
+                         *constVl <= 2 * int64_t(vectorWid) * (rvvVlen / 64)));
       if (useShortAVL) {
         Value step = arith::MulIOp::create(
             b, loc, vlStep, vector::VectorScaleOp::create(b, loc));
@@ -2740,11 +2836,14 @@ private:
         return;
       }
       Value tailStart;
-      if (cast<VectorType>(targetVectorType).isScalable()) {
+      if (vecTy.isScalable() || targetVectorBits > 0 || matmulWidth) {
+        // Explicit fixed targets also use SCF for runtime loop bounds.
         // A scalable vector has vectorWid * vscale lanes: the step, and with
         // it the end of the main loop, are runtime values.
-        Value step = arith::MulIOp::create(
-            b, loc, vlStep, vector::VectorScaleOp::create(b, loc));
+        Value step = vlStep;
+        if (vecTy.isScalable())
+          step = arith::MulIOp::create(b, loc, vlStep,
+                                       vector::VectorScaleOp::create(b, loc));
         Value vlRem = arith::RemSIOp::create(b, loc, vlValue, step);
         tailStart = arith::SubIOp::create(b, loc, vlValue, vlRem);
         scf::ForOp::create(
@@ -2819,7 +2918,8 @@ private:
       // 512 bits are 64 i8, 32 f16, 8 f64 lanes: other element types,
       // instructions and cores may have another best size, for a target
       // cost model to give.
-      {
+      // An explicit fixed target uses the full width and a scalar tail.
+      if (targetVectorBits == 0 && (!matmulWidth || scalable)) {
         bool scalable = vecTy.isScalable();
         Type elem = vecTy.getElementType();
         int64_t elemBits = elem.isIndex()
@@ -2876,7 +2976,7 @@ private:
                    /*targetVectorType=*/Type{},
                    /*isTailLoop=*/true);
       };
-      if (cast<VectorType>(targetVectorType).isScalable()) {
+      if (vecTy.isScalable() || targetVectorBits > 0 || matmulWidth) {
         // Inside the loops over leading static dims, the scalable tailStart
         // is not a valid affine symbol (its remsi divisor is not provably
         // nonzero), so the tail loop is an scf.for as well.
@@ -2954,14 +3054,13 @@ private:
 
 } // end anonymous namespace
 
-void populateVIRToVectorConversionPatterns(LLVMTypeConverter &converter,
-                                           RewritePatternSet &patterns,
-                                           bool useScalable, int vectorWidth,
-                                           bool verbose, bool useCustomVecWid,
-                                           int rvvVlen, bool rvvVlenExact,
-                                           bool zvfbfmin, bool useAVLLoop) {
+void populateVIRToVectorConversionPatterns(
+    LLVMTypeConverter &converter, RewritePatternSet &patterns, bool useScalable,
+    int vectorWidth, bool verbose, bool useCustomVecWid, int rvvVlen,
+    bool rvvVlenExact, bool zvfbfmin, bool useAVLLoop, int targetVectorBits,
+    int targetVectorRegs) {
   // clang-format off
-  patterns.add<VIRSetVLLowering>(converter, useScalable, vectorWidth, verbose, useCustomVecWid, rvvVlen, rvvVlenExact, zvfbfmin, useAVLLoop);
+  patterns.add<VIRSetVLLowering>(converter, useScalable, vectorWidth, verbose, useCustomVecWid, rvvVlen, rvvVlenExact, zvfbfmin, useAVLLoop, targetVectorBits, targetVectorRegs);
   // clang-format on
 }
 
@@ -3306,7 +3405,7 @@ static void jamStripMinedLoops(ModuleOp module, bool useScalable, int rvvVlen,
   AliasAnalysis aa(module);
   SmallVector<std::pair<vir::SetVLOp, scf::ForOp>> loops;
   module.walk([&](vir::SetVLOp setVL) {
-    if (setVL->getNumResults() != 0)
+    if (setVL->getNumResults() != 0 || setVL->hasAttr("vir.matmul_width"))
       return;
     setVL.getRegion().walk<WalkOrder::PreOrder>([&](scf::ForOp loop) {
       if (!isJammable(loop, aa))
@@ -3342,6 +3441,7 @@ static void jamStripMinedLoops(ModuleOp module, bool useScalable, int rvvVlen,
             trial->getRegion(0), anchor,
             useScalable && !needsFixedVectors(setVL.getRegion(), zvfbfmin),
             /*verbose=*/false, rvvVlen, indexBitWidth,
+            /*targetVectorBits=*/0, /*targetVectorRegs=*/0,
             /*rows=*/1, &fits);
       }
       trial->erase();
@@ -3671,6 +3771,18 @@ public:
       llvm::cl::desc("Vector width for fixed/scalable vectors (default: 4)"),
       llvm::cl::init(DEFAULT_VECTOR_WIDTH)};
 
+  Option<int> targetVectorBits{
+      *this, "target-vector-bits",
+      llvm::cl::desc("Fixed target vector register width in bits, paired with "
+                     "target-vector-regs"),
+      llvm::cl::init(0)};
+
+  Option<int> targetVectorRegs{
+      *this, "target-vector-regs",
+      llvm::cl::desc("Fixed target vector register count, paired with "
+                     "target-vector-bits"),
+      llvm::cl::init(0)};
+
   Option<int> rvvVlen{
       *this, "rvv-vlen",
       llvm::cl::desc("VLEN in bits of a RISC-V Vector target: without "
@@ -3743,6 +3855,24 @@ void VIRToVectorPass::runOnOperation() {
   target.addLegalOp<UnrealizedConversionCastOp>();
   LLVMTypeConverter converter(context);
   RewritePatternSet patterns(context);
+  bool explicitFixedTarget = targetVectorBits.getNumOccurrences() > 0 ||
+                             targetVectorRegs.getNumOccurrences() > 0;
+  if (explicitFixedTarget) {
+    if (targetVectorBits.getNumOccurrences() == 0 ||
+        targetVectorRegs.getNumOccurrences() == 0 || targetVectorBits < 8 ||
+        !llvm::has_single_bit(unsigned(targetVectorBits)) ||
+        targetVectorRegs <= 0) {
+      module.emitError("target-vector-bits must be a power of two >= 8 and "
+                       "target-vector-regs must be positive; specify both");
+      return signalPassFailure();
+    }
+    if (rvvVlen.getNumOccurrences() > 0 ||
+        useScalable.getNumOccurrences() > 0) {
+      module.emitError("target-vector-bits/regs cannot be combined with "
+                       "rvv-vlen or use-scalable");
+      return signalPassFailure();
+    }
+  }
   // RVV: VLEN is a power of two of at least 32 bits
   if (rvvVlen != 0 &&
       (rvvVlen < 32 || !llvm::has_single_bit(unsigned(rvvVlen)))) {
@@ -3766,7 +3896,7 @@ void VIRToVectorPass::runOnOperation() {
     vlen = 128;
   // Fixed vectors for the host: on a RISC-V host with V, those of its VLEN,
   // as for rvv-vlen
-  if (!useScalable && !useCustomVecWid && !exactVlen) {
+  if (!explicitFixedTarget && !useScalable && !useCustomVecWid && !exactVlen) {
     vlen = hostRvvVlen();
     if (verbose && vlen)
       llvm::outs() << "--- RISC-V Vector host: VLEN " << vlen << " ---\n";
@@ -3781,12 +3911,13 @@ void VIRToVectorPass::runOnOperation() {
     });
   // the loops of strip-mined regions jammed for the vectors sized for the
   // register pressure (not for a given vector-width)
-  if (!useCustomVecWid)
+  if (!useCustomVecWid && !explicitFixedTarget)
     jamStripMinedLoops(module, useScalable, vlen,
                        converter.getIndexTypeBitwidth(), zvfbfmin);
   populateVIRToVectorConversionPatterns(converter, patterns, useScalable,
                                         vectorWidth, verbose, useCustomVecWid,
-                                        vlen, exactVlen, zvfbfmin, useAVLLoop);
+                                        vlen, exactVlen, zvfbfmin, useAVLLoop,
+                                        targetVectorBits, targetVectorRegs);
   if (failed(applyPartialConversion(module, target, std::move(patterns))))
     return signalPassFailure();
   // a vir.set_vl left (its lowering reported why) fails the pass

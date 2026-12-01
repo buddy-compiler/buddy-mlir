@@ -20,6 +20,8 @@ set(LinkedLibs
   BuddyXTAMETransforms
   BuddyAME
   BuddyAMETransforms
+  BuddyXSAIAME
+  BuddyXSAIAMETransforms
   BuddyRHAL
   BuddyTile
   VIR
@@ -31,6 +33,7 @@ set(LinkedLibs
   LowerLinalgToTilePass
   LowerGemminiPass
   LowerLinalgToBOSCAMEPass
+  LowerLinalgToAMEPass
   LowerLinalgToGemminiPass
   LowerLinalgToIMEPass
   LowerIMEPass
@@ -46,6 +49,9 @@ set(LinkedLibs
   TosaElementwiseFusion
   AssumeTightMemRefLayoutPass
   StaticizeMemRefLayoutPass
+  ElideMaskedTileCopiesPass
+  OptimizeMaskedTileMemoryPasses
+  OptimizeLinalgReductionPasses
   EliminateMemRefCopyPass
   EliminateLargeZeroConstants
   TraceInsert
