@@ -25,12 +25,26 @@ from buddy.compiler.graph.operation import (
     PermuteOp,
     ViewOp,
 )
-from buddy.compiler.graph.transform import k3_w4 as k3
 from buddy.compiler.graph.transform.a100_mma import emit_fp16_mma_8x64
 from buddy.compiler.graph.transform.graph_rewriter import GraphRewriter
+from buddy.compiler.graph.transform.kernel_builder import (
+    KernelFunction,
+    memref_type,
+    parallel_loop,
+    transfer_read,
+    transfer_write,
+)
 from buddy.compiler.graph.transform.rmsnorm import emit_rmsnorm, match_rmsnorm
 from buddy_mlir import ir
-from buddy_mlir.dialects import arith, bufferization, cf, func, memref, scf
+from buddy_mlir.dialects import (
+    arith,
+    bufferization,
+    cf,
+    func,
+    memref,
+    scf,
+    vector,
+)
 from buddy_mlir.dialects import math as mlir_math
 
 KERNELS_MLIR = "embeddinggemma_ime.mlir"
@@ -285,7 +299,7 @@ def lower_calls(module):
                 raise ValueError(
                     "External kernels require rank-one or rank-two tensors"
                 )
-            return k3._memref(
+            return memref_type(
                 list(tensor_type.shape),
                 tensor_type.element_type,
                 [None] * tensor_type.rank,
@@ -312,11 +326,14 @@ def lower_calls(module):
                                 ).result
                                 for value in call.operands
                             ]
-                            out = k3._alloc(
-                                k3._memref(
+                            out = memref.alloc(
+                                memref_type(
                                     list(tensor_type.shape),
                                     tensor_type.element_type,
-                                )
+                                ),
+                                [],
+                                [],
+                                alignment=128,
                             )
                             destination = memref.CastOp(
                                 buffer_type(tensor_type), out
@@ -356,10 +373,23 @@ def lower_calls(module):
         module.operation.verify()
 
 
-def _half_ftz(fn, vector, value):
+class _KernelTypes:
+    """Scalar and memref types used by the EmbeddingGemma kernel wrappers."""
+
+    def __init__(self):
+        d = ir.ShapedType.get_dynamic_size()
+        self.i32 = ir.IntegerType.get_signless(32)
+        self.i64 = ir.IntegerType.get_signless(64)
+        self.f16 = ir.F16Type.get()
+        self.f32 = ir.F32Type.get()
+        self.mat = memref_type([d, d], self.f32, [None, 1])
+        self.row = memref_type([d], self.f32, [1])
+
+
+def _half_ftz(fn, result_type, value):
     """Round to FP16, flushing subnormals while preserving the sign of zero."""
-    half = k3._vec(8, ir.F16Type.get())
-    bits_type = k3._vec(8, ir.IntegerType.get_signless(16))
+    half = ir.VectorType.get([8], ir.F16Type.get())
+    bits_type = ir.VectorType.get([8], ir.IntegerType.get_signless(16))
     rounded = arith.TruncFOp(half, value).result
     bits = arith.BitcastOp(bits_type, rounded).result
     exp = arith.AndIOp(bits, fn.const(bits_type, 0x7C00)).result
@@ -369,19 +399,19 @@ def _half_ftz(fn, vector, value):
     sign = arith.AndIOp(bits, fn.const(bits_type, 0x8000)).result
     flushed = arith.SelectOp(tiny, sign, bits).result
     result = arith.BitcastOp(half, flushed).result
-    return result, arith.ExtFOp(vector, result).result
+    return result, arith.ExtFOp(result_type, result).result
 
 
 def _scale(fn, ty, x, m, k):
     """Compute the same per-tensor power-of-two scale as the offline split."""
-    vec = k3._vec(32, ty.f32)
+    vec = ir.VectorType.get([32], ty.f32)
     rows = scf.ForOp(fn.idx(0), fn.idx(m), fn.idx(1), [fn.const(vec, 0.0)])
     with ir.InsertionPoint(rows.body):
         cols = scf.ForOp(
             fn.idx(0), fn.idx(k), fn.idx(32), [rows.inner_iter_args[0]]
         )
         with ir.InsertionPoint(cols.body):
-            v = k3._read(
+            v = transfer_read(
                 vec,
                 x,
                 [rows.induction_variable, cols.induction_variable],
@@ -392,7 +422,9 @@ def _scale(fn, ty, x, m, k):
             ).result
             scf.YieldOp([peak])
         scf.YieldOp([cols.results[0]])
-    peak = k3._reduce(ty.f32, "maxnumf", rows.results[0])
+    peak = vector.reduction(
+        ty.f32, ir.Attribute.parse("#vector.kind<maxnumf>"), rows.results[0]
+    )
     bits = arith.BitcastOp(ty.i32, peak).result
     field = arith.ShRUIOp(bits, fn.const(ty.i32, 23)).result
     zero = arith.CmpFOp(
@@ -423,16 +455,17 @@ def _scale(fn, ty, x, m, k):
 
 def _kernel(ty, spec):
     m, k, n, exponent = (spec[x] for x in ("m", "k", "n", "exponent"))
-    fn = k3._Fn(spec["name"] + "_out", [ty.mat, ty.mat, ty.mat], [])
+    fn = KernelFunction(spec["name"] + "_out", [ty.mat, ty.mat, ty.mat], [])
     x, weight, out = fn.args
-    v8 = k3._vec(8, ty.f32)
+    v8 = ir.VectorType.get([8], ty.f32)
     with ir.InsertionPoint(fn.entry):
-        pack_type = k3._memref([m * k], ty.f16)
-        high, low = k3._alloc(pack_type), k3._alloc(pack_type)
+        pack_type = memref_type([m * k], ty.f16)
+        high = memref.alloc(pack_type, [], [], alignment=128)
+        low = memref.alloc(pack_type, [], [], alignment=128)
         scale, inverse = _scale(fn, ty, x, m, k)
-        scale_vector = k3._bcast(v8, scale)
-        restore = k3._mulf(inverse, fn.const(ty.f32, 2.0**-exponent))
-        body, (mb,) = k3._parallel(fn, [fn.idx(m // 8)])
+        scale_vector = vector.broadcast(v8, scale)
+        restore = arith.mulf(inverse, fn.const(ty.f32, 2.0**-exponent))
+        body, (mb,) = parallel_loop(fn, [fn.idx(m // 8)])
         with ir.InsertionPoint(body):
             kl = scf.ForOp(fn.idx(0), fn.idx(k // 8), fn.idx(1))
             with ir.InsertionPoint(kl.body):
@@ -440,33 +473,33 @@ def _kernel(ty, spec):
                 rl = scf.ForOp(fn.idx(0), fn.idx(8), fn.idx(1))
                 with ir.InsertionPoint(rl.body):
                     row = rl.induction_variable
-                    v = k3._read(
+                    v = transfer_read(
                         v8,
                         x,
                         [
-                            k3._addi(k3._muli(mb, fn.idx(8)), row),
-                            k3._muli(kk, fn.idx(8)),
+                            arith.addi(arith.muli(mb, fn.idx(8)), row),
+                            arith.muli(kk, fn.idx(8)),
                         ],
                         fn.const(ty.f32, 0.0),
                     )
-                    scaled = k3._mulf(v, scale_vector)
+                    scaled = arith.mulf(v, scale_vector)
                     hi, hi32 = _half_ftz(fn, v8, scaled)
-                    residual = k3._mulf(
-                        k3._subf(scaled, hi32), fn.const(v8, 2048.0)
+                    residual = arith.mulf(
+                        arith.subf(scaled, hi32), fn.const(v8, 2048.0)
                     )
                     lo, _ = _half_ftz(fn, v8, residual)
-                    at = k3._muli(
-                        k3._addi(
-                            k3._muli(
-                                k3._addi(k3._muli(mb, fn.idx(k // 8)), kk),
+                    at = arith.muli(
+                        arith.addi(
+                            arith.muli(
+                                arith.addi(arith.muli(mb, fn.idx(k // 8)), kk),
                                 fn.idx(8),
                             ),
                             row,
                         ),
                         fn.idx(8),
                     )
-                    k3._write(hi, high, [at])
-                    k3._write(lo, low, [at])
+                    transfer_write(hi, high, [at])
+                    transfer_write(lo, low, [at])
                     scf.YieldOp([])
                 scf.YieldOp([])
             scf.ReduceOp([], 0)
@@ -474,34 +507,42 @@ def _kernel(ty, spec):
         # Parameters are subviews of arg0.data. ExtractAlignedPointer does
         # not include their offset: include it explicitly, in bytes.
         offset = memref.ExtractStridedMetadataOp(weight).offset
-        weight_ptr = k3._addi(
-            k3._ptr_i64(ty, weight),
-            k3._muli(
+        weight_base = arith.index_cast(
+            ty.i64, memref.extract_aligned_pointer_as_index(weight)
+        )
+        weight_ptr = arith.addi(
+            weight_base,
+            arith.muli(
                 arith.IndexCastOp(ty.i64, offset).result, fn.const(ty.i64, 4)
             ),
         )
-        ah, al = k3._ptr_i64(ty, high), k3._ptr_i64(ty, low)
-        body, (tile,) = k3._parallel(fn, [fn.idx((m // 8) * (n // 64))])
+        ah, al = (
+            arith.index_cast(
+                ty.i64, memref.extract_aligned_pointer_as_index(buf)
+            )
+            for buf in (high, low)
+        )
+        body, (tile,) = parallel_loop(fn, [fn.idx((m // 8) * (n // 64))])
         with ir.InsertionPoint(body):
             mb = arith.RemUIOp(tile, fn.idx(m // 8)).result
-            nb = k3._divui(tile, fn.idx(m // 8))
+            nb = arith.divui(tile, fn.idx(m // 8))
             scope = memref.AllocaScopeOp([])
             block = scope.bodyRegion.blocks.append()
             with ir.InsertionPoint(block):
                 scratch = [
                     memref.AllocaOp(
-                        k3._memref([512], ty.f32), [], [], alignment=128
+                        memref_type([512], ty.f32), [], [], alignment=128
                     ).result
                     for _ in range(3)
                 ]
                 aoff = arith.IndexCastOp(
-                    ty.i64, k3._muli(mb, fn.idx(16 * k))
+                    ty.i64, arith.muli(mb, fn.idx(16 * k))
                 ).result
                 boff = arith.IndexCastOp(
-                    ty.i64, k3._muli(nb, fn.idx(128 * k))
+                    ty.i64, arith.muli(nb, fn.idx(128 * k))
                 ).result
-                bh = k3._addi(weight_ptr, boff)
-                bl = k3._addi(bh, fn.const(ty.i64, 2 * k * n))
+                bh = arith.addi(weight_ptr, boff)
+                bl = arith.addi(bh, fn.const(ty.i64, 2 * k * n))
                 for av, bv, cv in [
                     (ah, bh, scratch[0]),
                     (al, bh, scratch[1]),
@@ -511,9 +552,12 @@ def _kernel(ty, spec):
                         [],
                         MMA,
                         [
-                            k3._addi(av, aoff),
+                            arith.addi(av, aoff),
                             bv,
-                            k3._ptr_i64(ty, cv),
+                            arith.index_cast(
+                                ty.i64,
+                                memref.extract_aligned_pointer_as_index(cv),
+                            ),
                             fn.const(ty.i64, k // 8),
                             fn.const(ty.i64, 1024),
                         ],
@@ -524,29 +568,30 @@ def _kernel(ty, spec):
                     rl = scf.ForOp(fn.idx(0), fn.idx(8), fn.idx(1))
                     with ir.InsertionPoint(rl.body):
                         row = rl.induction_variable
-                        at = k3._addi(
-                            k3._muli(j, fn.idx(64)), k3._muli(row, fn.idx(8))
+                        at = arith.addi(
+                            arith.muli(j, fn.idx(64)),
+                            arith.muli(row, fn.idx(8)),
                         )
                         values = [
-                            k3._read(v8, buf, [at], fn.const(ty.f32, 0.0))
+                            transfer_read(v8, buf, [at], fn.const(ty.f32, 0.0))
                             for buf in scratch
                         ]
-                        correction = k3._mulf(
-                            k3._addf(values[1], values[2]),
+                        correction = arith.mulf(
+                            arith.addf(values[1], values[2]),
                             fn.const(v8, 2.0**-11),
                         )
-                        result = k3._mulf(
-                            k3._addf(values[0], correction),
-                            k3._bcast(v8, restore),
+                        result = arith.mulf(
+                            arith.addf(values[0], correction),
+                            vector.broadcast(v8, restore),
                         )
-                        k3._write(
+                        transfer_write(
                             result,
                             out,
                             [
-                                k3._addi(k3._muli(mb, fn.idx(8)), row),
-                                k3._addi(
-                                    k3._muli(nb, fn.idx(64)),
-                                    k3._muli(j, fn.idx(8)),
+                                arith.addi(arith.muli(mb, fn.idx(8)), row),
+                                arith.addi(
+                                    arith.muli(nb, fn.idx(64)),
+                                    arith.muli(j, fn.idx(8)),
                                 ),
                             ],
                         )
@@ -561,11 +606,11 @@ def _kernel(ty, spec):
 
 def _rms_kernel(ty, spec):
     """Adapt the existing F32 RMSNorm body to a caller-owned output."""
-    fn = k3._Fn(spec["name"] + "_out", [ty.mat, ty.row, ty.mat], [])
+    fn = KernelFunction(spec["name"] + "_out", [ty.mat, ty.row, ty.mat], [])
     x, weight, out = fn.args
     with ir.InsertionPoint(fn.entry):
         destination = memref.CastOp(
-            k3._memref([spec["m"], spec["k"]], ty.f32), out
+            memref_type([spec["m"], spec["k"]], ty.f32), out
         ).result
         emit_rmsnorm(
             x,
@@ -584,7 +629,7 @@ def gen_kernels(specs):
     with ir.Context(), ir.Location.unknown():
         module = ir.Module.create()
         with ir.InsertionPoint(module.body):
-            ty = k3._Types()
+            ty = _KernelTypes()
             emit_fp16_mma_8x64(MMA)
             for spec in specs:
                 if spec.get("kind") == "rms":

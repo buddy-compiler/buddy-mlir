@@ -89,6 +89,21 @@ from ..operation import AddOp as _AddOp
 from ..type import TensorDType
 from .a100_mma import emit_fp16_mma_8x64
 from .graph_rewriter import GraphRewriter
+from .kernel_builder import (
+    KernelFunction as _Fn,
+)
+from .kernel_builder import (
+    memref_type as _memref,
+)
+from .kernel_builder import (
+    parallel_loop as _parallel,
+)
+from .kernel_builder import (
+    transfer_read as _read,
+)
+from .kernel_builder import (
+    transfer_write as _write,
+)
 from .rmsnorm import emit_rmsnorm, match_rmsnorm
 
 # The version of the packed weight layout below (pack_tiles, pack_ime). Bump
@@ -966,18 +981,6 @@ def _vec(n, t):
     return ir.VectorType.get([n], t)
 
 
-def _memref(shape, t, strides=None):
-    """A memref type; `strides` (None: identity layout) and the offset are
-    dynamic where they are None."""
-    if strides is None:
-        return ir.MemRefType.get(shape, t)
-    dyn = ir.ShapedType.get_dynamic_stride_or_offset()
-    layout = ir.StridedLayoutAttr.get(
-        dyn, [dyn if s is None else s for s in strides]
-    )
-    return ir.MemRefType.get(shape, t, layout=layout)
-
-
 class _Types:
     """The types of the kernels (created in the active context)."""
 
@@ -999,48 +1002,6 @@ class _Types:
         self.row = _memref([d], self.f32, [1])
         self.cache = _memref([d, d, d, d], self.f32, [None, None, None, 1])
         self.pos = _memref([d], self.i64, [None])
-
-
-class _Fn:
-    """One func.func under construction: its arguments, and constants
-    created once each at the start of its body, in creation order."""
-
-    def __init__(self, name, args, results, public=True):
-        self.op = func.FuncOp(name, ir.FunctionType.get(args, results))
-        if public:
-            self.op.attributes["llvm.emit_c_interface"] = ir.UnitAttr.get()
-        else:
-            self.op.attributes["sym_visibility"] = ir.StringAttr.get("private")
-        self.entry = self.op.add_entry_block()
-        self.args = list(self.entry.arguments)
-        self._consts = {}
-
-    def const(self, t, value):
-        """A scalar constant, or a splat if `t` is a vector type."""
-        key = (str(t), value)
-        if key not in self._consts:
-            is_vector = isinstance(t, ir.VectorType)
-            elt = t.element_type if is_vector else t
-            if isinstance(elt, ir.FloatType):
-                attr = ir.FloatAttr.get(elt, value)
-            else:
-                attr = ir.IntegerAttr.get(elt, int(value))
-            if is_vector:
-                attr = ir.DenseElementsAttr.get_splat(t, attr)
-            # after the constants created before, in creation order
-            ops = self.entry.operations
-            n = len(self._consts)
-            ip = (
-                ir.InsertionPoint(ops[n])
-                if n < len(ops)
-                else ir.InsertionPoint(self.entry)
-            )
-            with ip:
-                self._consts[key] = arith.ConstantOp(t, attr).result
-        return self._consts[key]
-
-    def idx(self, value):
-        return self.const(ir.IndexType.get(), value)
 
 
 def _addi(a, b):
@@ -1092,39 +1053,8 @@ def _reduce(t, kind, v, reassoc=False):
     ).result
 
 
-def _read(t, mem, indices, pad, column=False):
-    """vector.transfer_read of a 1-D vector along the last dimension of
-    `mem`, or along the first one of a 2-D `mem` (column)."""
-    rank = ir.MemRefType(mem.type).rank
-    perm = (
-        ir.AffineMap.get(2, 0, [ir.AffineDimExpr.get(0)])
-        if column
-        else ir.AffineMap.get_minor_identity(rank, 1)
-    )
-    return vector.TransferReadOp(t, mem, indices, perm, pad, [True]).result
-
-
-def _write(v, mem, indices, column=False):
-    rank = ir.MemRefType(mem.type).rank
-    perm = (
-        ir.AffineMap.get(2, 0, [ir.AffineDimExpr.get(0)])
-        if column
-        else ir.AffineMap.get_minor_identity(rank, 1)
-    )
-    vector.TransferWriteOp(None, v, mem, indices, perm, [True])
-
-
 def _alloc(t):
     return memref.AllocOp(t, [], [], alignment=128).result
-
-
-def _parallel(fn, his):
-    """scf.parallel over [0, hi) for each hi; returns (op, induction vars).
-    The body must end with scf.ReduceOp([], 0)."""
-    n = len(his)
-    op = scf.ParallelOp([], [fn.idx(0)] * n, his, [fn.idx(1)] * n, [])
-    block = op.region.blocks.append(*[ir.IndexType.get()] * n)
-    return block, list(block.arguments)
 
 
 def _exp(fn, ty, x, lanes):

@@ -40,7 +40,7 @@ if(_embeddinggemma_variant STREQUAL "fp16_comp3")
     "${CMAKE_CURRENT_SOURCE_DIR}/codegen/embeddinggemma_ime.py"
     "${CMAKE_SOURCE_DIR}/frontend/Python/graph/transform/a100_mma.py"
     "${CMAKE_SOURCE_DIR}/frontend/Python/graph/transform/graph_rewriter.py"
-    "${CMAKE_SOURCE_DIR}/frontend/Python/graph/transform/k3_w4.py"
+    "${CMAKE_SOURCE_DIR}/frontend/Python/graph/transform/kernel_builder.py"
     "${CMAKE_SOURCE_DIR}/frontend/Python/graph/transform/rmsnorm.py")
   list(APPEND _embeddinggemma_import_extra_byproducts
     "${CMAKE_CURRENT_BINARY_DIR}/embeddinggemma_ime.mlir")
