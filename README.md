@@ -267,7 +267,7 @@ BOSCAME reading map:
 
 We welcome contributions to our open-source project!
 
-Before contributing, please read the [Contributor Guide](https://buddycompiler.com/Pages/ContributorGuide.html) and [Code Style](https://buddycompiler.com/Pages/Documentation/CodeStyle.html).
+Before contributing, please read the [Contributor Guide](https://buddy.ruyiai.org/Pages/ContributorGuide.html) and [Code Style](https://buddy.ruyiai.org/Pages/Documentation/CodeStyle.html).
 
 To maintain code quality, this project provides pre-commit checks:
 
