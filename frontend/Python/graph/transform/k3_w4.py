@@ -1711,9 +1711,14 @@ def _moe_fn(ty, spec):
         with ir.InsertionPoint(body):
             total = fn.idx(n) if isinstance(n, int) else n
             nthreads = fn.idx(threads)
-            lo = _divui(_muli(slot, total), nthreads)
-            hi = _divui(_muli(_addi(slot, fn.idx(1)), total), nthreads)
-            il = scf.ForOp(lo, hi, fn.idx(1))
+            if spec.get("ime_experts"):
+                # Adjacent experts have different row counts. Stripe their tiles
+                # across workers so heavily routed experts use the whole team.
+                il = scf.ForOp(slot, total, nthreads)
+            else:
+                lo = _divui(_muli(slot, total), nthreads)
+                hi = _divui(_muli(_addi(slot, fn.idx(1)), total), nthreads)
+                il = scf.ForOp(lo, hi, fn.idx(1))
             with ir.InsertionPoint(il.body):
                 body_fn(il.induction_variable)
                 scf.YieldOp([])
@@ -1916,6 +1921,9 @@ def _moe_decode(fn, ty, spec, items, quantize, expert, wgu, wd, bufs, y):
 
 # Prefill MoE: rows of one expert that share each unpacked weight vector.
 MOE_MB = 4
+IME_EXPERT_ROWS = 16
+IME_EXPERT_THRESHOLD = 5
+IME_EXPERT_TILE = "buddy_k3_ime_expert_tile"
 
 
 def _moe_groups(fn, ty, spec, idx, mb=MOE_MB):
@@ -1991,7 +1999,7 @@ def _moe_max_blocks(spec, mb):
     return min(pairs, pairs // mb + spec["experts"])
 
 
-def _moe_unit(fn, ty, grp, tiles, u, body):
+def _moe_unit(fn, ty, grp, tiles, u, body, hot=None):
     """Work unit u of `tiles` weight tiles per expert: one tile of one
     expert for one block of MOE_MB of its pairs. The units of an expert
     are contiguous, its tiles one after the other with all its blocks per
@@ -2006,9 +2014,11 @@ def _moe_unit(fn, ty, grp, tiles, u, body):
     nbe = memref.LoadOp(grp["nb"], [e]).result
     local = _subi(u, _muli(memref.LoadOp(grp["fb"], [e]).result, nt))
     t = _divui(local, nbe)
-    b0 = _muli(arith.RemUIOp(local, nbe).result, fn.idx(MOE_MB))
+    width = IME_EXPERT_ROWS if hot else MOE_MB
+    b0 = _muli(arith.RemUIOp(local, nbe).result, fn.idx(width))
     base = _addi(memref.LoadOp(grp["off"], [e]).result, b0)
-    left = _subi(memref.LoadOp(grp["cnt"], [e]).result, b0)
+    count = memref.LoadOp(grp["cnt"], [e]).result
+    left = _subi(count, b0)
 
     def block(n):
         pairs = [
@@ -2031,7 +2041,54 @@ def _moe_unit(fn, ty, grp, tiles, u, body):
             dispatch(n - 1)
             scf.YieldOp([])
 
-    dispatch(MOE_MB)
+    if hot is None:
+        dispatch(MOE_MB)
+        return
+    # Cold experts (< IME_EXPERT_THRESHOLD rows) stay on inline full-width RVV;
+    # hot experts call the exact integer A100 IME tile driver.
+    use_ime = arith.CmpIOp(
+        arith.CmpIPredicate.uge, count, fn.idx(IME_EXPERT_THRESHOLD)
+    ).result
+    branch = scf.IfOp(use_ime, has_else=True)
+    with ir.InsertionPoint(branch.then_block):
+        n = arith.MinUIOp(left, fn.idx(width)).result
+        hot(e, t, grp["lst"], base, n)
+        scf.YieldOp([])
+    with ir.InsertionPoint(branch.else_block):
+        dispatch(MOE_MB)
+        scf.YieldOp([])
+
+
+def _ime_expert_projection(
+    fn, ty, w, tile, q, s, pairs, start, rows, k, divisor
+):
+    out = memref.AllocaOp(
+        _memref([IME_EXPERT_ROWS, NB], ty.f32), [], [], alignment=128
+    ).result
+
+    def addr(v):
+        return memref.ExtractAlignedPointerAsIndexOp(v).result
+
+    ptr = _addi(
+        _addi(addr(w), memref.ExtractStridedMetadataOp(w).offset),
+        _muli(tile, fn.idx(tile_bytes(k))),
+    )
+    args = [
+        ptr,
+        addr(q),
+        addr(s),
+        _addi(addr(pairs), _muli(start, fn.idx(8))),
+        addr(out),
+        fn.idx(k),
+        rows,
+        fn.idx(divisor),
+    ]
+    func.CallOp(
+        [],
+        IME_EXPERT_TILE,
+        [arith.IndexCastOp(ty.i64, v).result for v in args],
+    )
+    return out
 
 
 def _moe_prefill(fn, ty, spec, items, quantize, wgu, wd, bufs, y):
@@ -2040,7 +2097,8 @@ def _moe_prefill(fn, ty, spec, items, quantize, wgu, wd, bufs, y):
     ti, th = inter // NB, k // NB
     vf = _vec(NB, ty.f32)
     idx, wts, xq, xs, h, hq, hs = bufs
-    grp = _moe_groups(fn, ty, spec, idx)
+    hybrid = spec.get("ime_experts", False)
+    grp = _moe_groups(fn, ty, spec, idx, IME_EXPERT_ROWS if hybrid else MOE_MB)
 
     def gate_up(e, t, pairs):
         tg = _addi(_muli(e, fn.idx(2 * ti)), _muli(t, fn.idx(2)))
@@ -2053,9 +2111,40 @@ def _moe_prefill(fn, ty, spec, items, quantize, wgu, wd, bufs, y):
                 _silu_mul(fn, ty, g, u, NB), h, [p, _muli(t, fn.idx(NB))]
             )
 
+    def hot_gu(e, t, pairs, start, rows):
+        tile = _addi(_muli(e, fn.idx(2 * ti)), _muli(t, fn.idx(2)))
+        g = _ime_expert_projection(
+            fn, ty, wgu, tile, xq, xs, pairs, start, rows, k, kk
+        )
+        u = _ime_expert_projection(
+            fn,
+            ty,
+            wgu,
+            _addi(tile, fn.idx(1)),
+            xq,
+            xs,
+            pairs,
+            start,
+            rows,
+            k,
+            kk,
+        )
+        loop = scf.ForOp(fn.idx(0), rows, fn.idx(1))
+        with ir.InsertionPoint(loop.body):
+            i = loop.induction_variable
+            p = memref.LoadOp(pairs, [_addi(start, i)]).result
+            gv = vector.LoadOp(vf, g, [i, fn.idx(0)]).result
+            uv = vector.LoadOp(vf, u, [i, fn.idx(0)]).result
+            vector.StoreOp(
+                _silu_mul(fn, ty, gv, uv, NB), h, [p, _muli(t, fn.idx(NB))]
+            )
+            scf.YieldOp([])
+
     items(
         _muli(grp["nblk"], fn.idx(ti)),
-        lambda u: _moe_unit(fn, ty, grp, ti, u, gate_up),
+        lambda u: _moe_unit(
+            fn, ty, grp, ti, u, gate_up, hot_gu if hybrid else None
+        ),
     )
     quantize(h, m * kk, inter, hq, hs)
     z = _alloc(_memref([m * kk, k], ty.f32))
@@ -2067,9 +2156,27 @@ def _moe_prefill(fn, ty, spec, items, quantize, wgu, wd, bufs, y):
         for p, v in zip(pairs, vs):
             vector.StoreOp(v, z, [p, _muli(t, fn.idx(NB))])
 
+    def hot_down(e, t, pairs, start, rows):
+        tile = _addi(_muli(e, fn.idx(th)), t)
+        out = _ime_expert_projection(
+            fn, ty, wd, tile, hq, hs, pairs, start, rows, inter, 1
+        )
+        loop = scf.ForOp(fn.idx(0), rows, fn.idx(1))
+        with ir.InsertionPoint(loop.body):
+            i = loop.induction_variable
+            p = memref.LoadOp(pairs, [_addi(start, i)]).result
+            vector.StoreOp(
+                vector.LoadOp(vf, out, [i, fn.idx(0)]).result,
+                z,
+                [p, _muli(t, fn.idx(NB))],
+            )
+            scf.YieldOp([])
+
     items(
         _muli(grp["nblk"], fn.idx(th)),
-        lambda u: _moe_unit(fn, ty, grp, th, u, down),
+        lambda u: _moe_unit(
+            fn, ty, grp, th, u, down, hot_down if hybrid else None
+        ),
     )
 
     def combine(it):
@@ -3595,7 +3702,9 @@ def _declare(ty, name, types, results=()):
     op.attributes["sym_visibility"] = ir.StringAttr.get("private")
 
 
-def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
+def build_kernels(
+    specs, part: str = "main", emulate_ime=False, ime_experts: bool = False
+) -> ir.Module:
     """The module of the kernels `specs` (k3_w4_rewrite) describe, in the
     active context; verified. part "main": the kernels, with the RVV tiles
     and declarations of the IME functions; part "ime": the IME tiles, their
@@ -3628,12 +3737,22 @@ def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
             else:
                 for name in (ATTN_QK_FN, ATTN_PV_FN):
                     _declare(ty, name, [ty.i64] * 5)
+        expert_tile_declared = False
         for s in specs:
             ime = bool(s.get("ime"))
             if part == "ime":
                 if ime and s["kind"] in ("plain", "multi", "glu"):
                     _ime_tile_fn(ty, s)
             elif s["kind"] == "moe":
+                if (
+                    ime_experts
+                    and s["m"] >= IME_EXPERT_THRESHOLD
+                    and s["threads"] <= 8
+                ):
+                    if not expert_tile_declared:
+                        _declare(ty, IME_EXPERT_TILE, [ty.i64] * 8)
+                        expert_tile_declared = True
+                    s = dict(s, ime_experts=True)
                 _moe_fn(ty, s)
             elif s["kind"] == "attn":
                 if s["m"] == 1:
@@ -3653,7 +3772,9 @@ def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
     return module
 
 
-def gen_kernels(specs, part: str = "main", emulate_ime=False) -> str:
+def gen_kernels(
+    specs, part: str = "main", emulate_ime=False, ime_experts: bool = False
+) -> str:
     """build_kernels() in a context of its own, as MLIR text."""
     with ir.Context(), ir.Location.unknown():
-        return str(build_kernels(specs, part, emulate_ime))
+        return str(build_kernels(specs, part, emulate_ime, ime_experts))
