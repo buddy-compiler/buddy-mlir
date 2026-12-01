@@ -35,8 +35,10 @@ repos:
   # (`language: node`, Node >= 20) and needs network access; a transient failure
   # can be retried with `pre-commit run markdown-link-check --files <file>`. Hosts
   # that answer 403 to non-browser clients, or that CI cannot reach
-  # (buddycompiler.com, docs.opencv.org, spj.science.org), are skipped in
-  # .markdown-link-check.config - add new exceptions there, not in the hook.
+  # (buddycompiler.com, docs.opencv.org, nixos.wiki, spj.science.org), are
+  # skipped in .markdown-link-check.config - add new exceptions there, not in the
+  # hook. Only rewrite a link whose target is really gone; keep the URL and add a
+  # host pattern when the server just refuses non-browser clients.
   - repo: https://github.com/tcort/markdown-link-check
     rev: v3.14.2
     hooks:
