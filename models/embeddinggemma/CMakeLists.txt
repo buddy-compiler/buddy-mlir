@@ -24,7 +24,9 @@ if(_embeddinggemma_threads_error OR NOT _embeddinggemma_num_threads)
   set(_embeddinggemma_num_threads 1)
 endif()
 
-set(_embeddinggemma_import_extra_deps)
+set(_embeddinggemma_manifest_script
+  "${CMAKE_CURRENT_SOURCE_DIR}/codegen/gen_embeddinggemma_manifest.py")
+set(_embeddinggemma_import_extra_deps "${_embeddinggemma_manifest_script}")
 set(_embeddinggemma_import_extra_outputs)
 if(_embeddinggemma_variant STREQUAL "fp16_comp3")
   if(NOT IS_RVV_CROSSCOMPILE AND NOT HAVE_LOCAL_RVV)
@@ -60,7 +62,7 @@ buddy_add_model(
   IMPORT_EXTRA_DEPS ${_embeddinggemma_import_extra_deps}
   IMPORT_EXTRA_OUTPUTS ${_embeddinggemma_import_extra_outputs}
   LOWER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/codegen/lower_to_obj.sh"
-  MANIFEST_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/codegen/gen_embeddinggemma_manifest.py"
+  MANIFEST_SCRIPT "${_embeddinggemma_manifest_script}"
   MODEL_SO_NAME embeddinggemma_model.so
   ASSET_FILES
     "${BUDDY_EMBEDDINGGEMMA_MODEL_PATH}/tokenizer.json"

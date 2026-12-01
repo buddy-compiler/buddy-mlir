@@ -40,6 +40,19 @@ def normalize_uri(raw: str) -> str:
     return f"file:{s}"
 
 
+def spec_shape(spec: dict) -> tuple[int, int, int]:
+    batch_size = spec.get("batch_size", 1)
+    max_seq_len = spec.get("max_seq_len")
+    hidden_size = spec.get("hidden_size")
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
+    if type(max_seq_len) is not int or max_seq_len < 2:
+        raise ValueError("max_seq_len must be an integer of at least 2")
+    if type(hidden_size) is not int or hidden_size != 768:
+        raise ValueError("EmbeddingGemma requires hidden_size=768")
+    return batch_size, max_seq_len, hidden_size
+
+
 def gen_manifest(
     spec: dict,
     runner_library: str,
@@ -57,16 +70,8 @@ def gen_manifest(
     params_size = int(spec["params_size"])
     if params_size < 1:
         raise ValueError("params_size must be positive")
-    max_seq_len = int(spec["max_seq_len"])
-    batch_size = int(spec.get("batch_size", 1))
-    if batch_size < 1 or max_seq_len < 2:
-        raise ValueError(
-            "batch_size must be positive and max_seq_len must be at least 2"
-        )
+    batch_size, max_seq_len, hidden_size = spec_shape(spec)
     max_position_embeddings = int(spec.get("max_position_embeddings", 2048))
-    hidden_size = int(spec["hidden_size"])
-    if hidden_size != 768:
-        raise ValueError("EmbeddingGemma requires hidden_size=768")
     so_name = "embeddinggemma_model.so"
     weight_file = "arg0.data"
     tokenizer_file = "tokenizer.json"

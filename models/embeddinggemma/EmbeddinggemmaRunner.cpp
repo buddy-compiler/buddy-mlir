@@ -44,7 +44,6 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <iostream>
@@ -223,8 +222,9 @@ void EmbeddinggemmaRunner::run(const RunConfig &cfg) {
   for (size_t row = 0; row < batchSize; ++row) {
     std::vector<int64_t> inputIdVec, attentionMaskVec;
     tokenizer.encode(prompts[row], maxSeqLen, inputIdVec, attentionMaskVec);
-    validTokens +=
-        std::count(attentionMaskVec.begin(), attentionMaskVec.end(), 1);
+    if (!suppress)
+      validTokens +=
+          std::count(attentionMaskVec.begin(), attentionMaskVec.end(), 1);
     std::copy(inputIdVec.begin(), inputIdVec.end(),
               inputIds.getData() + row * maxSeqLen);
     std::copy(attentionMaskVec.begin(), attentionMaskVec.end(),
@@ -257,12 +257,12 @@ void EmbeddinggemmaRunner::run(const RunConfig &cfg) {
       strides[0] != kHiddenSize || strides[1] != 1 || !embedding.getData())
     throw std::runtime_error("EmbeddinggemmaRunner: invalid output descriptor");
 
-  const float *data = embedding.getData();
-  double norm2 = 0.0;
-  for (size_t d = 0; d < kHiddenSize; ++d)
-    norm2 += static_cast<double>(data[d]) * static_cast<double>(data[d]);
-
   if (!suppress) {
+    double norm2 = 0.0;
+    for (size_t d = 0; d < kHiddenSize; ++d) {
+      const double value = embedding[d];
+      norm2 += value * value;
+    }
     const double seconds = std::chrono::duration<double>(t1 - t0).count();
     std::cerr << "\033[33;1mEmbeddingGemma Sentence Embedding\033[0m\n";
     std::cerr << "  seq_len : " << maxSeqLen << "\n";
@@ -282,15 +282,13 @@ void EmbeddinggemmaRunner::run(const RunConfig &cfg) {
     for (size_t d = 0; d < kHiddenSize; ++d) {
       if (d)
         std::cout << ", ";
-      std::cout << data[row * kHiddenSize + d];
+      std::cout << embedding[row * kHiddenSize + d];
     }
     std::cout << "]";
   }
   if (batchSize > 1)
     std::cout << "]";
   std::cout << "\n";
-
-  free(embedding.release());
 }
 
 } // namespace runtime

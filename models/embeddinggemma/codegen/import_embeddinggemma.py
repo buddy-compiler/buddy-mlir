@@ -28,6 +28,7 @@ from buddy.compiler.graph import GraphDriver
 from buddy.compiler.graph.transform import eliminate_transpose, simply_fuse
 from buddy.compiler.ops import tosa
 from buddy_mlir import ir
+from gen_embeddinggemma_manifest import spec_shape
 from sentence_transformers import SentenceTransformer
 from torch._inductor.decomposition import decompositions as inductor_decomp
 
@@ -137,12 +138,7 @@ model_path = (
     or os.environ.get("BUDDY_LOCAL_MODEL_PATH")
     or spec.get("hf_model_path", "google/embeddinggemma-300m")
 )
-max_seq_len = int(spec.get("max_seq_len", 128))
-batch_size = int(spec.get("batch_size", 1))
-if batch_size < 1 or max_seq_len < 2:
-    raise ValueError(
-        "batch_size must be positive and max_seq_len must be at least 2"
-    )
+batch_size, max_seq_len, _ = spec_shape(spec)
 os.makedirs(a.output_dir, exist_ok=True)
 
 # ==============================================================================
@@ -184,8 +180,8 @@ with torch.no_grad():
         attention_mask=dummy_attention_mask,
     )
 
-assert len(graphs) == 1, f"Expected 1 graph, got {len(graphs)}"
-
+if len(graphs) != 1:
+    raise RuntimeError(f"Expected 1 graph, got {len(graphs)}")
 
 graph = graphs[0]
 params = dc.imported_params[graph]

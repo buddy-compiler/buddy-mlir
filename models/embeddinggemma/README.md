@@ -14,6 +14,7 @@ Run the following commands from the repository root:
 
 ```bash
 export EMBEDDINGGEMMA_MODEL_PATH=/path/to/embeddinggemma-300m
+cmake --build build --target python-package-buddy-mlir
 python3 tools/buddy-codegen/build_model.py \
   --spec models/embeddinggemma/specs/f32.json \
   --build-dir build --local-model "$EMBEDDINGGEMMA_MODEL_PATH"
@@ -31,8 +32,9 @@ Inference needs no Python.
 
 [The default F32 spec](specs/f32.json) compiles batch size 1 and sequence length
 128. Change `batch_size` / `max_seq_len` and rebuild with `--spec` for another
-shape. For direct CMake builds, select the spec with `BUDDY_EMBEDDINGGEMMA_SPEC`;
-the build target is `embeddinggemma_rax`.
+shape. Use integers with `batch_size >= 1` and `max_seq_len >= 2`. For direct
+CMake builds, select the spec with `BUDDY_EMBEDDINGGEMMA_SPEC` and build
+`embeddinggemma_rax`.
 
 For a compiled batch of size B, pass `--prompt-file` with exactly B input
 lines and `--batch-size B`. Use `--no-stats` for JSON output only.
