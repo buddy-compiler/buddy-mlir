@@ -25,7 +25,7 @@ if(_embeddinggemma_threads_error OR NOT _embeddinggemma_num_threads)
 endif()
 
 set(_embeddinggemma_import_extra_deps)
-set(_embeddinggemma_import_extra_byproducts)
+set(_embeddinggemma_import_extra_outputs)
 if(_embeddinggemma_variant STREQUAL "fp16_comp3")
   if(NOT IS_RVV_CROSSCOMPILE AND NOT HAVE_LOCAL_RVV)
     message(FATAL_ERROR "EmbeddingGemma fp16_comp3 requires a RISC-V build")
@@ -42,7 +42,7 @@ if(_embeddinggemma_variant STREQUAL "fp16_comp3")
     "${CMAKE_SOURCE_DIR}/frontend/Python/graph/transform/graph_rewriter.py"
     "${CMAKE_SOURCE_DIR}/frontend/Python/graph/transform/kernel_builder.py"
     "${CMAKE_SOURCE_DIR}/frontend/Python/graph/transform/rmsnorm.py")
-  list(APPEND _embeddinggemma_import_extra_byproducts
+  list(APPEND _embeddinggemma_import_extra_outputs
     "${CMAKE_CURRENT_BINARY_DIR}/embeddinggemma_ime.mlir")
 endif()
 
@@ -58,7 +58,7 @@ buddy_add_model(
   LOCAL_MODEL_ENV EMBEDDINGGEMMA_MODEL_PATH
   IMPORT_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/codegen/import_embeddinggemma.py"
   IMPORT_EXTRA_DEPS ${_embeddinggemma_import_extra_deps}
-  IMPORT_EXTRA_BYPRODUCTS ${_embeddinggemma_import_extra_byproducts}
+  IMPORT_EXTRA_OUTPUTS ${_embeddinggemma_import_extra_outputs}
   LOWER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/codegen/lower_to_obj.sh"
   MANIFEST_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/codegen/gen_embeddinggemma_manifest.py"
   MODEL_SO_NAME embeddinggemma_model.so
