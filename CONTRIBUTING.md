@@ -38,7 +38,7 @@ For a more detailed guide on contributing to Buddy Compiler, including
 project structure, development workflow, build instructions, and best practices, please
 refer to the official Contributor Guide:
 
-👉 https://buddycompiler.com/Pages/ContributorGuide.html
+👉 https://buddy.ruyiai.org/Pages/ContributorGuide.html
 
 New contributors are **strongly encouraged** to read this guide before making their
 first contribution.
@@ -53,7 +53,7 @@ and long-term evolution of the codebase.
 Before submitting any code changes, please review and follow the official code style
 guidelines:
 
-👉 https://buddycompiler.com/Pages/Documentation/CodeStyle.html
+👉 https://buddy.ruyiai.org/Pages/Documentation/CodeStyle.html
 
 Pull requests that do not follow the documented code style may be requested to revise
 before being merged.

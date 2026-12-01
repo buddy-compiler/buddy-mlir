@@ -1,7 +1,7 @@
 # Buddy Compiler BERT Emotion Classification Example
 
 ## Introduction
-This example shows how to use Buddy Compiler to compile a BERT model to MLIR code then run it.  The [model](bhadresh-savani/bert-base-uncased-emotion) is trained to classify the emotion of a sentence into one of the following classes: sadness, joy,  love, anger, fear, and surprise.
+This example shows how to use Buddy Compiler to compile a BERT model to MLIR code then run it.  The [model](https://huggingface.co/bhadresh-savani/bert-base-uncased-emotion) is trained to classify the emotion of a sentence into one of the following classes: sadness, joy,  love, anger, fear, and surprise.
 
 
 ## How to run
