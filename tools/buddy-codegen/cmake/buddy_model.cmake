@@ -1134,6 +1134,8 @@ function(buddy_add_model)
         "${_SINGLE_FORWARD_MLIR_DIR}/forward.mlir" ${_SINGLE_FORWARD_OUTPUTS}
         ${MDL_IMPORT_EXTRA_OUTPUTS}
       BYPRODUCTS ${_SINGLE_FORWARD_BYPRODUCTS}
+      # A failed retry can leave partial outputs beside a previous stamp.
+      COMMAND "${CMAKE_COMMAND}" -E rm -f "${IMPORT_STAMP}"
       COMMAND ${_IMPORT_ENV}
               "${Python3_EXECUTABLE}" "${MDL_IMPORT_SCRIPT}"
               --spec "${GEN_CONFIG}" --output-dir "${BIN}"
