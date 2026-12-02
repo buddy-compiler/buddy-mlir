@@ -223,10 +223,6 @@ def pack_weight(weight):
 
 def rewrite_graph(graph, rows):
     """Replace the 168 encoder projections after eliminate_transpose."""
-    if rows < 8 or rows % 8:
-        raise ValueError(
-            "Linear IME requires batch_size * max_seq_len divisible by 8"
-        )
     rw = GraphRewriter(graph, call_prefix="k3call")
     _rewrite_rmsnorm(rw, rows)
     counts = Counter()

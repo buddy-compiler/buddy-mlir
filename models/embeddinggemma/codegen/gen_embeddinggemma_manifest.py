@@ -50,6 +50,10 @@ def spec_shape(spec: dict) -> tuple[int, int, int]:
         raise ValueError("max_seq_len must be an integer of at least 2")
     if type(hidden_size) is not int or hidden_size != 768:
         raise ValueError("EmbeddingGemma requires hidden_size=768")
+    if spec.get("variant") == "fp16_comp3" and batch_size * max_seq_len % 8:
+        raise ValueError(
+            "Linear IME requires batch_size * max_seq_len divisible by 8"
+        )
     return batch_size, max_seq_len, hidden_size
 
 

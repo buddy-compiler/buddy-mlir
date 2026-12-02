@@ -18,7 +18,6 @@
 import argparse
 import json
 import os
-import sys
 
 import numpy
 import torch
@@ -197,7 +196,6 @@ print(
 graph.perform([eliminate_transpose])
 kernel_path = os.path.join(a.output_dir, "embeddinggemma_ime.mlir")
 if variant == "fp16_comp3":
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from embeddinggemma_ime import (
         PROJECTION_COUNTS,
         RMS_NORM_COUNT,
