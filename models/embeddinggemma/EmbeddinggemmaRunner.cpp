@@ -17,9 +17,9 @@
 // google/embeddinggemma-300m sentence embedding runner.
 //
 // Loads the compiled `embeddinggemma_model.so` and `arg0.data` weights through
-// the `.rax` manifest (or explicit paths), tokenizes the input text with the
-// Gemma byte-level BPE tokenizer (EmbeddinggemmaTokenizer.h, a pure-C++
-// reimplementation of tokenizer.json), then invokes the AOT forward graph:
+// the `.rax` manifest, tokenizes the input text with the Gemma byte-level BPE
+// tokenizer (EmbeddinggemmaTokenizer.h, a pure-C++ reimplementation of
+// tokenizer.json), then invokes the AOT forward graph:
 //
 //   forward(weights: memref<params_size x f32>,
 //           input_ids: memref<batch_size x max_seq_len x i64>,
@@ -60,7 +60,6 @@ namespace runtime {
 
 namespace {
 
-constexpr size_t kDefaultMaxSeqLen = 128;
 constexpr size_t kHiddenSize = 768;
 
 /// Single-result ABI: the wrapper takes one pointer to the output embedding
@@ -73,11 +72,11 @@ void printLog(const std::string &msg, bool suppress) {
     std::cerr << "\033[34;1m[Log] \033[0m" << msg << "\n";
 }
 
-size_t parseSizeAttr(const ModelManifest &manifest, const char *key,
-                     size_t fallback) {
+size_t parseSizeAttr(const ModelManifest &manifest, const char *key) {
   auto it = manifest.moduleAttrs.find(key);
   if (it == manifest.moduleAttrs.end() || it->second.empty())
-    return fallback;
+    throw std::runtime_error("EmbeddinggemmaRunner: manifest requires " +
+                             std::string(key) + " (rebuild the .rax)");
   const auto &text = it->second;
   const char *end = text.data() + text.size();
   size_t value = 0;
@@ -121,7 +120,7 @@ llvm::sys::fs::mapped_file_region mapWeights(const std::string &path,
       size > std::numeric_limits<size_t>::max())
     throw std::runtime_error(
         "EmbeddinggemmaRunner: invalid weight file size: " + path);
-  if (paramsSize != 0 && size / sizeof(float) != paramsSize)
+  if (size / sizeof(float) != paramsSize)
     throw std::runtime_error("EmbeddinggemmaRunner: " + path + " has " +
                              std::to_string(size) + " bytes, the model reads " +
                              std::to_string(paramsSize) + " f32 slots");
@@ -157,50 +156,32 @@ private:
 } // namespace
 
 void EmbeddinggemmaRunner::run(const RunConfig &cfg) {
+  if (cfg.raxPath.empty())
+    throw std::runtime_error("EmbeddinggemmaRunner: use --model <path.rax>");
   const bool suppress = cfg.suppressStats;
 
-  std::string soPath;
-  std::string weightsPath;
-  std::string tokenizerPath;
-  size_t maxSeqLen = kDefaultMaxSeqLen;
-  size_t batchSize = 1;
-  size_t paramsSize = 0;
-
-  if (!cfg.raxPath.empty()) {
-    ModelManifest manifest = ModelManifest::loadFromRax(cfg.raxPath);
-    paramsSize = parseSizeAttr(manifest, "params_size", 0);
-    if (paramsSize == 0)
-      throw std::runtime_error(
-          "EmbeddinggemmaRunner: manifest requires a positive params_size "
-          "(rebuild the .rax)");
-    const auto layout = manifest.moduleAttrs.find("weight_layout");
-    if (layout == manifest.moduleAttrs.end() ||
-        (layout->second != "f32_v1" && layout->second != "fp16_comp3_v1"))
-      throw std::runtime_error(
-          "EmbeddinggemmaRunner: unsupported or missing weight_layout "
-          "(rebuild the .rax)");
-    soPath = manifest.soPath;
-    weightsPath = findConstantPath(manifest, "params");
-    if (weightsPath.empty() && !manifest.weightPaths.empty())
-      weightsPath = manifest.weightPaths.front();
-    if (weightsPath.empty())
-      throw std::runtime_error(
-          "EmbeddinggemmaRunner: manifest has no weight file");
-    tokenizerPath = manifest.vocabPath;
-    maxSeqLen = parseSizeAttr(manifest, "max_seq_len", maxSeqLen);
-    if (parseSizeAttr(manifest, "hidden_size", kHiddenSize) != kHiddenSize)
-      throw std::runtime_error(
-          "EmbeddinggemmaRunner: expected hidden_size=768");
-    batchSize = parseSizeAttr(manifest, "batch_size", batchSize);
-  } else {
-    if (cfg.modelSoPath.empty() || cfg.weightsPath.empty() ||
-        cfg.vocabPath.empty())
-      throw std::runtime_error("EmbeddinggemmaRunner: legacy mode requires "
-                               "--model-so, --weights, and --vocab");
-    soPath = cfg.modelSoPath;
-    weightsPath = cfg.weightsPath;
-    tokenizerPath = cfg.vocabPath;
-  }
+  const ModelManifest manifest = ModelManifest::loadFromRax(cfg.raxPath);
+  const size_t paramsSize = parseSizeAttr(manifest, "params_size");
+  if (paramsSize == 0)
+    throw std::runtime_error(
+        "EmbeddinggemmaRunner: manifest requires a positive params_size "
+        "(rebuild the .rax)");
+  const auto layout = manifest.moduleAttrs.find("weight_layout");
+  if (layout == manifest.moduleAttrs.end() ||
+      (layout->second != "f32_v1" && layout->second != "fp16_comp3_v1"))
+    throw std::runtime_error(
+        "EmbeddinggemmaRunner: unsupported or missing weight_layout "
+        "(rebuild the .rax)");
+  const std::string &soPath = manifest.soPath;
+  const std::string weightsPath = findConstantPath(manifest, "params");
+  if (weightsPath.empty())
+    throw std::runtime_error(
+        "EmbeddinggemmaRunner: manifest requires a weight file for @params");
+  const std::string &tokenizerPath = manifest.vocabPath;
+  const size_t maxSeqLen = parseSizeAttr(manifest, "max_seq_len");
+  if (parseSizeAttr(manifest, "hidden_size") != kHiddenSize)
+    throw std::runtime_error("EmbeddinggemmaRunner: expected hidden_size=768");
+  const size_t batchSize = parseSizeAttr(manifest, "batch_size");
 
   if (tokenizerPath.empty())
     throw std::runtime_error("EmbeddinggemmaRunner: tokenizer path is empty");

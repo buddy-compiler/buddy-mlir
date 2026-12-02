@@ -26,7 +26,8 @@ cmake --build build --target buddy-cli
 ```
 
 The RAX package includes the runner, compiled model, weights, and tokenizer.
-Inference needs no Python.
+Use `buddy-cli --model` with the `.rax` package, which supplies the compiled
+shape and weight metadata required by the runner. Inference needs no Python.
 
 ## Configuration
 
