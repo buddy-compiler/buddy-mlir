@@ -202,7 +202,7 @@ Each test will output:
 | vmadotu | ✅ | ✅ | Fully working |
 | vmadotsu | ✅ | ✅ | Fully working |
 | vmadotus | ✅ | ✅ | Fully working |
-| vmadot1/2/3 | ✅ | ⏳ | Waiting for funct7 fix |
+| vmadot1/2/3 | ✅ | ⏳ | Waiting for toolchain support |
 | vmadotn/nu/nsu/nus | ✅ | ⏳ | Waiting for toolchain support |
 | vfmadot | ✅ | ⏳ | Waiting for toolchain support |
 | vfmadot1/2/3 | ✅ | ⏳ | Waiting for toolchain support |
@@ -327,7 +327,13 @@ vfmadot3 vd, vs1, vs2
 - `vs1` (source 1): Input matrix A (reads VS1 and VS1+1, 64 elements for sliding)
 - `vs2` (source 2): Input matrix B
 
-> **Note**: The `vmadot1/2/3` instructions currently have a funct7 encoding issue (see [SpacemiT Issue #2](https://github.com/user/repo/issues/2)). Assembly generation works, but machine code may be incorrect until resolved.
+> **Note**: `vmadot1/2/3` live in the `OPMMA-1` encoding group of the
+> [spacemiT IME extension specification](https://github.com/spacemit-com/riscv-ime-extension-spec)
+> together with the dynamic-slide `vmadotn`, so the slide form is not carried by
+> `funct7` alone. SpacemiT's assembler (v1.1.2) rejects these mnemonics --
+> [issue #1](https://github.com/spacemit-com/riscv-ime-extension-spec/issues/1)
+> reports the same for `vfmadot` -- so assembly generation works but the emitted
+> machine code stays unverified on hardware.
 
 #### 4. Dynamic Sliding-Window Instructions (vmadotn/vfmadotn)
 
