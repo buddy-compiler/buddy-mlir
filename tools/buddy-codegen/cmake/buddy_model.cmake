@@ -210,7 +210,7 @@ endfunction()
 #   [LOWER_SCRIPT <path>]                   single_forward: lowers subgraph0.mlir
 #                                           to subgraph0.o (lower_to_obj.sh
 #                                           arguments, PYTHON and
-#                                           BUDDY_MODEL_SPEC in the
+#                                           BUDDY_MODEL_VARIANT in the
 #                                           environment) instead of the
 #                                           default pipeline
 #   [MANIFEST_SCRIPT <path>]                custom RHAL manifest generator
@@ -1180,7 +1180,7 @@ function(buddy_add_model)
         OUTPUT "${BIN}/subgraph0.o"
         COMMAND ${CMAKE_COMMAND} -E env
                 "PYTHON=${Python3_EXECUTABLE}"
-                "BUDDY_MODEL_SPEC=${MDL_SPEC}"
+                "BUDDY_MODEL_VARIANT=${MDL_VARIANT}"
                 bash "${MDL_LOWER_SCRIPT}"
                 "${BUDDY_BINARY_DIR}/buddy-opt" "${LLVM_TOOLS_BINARY_DIR}"
                 "${BIN}/subgraph0.mlir" "${BIN}/subgraph0.o"

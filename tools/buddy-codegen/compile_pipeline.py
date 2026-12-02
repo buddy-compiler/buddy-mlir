@@ -41,8 +41,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import ExitStack
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Pass pipeline definitions
@@ -620,42 +622,44 @@ def run_pipeline(
     llvm_dir: str,
 ) -> None:
     """Execute a multi-stage piped compilation pipeline."""
-    procs = []
+    with ExitStack() as files:
+        procs = []
+        for i, (tool_name, args) in enumerate(stages):
+            tool = _resolve_tool(tool_name, buddy_opt, llvm_dir)
+            is_first = i == 0
+            is_last = i == len(stages) - 1
 
-    for i, (tool_name, args) in enumerate(stages):
-        tool = _resolve_tool(tool_name, buddy_opt, llvm_dir)
-        is_first = i == 0
-        is_last = i == len(stages) - 1
+            cmd = [tool]
+            if is_first:
+                cmd.append(input_file)
+            cmd.extend(args)
+            if is_last:
+                cmd.extend(["-o", output_file])
 
-        cmd = [tool]
-        if is_first:
-            cmd.append(input_file)
-        cmd.extend(args)
-        if is_last:
-            cmd.extend(["-o", output_file])
-
-        stdin = None if is_first else procs[-1].stdout
-        stdout = None if is_last else subprocess.PIPE
-
-        p = subprocess.Popen(
-            cmd, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE
-        )
-        procs.append(p)
-
-        if not is_first:
-            procs[-2].stdout.close()
-
-    # Collect results
-    errors = []
-    for i, p in enumerate(procs):
-        p.wait()
-        if p.returncode != 0:
-            stderr = (
-                p.stderr.read().decode(errors="replace") if p.stderr else ""
+            stdin = None if is_first else procs[-1][0].stdout
+            stdout = None if is_last else subprocess.PIPE
+            # A pipe could fill while the parent waits for the process to exit.
+            stderr = files.enter_context(
+                tempfile.TemporaryFile(
+                    mode="w+", encoding="utf-8", errors="replace", newline=""
+                )
             )
-            errors.append(
-                f"Stage {i} ({stages[i][0]}) exit {p.returncode}:\n{stderr[:2000]}"
+            process = subprocess.Popen(
+                cmd, stdin=stdin, stdout=stdout, stderr=stderr
             )
+            procs.append((process, stderr))
+            if stdin is not None:
+                stdin.close()
+
+        errors = []
+        for i, (process, stderr) in enumerate(procs):
+            process.wait()
+            if process.returncode != 0:
+                stderr.seek(0)
+                errors.append(
+                    f"Stage {i} ({stages[i][0]}) exit {process.returncode}:\n"
+                    f"{stderr.read(2000)}"
+                )
 
     if errors:
         raise RuntimeError(

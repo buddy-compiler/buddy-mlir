@@ -6,7 +6,7 @@
 # As in the other BLIS model pipelines, omit affine-loop-fusion: combining it
 # with the BLIS rewrite produces non-finite embeddings for this graph.
 # Usage: lower_to_obj.sh <buddy-opt> <llvm-bin-dir> <in.mlir> <out.o> [threads] [llc-attrs...]
-# Environment: PYTHON and BUDDY_MODEL_SPEC are supplied by buddy_add_model.
+# Environment: PYTHON and BUDDY_MODEL_VARIANT are supplied by buddy_add_model.
 set -euo pipefail
 BUDDY_OPT="$1"; LLVM_BIN="$2"; IN="$3"; OUT="$4"
 THREADS="${5:-1}"
@@ -16,8 +16,7 @@ if [[ $# -gt 0 ]]; then
 fi
 LLC_ATTRS=("$@")
 CODEGEN="$(dirname "$0")/../../../tools/buddy-codegen"
-: "${BUDDY_MODEL_SPEC:?buddy_add_model must supply BUDDY_MODEL_SPEC}"
-VARIANT="$("${PYTHON:-python3}" -c 'import json, sys; print(json.load(open(sys.argv[1])).get("variant", "f32"))' "$BUDDY_MODEL_SPEC")"
+VARIANT="${BUDDY_MODEL_VARIANT:?buddy_add_model must supply BUDDY_MODEL_VARIANT}"
 KERNELS="$(dirname "$IN")/embeddinggemma_ime.mlir"
 K3_TENSOR_PASSES=()
 K3_BUFFER_PASSES=()
