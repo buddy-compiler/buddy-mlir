@@ -1114,24 +1114,25 @@ function(buddy_add_model)
     endif()
 
     set(_SINGLE_FORWARD_IMPORT_ARGS)
+    set(_SINGLE_FORWARD_OUTPUTS)
+    set(_SINGLE_FORWARD_BYPRODUCTS)
     if(MDL_LAYER_PARTITION)
       list(APPEND _SINGLE_FORWARD_IMPORT_ARGS
         --experimental-template-partitioned)
       set(_SINGLE_FORWARD_MLIR_DIR "${BIN}/layer_partitioned")
       set(_SINGLE_FORWARD_BYPRODUCTS
-        "${BIN}/layer_partitioned/forward.mlir"
         "${BIN}/layer_partitioned/partition_manifest.json")
     else()
       set(_SINGLE_FORWARD_MLIR_DIR "${BIN}")
-      set(_SINGLE_FORWARD_BYPRODUCTS
-        "${BIN}/forward.mlir"
-        "${BIN}/subgraph0.mlir")
+      set(_SINGLE_FORWARD_OUTPUTS "${BIN}/subgraph0.mlir")
     endif()
 
-    # Makefile builds need explicit output rules for the weights read by RAX
-    # packing and the extra files read by the lowering script.
+    # Makefile builds need explicit output rules for the files used by
+    # lowering and RAX packaging.
     add_custom_command(
-      OUTPUT "${IMPORT_STAMP}" "${BIN}/arg0.data" ${MDL_IMPORT_EXTRA_OUTPUTS}
+      OUTPUT "${IMPORT_STAMP}" "${BIN}/arg0.data"
+        "${_SINGLE_FORWARD_MLIR_DIR}/forward.mlir" ${_SINGLE_FORWARD_OUTPUTS}
+        ${MDL_IMPORT_EXTRA_OUTPUTS}
       BYPRODUCTS ${_SINGLE_FORWARD_BYPRODUCTS}
       COMMAND ${_IMPORT_ENV}
               "${Python3_EXECUTABLE}" "${MDL_IMPORT_SCRIPT}"
@@ -1155,7 +1156,7 @@ function(buddy_add_model)
               ${LLVM_TOOLS_BINARY_DIR}/llc -filetype=obj -relocation-model=pic
                 ${MDL_LLC_ATTRS_LIST}
                 -O0 -o "${_SINGLE_FORWARD_MLIR_DIR}/forward.o"
-      DEPENDS "${IMPORT_STAMP}" buddy-opt
+      DEPENDS "${_SINGLE_FORWARD_MLIR_DIR}/forward.mlir" buddy-opt
         ${LLVM_TOOLS_BINARY_DIR}/llc
       COMMENT "[${MDL_NAME}] Stage 2: forward.mlir -> forward.o"
       VERBATIM)
@@ -1184,7 +1185,7 @@ function(buddy_add_model)
                 "${BUDDY_BINARY_DIR}/buddy-opt" "${LLVM_TOOLS_BINARY_DIR}"
                 "${BIN}/subgraph0.mlir" "${BIN}/subgraph0.o"
                 "${MDL_NUM_THREADS}" ${MDL_LLC_ATTRS_LIST}
-        DEPENDS "${IMPORT_STAMP}" ${MDL_IMPORT_EXTRA_OUTPUTS} "${MDL_LOWER_SCRIPT}"
+        DEPENDS "${BIN}/subgraph0.mlir" ${MDL_IMPORT_EXTRA_OUTPUTS} "${MDL_LOWER_SCRIPT}"
           "${BUDDY_CODEGEN_DIR}/compile_pipeline.py" buddy-opt buddy-translate
           ${LLVM_TOOLS_BINARY_DIR}/llc
         COMMENT "[${MDL_NAME}] Stage 2: subgraph0.mlir -> subgraph0.o (${MDL_LOWER_SCRIPT})"
@@ -1234,7 +1235,7 @@ function(buddy_add_model)
                 ${LLVM_TOOLS_BINARY_DIR}/llc -filetype=obj
                   -relocation-model=pic ${MDL_LLC_ATTRS_LIST}
                   -O3 -o "${BIN}/subgraph0.o"
-        DEPENDS "${IMPORT_STAMP}" buddy-opt
+        DEPENDS "${BIN}/subgraph0.mlir" buddy-opt
           ${LLVM_TOOLS_BINARY_DIR}/llc
         COMMENT "[${MDL_NAME}] Stage 2: subgraph0.mlir -> subgraph0.o"
         VERBATIM)

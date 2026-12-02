@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <dlfcn.h>
@@ -77,7 +78,14 @@ size_t parseSizeAttr(const ModelManifest &manifest, const char *key,
   auto it = manifest.moduleAttrs.find(key);
   if (it == manifest.moduleAttrs.end() || it->second.empty())
     return fallback;
-  return static_cast<size_t>(std::stoull(it->second));
+  const auto &text = it->second;
+  const char *end = text.data() + text.size();
+  size_t value = 0;
+  const auto result = std::from_chars(text.data(), end, value);
+  if (result.ec != std::errc{} || result.ptr != end)
+    throw std::runtime_error("EmbeddinggemmaRunner: invalid manifest integer " +
+                             std::string(key));
+  return value;
 }
 
 std::string findConstantPath(const ModelManifest &manifest,

@@ -20,8 +20,15 @@ file(READ "${BUDDY_EMBEDDINGGEMMA_SPEC}" _embeddinggemma_spec)
 string(JSON _embeddinggemma_variant GET "${_embeddinggemma_spec}" variant)
 string(JSON _embeddinggemma_num_threads ERROR_VARIABLE _embeddinggemma_threads_error
   GET "${_embeddinggemma_spec}" num_threads)
-if(_embeddinggemma_threads_error OR NOT _embeddinggemma_num_threads)
+if(_embeddinggemma_threads_error)
   set(_embeddinggemma_num_threads 1)
+else()
+  string(JSON _embeddinggemma_threads_type TYPE "${_embeddinggemma_spec}" num_threads)
+  if(NOT _embeddinggemma_threads_type STREQUAL "NUMBER" OR
+     NOT _embeddinggemma_num_threads MATCHES "^[1-9][0-9]*$" OR
+     _embeddinggemma_num_threads GREATER 2147483647)
+    message(FATAL_ERROR "EmbeddingGemma num_threads must be a positive 32-bit integer")
+  endif()
 endif()
 
 set(_embeddinggemma_manifest_script
