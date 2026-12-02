@@ -81,3 +81,20 @@ func.func @strided_tanh(%in: memref<8xf32>, %out: memref<4xf32>) {
   }
   return
 }
+
+// A vector element cannot be wrapped in a VIR vector.
+// SELECTED-LABEL: func.func @vector_element_tanh
+// SELECTED-NOT: vir.set_vl
+// SELECTED: linalg.generic
+// SELECTED: math.tanh {{.*}} : vector<2xf32>
+// SELECTED-NOT: vir.set_vl
+func.func @vector_element_tanh(%in: memref<4xvector<2xf32>>,
+                               %out: memref<4xvector<2xf32>>) {
+  linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}
+      ins(%in : memref<4xvector<2xf32>>) outs(%out : memref<4xvector<2xf32>>) {
+  ^bb0(%x: vector<2xf32>, %unused: vector<2xf32>):
+    %value = math.tanh %x : vector<2xf32>
+    linalg.yield %value : vector<2xf32>
+  }
+  return
+}

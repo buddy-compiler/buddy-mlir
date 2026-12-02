@@ -2504,6 +2504,14 @@ struct LinalgGenericToVIRPattern : public RewritePattern {
       if (!match.wasInterrupted())
         return failure();
     }
+    if (!llvm::all_of(op->getOperandTypes(), [](Type type) {
+          if (auto memref = dyn_cast<MemRefType>(type))
+            type = memref.getElementType();
+          return type.isIntOrIndexOrFloat();
+        }))
+      return rewriter.notifyMatchFailure(linalgOp,
+                                         "unsupported VIR element type");
+
     // Guardrail: current VIR lowering handles elementwise/matmul-like patterns.
     // Reject reduction/index-based forms early to avoid partial rewrites.
     for (auto itTy : linalgOp.getIteratorTypesArray()) {

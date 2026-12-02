@@ -1633,8 +1633,10 @@ function(buddy_add_model)
 
   add_custom_command(
     OUTPUT "${MODEL_RAX}"
+    # A failed pack must not publish an incomplete build output.
     COMMAND "${CMAKE_BINARY_DIR}/bin/rax-pack"
-            "${GEN_RHAL}" -o "${MODEL_RAX}" ${RAX_PACK_ARGS}
+            "${GEN_RHAL}" -o "${MODEL_RAX}.tmp" ${RAX_PACK_ARGS}
+    COMMAND "${CMAKE_COMMAND}" -E rename "${MODEL_RAX}.tmp" "${MODEL_RAX}"
     DEPENDS ${MDL_STAGE4_DEPS}
     COMMENT "[${MDL_NAME}] Stage 4: packing ${MDL_NAME}.rax"
     VERBATIM
