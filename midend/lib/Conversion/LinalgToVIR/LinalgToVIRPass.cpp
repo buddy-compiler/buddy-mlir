@@ -2506,11 +2506,12 @@ struct LinalgGenericToVIRPattern : public RewritePattern {
     }
     if (!llvm::all_of(op->getOperandTypes(), [](Type type) {
           if (auto memref = dyn_cast<MemRefType>(type))
-            type = memref.getElementType();
+            return memref.isStrided() &&
+                   memref.getElementType().isIntOrIndexOrFloat();
           return type.isIntOrIndexOrFloat();
         }))
-      return rewriter.notifyMatchFailure(linalgOp,
-                                         "unsupported VIR element type");
+      return rewriter.notifyMatchFailure(
+          linalgOp, "VIR requires scalar elements and strided memref layouts");
 
     // Guardrail: current VIR lowering handles elementwise/matmul-like patterns.
     // Reject reduction/index-based forms early to avoid partial rewrites.

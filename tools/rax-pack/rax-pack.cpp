@@ -322,6 +322,9 @@ static void writeAll(const char *path, const uint8_t *data, size_t n) {
             static_cast<std::streamsize>(n));
   if (!ofs)
     throw std::runtime_error("write failed");
+  ofs.close();
+  if (!ofs)
+    throw std::runtime_error(std::string("cannot close output: ") + path);
 }
 
 //===----------------------------------------------------------------------===//

@@ -98,3 +98,36 @@ func.func @vector_element_tanh(%in: memref<4xvector<2xf32>>,
   }
   return
 }
+
+#tile = affine_map<(i, j) -> (i floordiv 2, j, i mod 2)>
+
+// Tiled memref layouts are legal but do not have strided views.
+// SELECTED-LABEL: func.func @tiled_input_tanh
+// SELECTED-NOT: vir.set_vl
+// SELECTED: linalg.generic
+// SELECTED-NOT: vir.set_vl
+func.func @tiled_input_tanh(%in: memref<4x4xf32, #tile>, %out: memref<4x4xf32>) {
+  linalg.generic {indexing_maps = [#id2d, #id2d],
+                  iterator_types = ["parallel", "parallel"]}
+      ins(%in : memref<4x4xf32, #tile>) outs(%out : memref<4x4xf32>) {
+  ^bb0(%x: f32, %unused: f32):
+    %value = math.tanh %x : f32
+    linalg.yield %value : f32
+  }
+  return
+}
+
+// SELECTED-LABEL: func.func @tiled_output_tanh
+// SELECTED-NOT: vir.set_vl
+// SELECTED: linalg.generic
+// SELECTED-NOT: vir.set_vl
+func.func @tiled_output_tanh(%in: memref<4x4xf32>, %out: memref<4x4xf32, #tile>) {
+  linalg.generic {indexing_maps = [#id2d, #id2d],
+                  iterator_types = ["parallel", "parallel"]}
+      ins(%in : memref<4x4xf32>) outs(%out : memref<4x4xf32, #tile>) {
+  ^bb0(%x: f32, %unused: f32):
+    %value = math.tanh %x : f32
+    linalg.yield %value : f32
+  }
+  return
+}
