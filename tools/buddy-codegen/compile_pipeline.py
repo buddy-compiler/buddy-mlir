@@ -213,12 +213,12 @@ def a100_llc_args(llc_base_args: list[str]) -> list[str]:
     ]
 
 
-def lower_to_llvm(arena: bool) -> list[str]:
-    """LOWER_TO_LLVM. With the arena (gen_config.derive_memory_options),
-    allocations and frees call _mlir_memref_to_llvm_alloc / _aligned_alloc /
-    _free, which runtime/arena/BuddyArena.c implements, instead of malloc /
-    aligned_alloc / free."""
-    if not arena:
+def lower_to_llvm(arena: bool, xsai_ame: bool = False) -> list[str]:
+    """LOWER_TO_LLVM. The arena and XSAI pool use generic MLIR allocation
+    hooks implemented by runtime/arena/BuddyArena.c and
+    runtime/xsai/BuddyXsaiAllocator.c respectively, instead of malloc /
+    aligned_alloc / free. Only the arena omits buffer deallocation passes."""
+    if not (arena or xsai_ame):
         return list(LOWER_TO_LLVM)
     return [
         (
@@ -263,9 +263,12 @@ def build_stages(
     ime_shapes = (ime or {}).get("decode_shapes", [])
     use_ime = bool(ime_shapes) and pipeline_type == "subgraph_decode"
     fast_ime = use_ime and ime.get("kernel") == "gemv"
-    # gen_config.derive_prefill_xsai_ame: the matmul of the prefill subgraph
-    # run on the XSAI matrix unit.
-    xsai_ame = bool(prefill.get("xsai_ame")) and pipeline_type == "subgraph"
+    # All graphs of an XSAI model share its allocator; only the prefill
+    # subgraph's matmul run on the matrix unit.
+    xsai_model = bool(prefill.get("xsai_ame"))
+    if xsai_model and arena:
+        raise ValueError("prefill_xsai_ame and arena are mutually exclusive")
+    xsai_ame = xsai_model and pipeline_type == "subgraph"
     if (use_ime or prefill_shapes) and variant != "f16":
         raise ValueError("A100 FP16 kernels require variant=f16")
     if native_vlen:
@@ -347,7 +350,7 @@ def build_stages(
         llc_args = llc_base_args + (
             a100_llc_args(llc_base_args) if a100 else []
         )
-        lower = lower_to_llvm(arena)
+        lower = lower_to_llvm(arena, xsai_model)
         i = lower.index("-convert-vector-to-llvm") + 1
         stages.append(
             (
@@ -389,7 +392,7 @@ def build_stages(
                     "-canonicalize",
                     "-cse",
                 ]
-                + lower_to_llvm(arena),
+                + lower_to_llvm(arena, xsai_model),
             )
         )
         stages.append(("mlir-translate", ["-mlir-to-llvmir"]))
@@ -614,7 +617,7 @@ def build_stages(
             "-approximate-vector-exp",
         ]
 
-    opts.extend(lower_to_llvm(arena))
+    opts.extend(lower_to_llvm(arena, xsai_model))
     stages.append(("buddy-opt", opts))
 
     # ── Stage 4–6: LLVM backend ─────────────────────────────────────────────

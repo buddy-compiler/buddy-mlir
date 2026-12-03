@@ -631,6 +631,11 @@ def derive_memory_options(spec: dict, tiered: bool, prefill_chunk: int) -> dict:
         if not isinstance(raw, bool):
             raise ValueError(f"{key} must be true or false, got {raw!r}")
         options[key] = raw
+    if options["arena"] and spec.get("prefill_xsai_ame", False):
+        raise ValueError(
+            "prefill_xsai_ame and arena are mutually exclusive: "
+            "XSAI models use a reclaiming model-private memory pool"
+        )
     if options["arena"] and tiered:
         raise ValueError("arena and tiered_kv_cache are mutually exclusive")
     if options["arena"] and not prefill_chunk:

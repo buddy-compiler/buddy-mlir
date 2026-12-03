@@ -115,6 +115,17 @@ def _tiered_cache_sizes(config: dict) -> list[int]:
     ]
 
 
+def _uses_xsai_pool(config: dict) -> bool:
+    enabled = bool(
+        config.get("compilation", {}).get("prefill", {}).get("xsai_ame", False)
+    )
+    if enabled and _is_tiered_kv_cache(config):
+        raise ValueError("XSAI allocation does not support tiered KV cache")
+    if enabled and config.get("arena", False):
+        raise ValueError("XSAI allocation cannot be combined with the arena")
+    return enabled
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Header generation
 # ──────────────────────────────────────────────────────────────────────────────
@@ -135,6 +146,7 @@ def gen_header(config: dict) -> str:
     kv_layers = shape["kv_layers"]
     need_logits_conv = logits_cpp != "float"
     guard = "BUDDY_RUNTIME_MODELS_MODELSESSION_H"
+    xsai = _uses_xsai_pool(config)
 
     p(_H_FILE_PROLOGUE)
     p(f"#ifndef {guard}")
@@ -217,7 +229,10 @@ def gen_header(config: dict) -> str:
     p(f"    int kvLayers = {mp}_KV_LAYERS;")
     p("  };")
     p()
-    p("  /// Allocates KV cache, then dlopen + dlsym. Throws on failure.")
+    if xsai:
+        p("  /// Loads model/pool symbols, then allocates KV cache. Throws on failure.")
+    else:
+        p("  /// Allocates KV cache, then dlopen + dlsym. Throws on failure.")
     p("  static std::unique_ptr<ModelSession> create(const Config &cfg);")
     p(
         "  /// Build from a packed .rax manifest (fills resolvedManifest with paths)."
@@ -275,13 +290,29 @@ def gen_header(config: dict) -> str:
     p("  std::unique_ptr<MemRef<long long, 1>> cachePosition_;")
     p()
 
+    if xsai:
+        p("  // These members precede Impl destruction, keeping the pool loaded.")
+        p("  template <typename T> struct XsaiWeightDeleter {")
+        p("    void (*free)(void *) = nullptr;")
+        p("    void operator()(MemRef<T, 1> *ref) const {")
+        p("      free(ref->release());")
+        p("      delete ref;")
+        p("    }")
+        p("  };")
+        p()
+
     # Weight storage members (one MemRef per external constant in the manifest).
     for w in weights:
         memref_t = f"MemRef<{w['cpp_type']}, 1>"
-        p(f"  std::unique_ptr<{memref_t}> {w['tag']}_;")
+        if xsai:
+            owner_t = f"std::unique_ptr<{memref_t}, XsaiWeightDeleter<{w['cpp_type']}>>"
+        else:
+            owner_t = f"std::unique_ptr<{memref_t}>"
+        initializer = "{nullptr, {nullptr}}" if xsai else ""
+        p(f"  {owner_t} {w['tag']}_{initializer};")
         if w.get("decode_file"):
             # Same weights, panel-packed. Only decode reads this one.
-            p(f"  std::unique_ptr<{memref_t}> {w['tag']}_decode_;")
+            p(f"  {owner_t} {w['tag']}_decode_{initializer};")
 
     if need_logits_conv:
         p("  // Scratch buffer when logits are not stored as float (e.g. f16).")
@@ -805,7 +836,8 @@ def gen_impl_tiered(config: dict) -> str:
 
 
 def _emit_chunked_prefill(
-    p, chunk, weights, dummy_groups, kv_sizeof, logits_sizeof, arena=False
+    p, chunk, weights, dummy_groups, kv_sizeof, logits_sizeof, arena=False,
+    xsai=False
 ):
     """ModelSession::prefill() for chunked prefill (docs/ChunkedPrefill.md)."""
     p("void ModelSession::prefill(Text<size_t, 2> &tokens) {")
@@ -898,7 +930,10 @@ def _emit_chunked_prefill(
         "    // The logits of the chunk's last row: those of the last prompt token"
     )
     p("    // after the last, right-aligned chunk (unused after the others).")
-    p("    if (needLogits)")
+    if xsai:
+        p("    if (needLogits && result.logits().getData() != state.logits().getData())")
+    else:
+        p("    if (needLogits)")
     p("      std::memcpy(state.logits().getData(), result.logits().getData(),")
     p(f"                  (uint64_t)cfg_.vocabSize * {logits_sizeof});")
     p("    for (int i = 0; i < cfg_.kvLayers; ++i) {")
@@ -915,12 +950,15 @@ def _emit_chunked_prefill(
     p("      releaseIfAliased(result.dummy(i), state.dummy(i));")
     p("    for (int i = 0; i < cfg_.kvLayers; ++i)")
     p("      releaseIfAliased(result.kv(i), state.kv(i));")
+    if xsai:
+        p("    releaseIfAliased(result.logits(), state.logits());")
     p(
         "    intptr_t kvShape[4] = {1, cfg_.headNum, cfg_.maxTokenLen, cfg_.hiddenSize};"
     )
     p("    intptr_t logitsShape[3] = {1, 1, cfg_.vocabSize};")
     p("    intptr_t pshape[1] = {1};")
-    p("    resetDecodeResultABI(result, kvShape, logitsShape, pshape);")
+    free_arg = ", impl_->xsaiFree" if xsai else ""
+    p(f"    resetDecodeResultABI(result, kvShape, logitsShape, pshape{free_arg});")
     p()
     p("    if (start + C >= n)")
     p("      break;")
@@ -941,6 +979,7 @@ def _emit_chunked_prefill(
 
 
 def gen_impl(config: dict) -> str:
+    xsai = _uses_xsai_pool(config)
     if _is_tiered_kv_cache(config):
         return gen_impl_tiered(config)
 
@@ -1169,6 +1208,56 @@ def gen_impl(config: dict) -> str:
         p()
 
     p("namespace {")
+    if xsai:
+        p("using XsaiFreeFn = void (*)(void *);")
+        p()
+        p("// Results can share an allocated pointer: release every descriptor,")
+        p("// then return each distinct allocation to the model pool only once.")
+        p("template <size_t N>")
+        p("void freeXsaiPointers(void *(&ptrs)[N], XsaiFreeFn xsaiFree) {")
+        p("  for (size_t i = 0; i < N; ++i) {")
+        p("    if (!ptrs[i])")
+        p("      continue;")
+        p("    size_t j = 0;")
+        p("    while (j < i && ptrs[j] != ptrs[i])")
+        p("      ++j;")
+        p("    if (j == i)")
+        p("      xsaiFree(ptrs[i]);")
+        p("  }")
+        p("}")
+        p()
+        if not chunk:
+            p("void freeXsaiPrefillABI(PrefillABI &abi, XsaiFreeFn xsaiFree) {")
+            p(f"  void *ptrs[{kv_layers + 1}];")
+            p(f"  for (int i = 0; i < {mp}_KV_LAYERS; ++i)")
+            p("    ptrs[i] = abi.kv(i).release();")
+            p(f"  ptrs[{kv_layers}] = abi.logits().release();")
+            p("  freeXsaiPointers(ptrs, xsaiFree);")
+            p("}")
+            p()
+        p("void freeXsaiDecodeABI(DecodeABI &abi, XsaiFreeFn xsaiFree) {")
+        p(f"  void *ptrs[{kv_layers + dummy_groups + 2}];")
+        p("  ptrs[0] = abi.cachePositionOut().release();")
+        p(f"  for (int i = 0; i < {dummy_groups}; ++i)")
+        p("    ptrs[1 + i] = abi.dummy(i).release();")
+        p(f"  for (int i = 0; i < {mp}_KV_LAYERS; ++i)")
+        p(f"    ptrs[{dummy_groups + 1} + i] = abi.kv(i).release();")
+        p(f"  ptrs[{kv_layers + dummy_groups + 1}] = abi.logits().release();")
+        p("  freeXsaiPointers(ptrs, xsaiFree);")
+        p("}")
+        p()
+        p("template <typename T, size_t N>")
+        p("void initializeXsaiMemRef(MemRef<T, N> &ref, intptr_t *shape,")
+        p("                         void *(*xsaiAlloc)(size_t)) {")
+        p("  size_t count = 1;")
+        p("  for (size_t i = 0; i < N; ++i)")
+        p("    count *= shape[i];")
+        p("  // All descriptors are initialized empty before any pool allocation.")
+        p("  ref.~MemRef<T, N>();")
+        p("  std::unique_ptr<T> data(static_cast<T *>(xsaiAlloc(sizeof(T) * count)));")
+        p("  new (&ref) MemRef<T, N>(data, shape);")
+        p("}")
+        p()
     if not chunk:
         p("void destroyPrefillABI(PrefillABI &abi) {")
         p(f"  for (int i = 0; i < {mp}_KV_LAYERS; ++i)")
@@ -1217,7 +1306,10 @@ def gen_impl(config: dict) -> str:
     p()
     if not chunk:
         p("void resetPrefillResultABI(PrefillABI &abi, intptr_t kvShape[4],")
-        p("                           intptr_t logitsShape[3]) {")
+        free_param = ", XsaiFreeFn xsaiFree" if xsai else ""
+        p(f"                           intptr_t logitsShape[3]{free_param}) {{")
+        if xsai:
+            p("  freeXsaiPrefillABI(abi, xsaiFree);")
         p("  destroyPrefillABI(abi);")
         p(f"  for (int i = 0; i < {mp}_KV_LAYERS; ++i)")
         p("    new (&abi.kv(i)) KV4Ref(kvShape, false, 0);")
@@ -1225,9 +1317,10 @@ def gen_impl(config: dict) -> str:
         p("}")
         p()
     p("void resetDecodeResultABI(DecodeABI &abi, intptr_t kvShape[4],")
-    p(
-        "                          intptr_t logitsShape[3], intptr_t pshape[1]) {"
-    )
+    free_param = ", XsaiFreeFn xsaiFree" if xsai else ""
+    p(f"                          intptr_t logitsShape[3], intptr_t pshape[1]{free_param}) {{")
+    if xsai:
+        p("  freeXsaiDecodeABI(abi, xsaiFree);")
     if arena:
         p("  releaseDecodeABI(abi);")
     p("  destroyDecodeABI(abi);")
@@ -1274,6 +1367,9 @@ def gen_impl(config: dict) -> str:
     p("  std::vector<void *> depSoHandles;")
     p("  PrefillFn prefillFn = nullptr;")
     p("  DecodeFn decodeFn = nullptr;")
+    if xsai:
+        p("  void *(*xsaiAlloc)(size_t) = nullptr;")
+        p("  XsaiFreeFn xsaiFree = nullptr;")
     if arena:
         p("  // Resets the model's arena (runtime/arena/BuddyArena.c); called")
         p("  // before each forward call.")
@@ -1294,6 +1390,17 @@ def gen_impl(config: dict) -> str:
         "    // Explicitly destroy placement-new'd objects before releasing the .so."
     )
     p("    if (abiInitialized) {")
+    if xsai:
+        if chunk:
+            p("      freeXsaiDecodeABI(chunkResultAbi, xsaiFree);")
+        else:
+            p("      freeXsaiPrefillABI(prefillResultAbi, xsaiFree);")
+        p("      freeXsaiDecodeABI(decodeResultAbi, xsaiFree);")
+        if not chunk:
+            p("      freeXsaiPrefillABI(prefillStateAbi, xsaiFree);")
+        p(f"      for (int i = 0; i < {mp}_KV_LAYERS; ++i)")
+        p("        xsaiFree(decodeStateAbi.kv(i).release());")
+        p("      xsaiFree(decodeStateAbi.logits().release());")
     if chunk:
         p("      destroyDecodeABI(decodeStateAbi);")
         p("      destroyDecodeABI(chunkResultAbi);")
@@ -1340,6 +1447,20 @@ def gen_impl(config: dict) -> str:
     )
     p('                               "\\n  " + dlerror());')
     p()
+    if xsai:
+        p("    xsaiAlloc = reinterpret_cast<void *(*)(size_t)>(")
+        p('        dlsym(soHandle, "buddy_xsai_alloc"));')
+        p("    if (!xsaiAlloc)")
+        p("      throw std::runtime_error(")
+        p('          "[BuddyRuntime] symbol not found: buddy_xsai_alloc\\n  " +')
+        p("          std::string(dlerror()));")
+        p("    xsaiFree = reinterpret_cast<XsaiFreeFn>(")
+        p('        dlsym(soHandle, "buddy_xsai_free"));')
+        p("    if (!xsaiFree)")
+        p("      throw std::runtime_error(")
+        p('          "[BuddyRuntime] symbol not found: buddy_xsai_free\\n  " +')
+        p("          std::string(dlerror()));")
+        p()
     p("    prefillFn = reinterpret_cast<PrefillFn>(")
     p('        dlsym(soHandle, "_mlir_ciface_forward_prefill"));')
     p("    if (!prefillFn)")
@@ -1390,8 +1511,13 @@ def gen_impl(config: dict) -> str:
     p("  if (cfg_.modelSoPath.empty())")
     p("    throw std::runtime_error(")
     p('        "[BuddyRuntime] Config.modelSoPath must not be empty.");')
-    p("  allocateKVCache();")
-    p("  impl_->loadSo(cfg_.modelSoPath, cfg_.dependentSoPaths);")
+    if xsai:
+        p("  impl_ = std::make_unique<Impl>();")
+        p("  impl_->loadSo(cfg_.modelSoPath, cfg_.dependentSoPaths);")
+        p("  allocateKVCache();")
+    else:
+        p("  allocateKVCache();")
+        p("  impl_->loadSo(cfg_.modelSoPath, cfg_.dependentSoPaths);")
     p("}")
     p()
     p("ModelSession::~ModelSession() = default;")
@@ -1406,7 +1532,8 @@ def gen_impl(config: dict) -> str:
     logits_sizeof = f"sizeof({logits_cpp})"
 
     p("void ModelSession::allocateKVCache() {")
-    p("  impl_ = std::make_unique<Impl>();")
+    if not xsai:
+        p("  impl_ = std::make_unique<Impl>();")
     p()
     p("  const uint64_t elemsPerLayer =")
     p("      (uint64_t)cfg_.headNum * cfg_.maxTokenLen * cfg_.hiddenSize;")
@@ -1440,13 +1567,14 @@ def gen_impl(config: dict) -> str:
     p("  }")
     p()
     p("  for (int i = 0; i < cfg_.kvLayers; ++i) {")
-    p("    BufferDesc desc;")
-    p('    desc.name = "kv" + std::to_string(i);')
-    p("    desc.role = BufferRole::State;")
-    p("    desc.lifetime = BufferLifetime::Session;")
-    p("    desc.bytes = bytesPerLayer;")
-    p("    desc.id = (uint32_t)(100 + i);")
-    p()
+    if not xsai:
+        p("    BufferDesc desc;")
+        p('    desc.name = "kv" + std::to_string(i);')
+        p("    desc.role = BufferRole::State;")
+        p("    desc.lifetime = BufferLifetime::Session;")
+        p("    desc.bytes = bytesPerLayer;")
+        p("    desc.id = (uint32_t)(100 + i);")
+        p()
     if chunk:
         p("    new (&impl_->chunkResultAbi.kv(i))")
         p(f"        {kv_memref}(kvShape, false, 0);")
@@ -1456,12 +1584,14 @@ def gen_impl(config: dict) -> str:
         p("    new (&impl_->prefillResultAbi.kv(i))")
         p(f"        {kv_memref}(kvShape, false, 0);")
     p("    new (&impl_->decodeStateAbi.kv(i))")
-    p(f"        {kv_memref}(kvShape);")
+    matrix_alloc = ", false, 0" if xsai else ""
+    p(f"        {kv_memref}(kvShape{matrix_alloc});")
     p("    new (&impl_->decodeResultAbi.kv(i))")
     p(f"        {kv_memref}(kvShape, false, 0);")
-    p("    pool_.registerExternal(desc.name, desc.role, desc.lifetime,")
-    p("                           impl_->decodeStateAbi.kv(i).getData(),")
-    p("                           desc.bytes, desc.id);")
+    if not xsai:
+        p("    pool_.registerExternal(desc.name, desc.role, desc.lifetime,")
+        p("                           impl_->decodeStateAbi.kv(i).getData(),")
+        p("                           desc.bytes, desc.id);")
     p("  }")
     p()
     p(f"  for (int i = 0; i < {dummy_groups}; ++i) {{")
@@ -1491,45 +1621,77 @@ def gen_impl(config: dict) -> str:
             f"      (uint64_t)cfg_.maxTokenLen * cfg_.vocabSize * {logits_sizeof};"
         )
         p("  {")
-        p("    BufferDesc desc;")
-        p('    desc.name = "prefill_logits";')
-        p("    desc.role = BufferRole::Output;")
-        p("    desc.lifetime = BufferLifetime::Session;")
-        p("    desc.bytes = prefillLogitsBytes;")
-        p("    desc.id = 200;")
-        p()
+        if not xsai:
+            p("    BufferDesc desc;")
+            p('    desc.name = "prefill_logits";')
+            p("    desc.role = BufferRole::Output;")
+            p("    desc.lifetime = BufferLifetime::Session;")
+            p("    desc.bytes = prefillLogitsBytes;")
+            p("    desc.id = 200;")
+            p()
         p("    intptr_t lshape[3] = {1, cfg_.maxTokenLen, cfg_.vocabSize};")
         p("    new (&impl_->prefillStateAbi.logits())")
-        p(f"        {logits_memref}(lshape);")
+        p(f"        {logits_memref}(lshape{matrix_alloc});")
         p("    new (&impl_->prefillResultAbi.logits())")
         p(f"        {logits_memref}(lshape, false, 0);")
-        p("    pool_.registerExternal(desc.name, desc.role, desc.lifetime,")
-        p(
-            "                           impl_->prefillStateAbi.logits().getData(),"
-        )
-        p("                           desc.bytes, desc.id);")
+        if not xsai:
+            p("    pool_.registerExternal(desc.name, desc.role, desc.lifetime,")
+            p(
+                "                           impl_->prefillStateAbi.logits().getData(),"
+            )
+            p("                           desc.bytes, desc.id);")
         p("  }")
         p()
     p("  {")
-    p("    BufferDesc desc;")
-    p('    desc.name = "decode_logits";')
-    p("    desc.role = BufferRole::Output;")
-    p("    desc.lifetime = BufferLifetime::Session;")
-    p(f"    desc.bytes = (uint64_t)cfg_.vocabSize * {logits_sizeof};")
-    p("    desc.id = 201;")
-    p()
+    if not xsai:
+        p("    BufferDesc desc;")
+        p('    desc.name = "decode_logits";')
+        p("    desc.role = BufferRole::Output;")
+        p("    desc.lifetime = BufferLifetime::Session;")
+        p(f"    desc.bytes = (uint64_t)cfg_.vocabSize * {logits_sizeof};")
+        p("    desc.id = 201;")
+        p()
     p("    intptr_t lshape[3] = {1, 1, cfg_.vocabSize};")
     p("    new (&impl_->decodeStateAbi.logits())")
-    p(f"        {logits_memref}(lshape);")
+    p(f"        {logits_memref}(lshape{matrix_alloc});")
     p("    new (&impl_->decodeResultAbi.logits())")
     p(f"        {logits_memref}(lshape, false, 0);")
-    p("    pool_.registerExternal(desc.name, desc.role, desc.lifetime,")
-    p("                           impl_->decodeStateAbi.logits().getData(),")
-    p("                           desc.bytes, desc.id);")
+    if not xsai:
+        p("    pool_.registerExternal(desc.name, desc.role, desc.lifetime,")
+        p("                           impl_->decodeStateAbi.logits().getData(),")
+        p("                           desc.bytes, desc.id);")
     p("  }")
     p()
     p("  impl_->abiInitialized = true;")
     p()
+    if xsai:
+        p("  // Now every descriptor is live: exceptions during registration or")
+        p("  // input construction are cleaned up by Impl before dlclose.")
+        p("  for (int i = 0; i < cfg_.kvLayers; ++i) {")
+        p("    initializeXsaiMemRef(impl_->decodeStateAbi.kv(i), kvShape, impl_->xsaiAlloc);")
+        p('    pool_.registerExternal("kv" + std::to_string(i), BufferRole::State,')
+        p("                           BufferLifetime::Session,")
+        p("                           impl_->decodeStateAbi.kv(i).getData(),")
+        p("                           bytesPerLayer, (uint32_t)(100 + i));")
+        p("  }")
+        if not chunk:
+            p("  {")
+            p("    intptr_t lshape[3] = {1, cfg_.maxTokenLen, cfg_.vocabSize};")
+            p("    initializeXsaiMemRef(impl_->prefillStateAbi.logits(), lshape, impl_->xsaiAlloc);")
+            p('    pool_.registerExternal("prefill_logits", BufferRole::Output,')
+            p("                           BufferLifetime::Session,")
+            p("                           impl_->prefillStateAbi.logits().getData(),")
+            p("                           prefillLogitsBytes, 200);")
+            p("  }")
+        p("  {")
+        p("    intptr_t lshape[3] = {1, 1, cfg_.vocabSize};")
+        p("    initializeXsaiMemRef(impl_->decodeStateAbi.logits(), lshape, impl_->xsaiAlloc);")
+        p('    pool_.registerExternal("decode_logits", BufferRole::Output,')
+        p("                           BufferLifetime::Session,")
+        p("                           impl_->decodeStateAbi.logits().getData(),")
+        p(f"                           (uint64_t)cfg_.vocabSize * {logits_sizeof}, 201);")
+        p("  }")
+        p()
     p("  // --- Decode step inputs (small, reused every call) ---")
     p("  {")
     p("    intptr_t tshape[2] = {1, 1};")
@@ -1579,7 +1741,19 @@ def gen_impl(config: dict) -> str:
         )
         p("  {")
         p(f"    intptr_t shape[1] = {{{mp}_{macro_suffix}}};")
-        p(f"    {member} = std::make_unique<MemRef<{cpp_type}, 1>>(shape);")
+        if xsai:
+            p(f"    using WeightRef = MemRef<{cpp_type}, 1>;")
+            p(f"    std::unique_ptr<WeightRef, XsaiWeightDeleter<{cpp_type}>> loaded(")
+            p("        new WeightRef(shape, false, 0), {impl_->xsaiFree});")
+            p("    // Allocate the descriptor before acquiring pool storage. The")
+            p("    // takeover constructor only releases the pointer and sets shape.")
+            p(f"    std::unique_ptr<{cpp_type}> data(static_cast<{cpp_type} *>(")
+            p(f"        impl_->xsaiAlloc(sizeof({cpp_type}) * shape[0])));")
+            p("    loaded->~WeightRef();")
+            p("    new (loaded.get()) WeightRef(data, shape);")
+            p(f"    {member} = std::move(loaded);")
+        else:
+            p(f"    {member} = std::make_unique<MemRef<{cpp_type}, 1>>(shape);")
         if hugepages:
             p(
                 f"    adviseHugePages({member}->getData(), "
@@ -1615,7 +1789,7 @@ def gen_impl(config: dict) -> str:
 
     if chunk:
         _emit_chunked_prefill(
-            p, chunk, weights, dummy_groups, kv_sizeof, logits_sizeof, arena
+            p, chunk, weights, dummy_groups, kv_sizeof, logits_sizeof, arena, xsai
         )
     else:
         p("void ModelSession::prefill(Text<size_t, 2> &tokens) {")
@@ -1626,21 +1800,31 @@ def gen_impl(config: dict) -> str:
         p("      (uint64_t)cfg_.headNum * cfg_.maxTokenLen * cfg_.hiddenSize;")
         p("  const uint64_t prefillLogitsElems =")
         p("      (uint64_t)cfg_.maxTokenLen * cfg_.vocabSize;")
+        if xsai:
+            p("  if (impl_->prefillResultAbi.logits().getData() !=")
+            p("      impl_->prefillStateAbi.logits().getData())")
         p("  std::memcpy(impl_->prefillStateAbi.logits().getData(),")
         p("              impl_->prefillResultAbi.logits().getData(),")
         p(f"              prefillLogitsElems * {logits_sizeof});")
         p("  for (int i = 0; i < cfg_.kvLayers; ++i) {")
+        if xsai:
+            p("    if (impl_->prefillResultAbi.kv(i).getData() !=")
+            p("        impl_->decodeStateAbi.kv(i).getData())")
         p("    std::memcpy(impl_->decodeStateAbi.kv(i).getData(),")
         p("                impl_->prefillResultAbi.kv(i).getData(),")
         p(f"                elemsPerLayer * {kv_sizeof});")
         p("  }")
+        if xsai:
+            p("  releaseIfAliased(impl_->prefillResultAbi.logits(),")
+            p("                   impl_->prefillStateAbi.logits());")
+            p("  for (int i = 0; i < cfg_.kvLayers; ++i)")
+            p("    releaseIfAliased(impl_->prefillResultAbi.kv(i), impl_->decodeStateAbi.kv(i));")
         p(
             "  intptr_t kvShape[4] = {1, cfg_.headNum, cfg_.maxTokenLen, cfg_.hiddenSize};"
         )
         p("  intptr_t logitsShape[3] = {1, cfg_.maxTokenLen, cfg_.vocabSize};")
-        p(
-            "  resetPrefillResultABI(impl_->prefillResultAbi, kvShape, logitsShape);"
-        )
+        free_arg = ", impl_->xsaiFree" if xsai else ""
+        p(f"  resetPrefillResultABI(impl_->prefillResultAbi, kvShape, logitsShape{free_arg});")
         p("  impl_->lastLogitsAreDecode = false;")
         p("  int tokenCount = (int)tokens.getTokenCnt();")
         p("  position_ = tokenCount;")
@@ -1725,7 +1909,8 @@ def gen_impl(config: dict) -> str:
     )
     p("  intptr_t logitsShape[3] = {1, 1, cfg_.vocabSize};")
     p("  intptr_t pshape[1] = {1};")
-    p("  resetDecodeResultABI(result, kvShape, logitsShape, pshape);")
+    free_arg = ", impl_->xsaiFree" if xsai else ""
+    p(f"  resetDecodeResultABI(result, kvShape, logitsShape, pshape{free_arg});")
     p()
     p("  impl_->lastLogitsAreDecode = true;")
     p("  position_ += 1;")

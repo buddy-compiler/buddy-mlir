@@ -502,7 +502,8 @@ function(buddy_add_model)
   #   SpacemiT TCM they read their activations from;
   # - "prefill_xsai_ame": true (docs/XSAIAMEQwen3.md): the model library gets
   #   runtime/xsai/BuddyXsaiAme.c, which stops a process on a CPU without
-  #   the XSAI matrix unit the prefill matmul run on.
+  #   the XSAI matrix unit the prefill matmul run on, and
+  #   runtime/xsai/BuddyXsaiAllocator.c for the model-private memory pool.
   execute_process(
     COMMAND "${Python3_EXECUTABLE}" -c
             "import json,sys; s=json.load(open(sys.argv[1])); on=lambda k: 'ON' if s.get(k) is True else 'OFF'; print(on('arena') + ';' + str(s.get('variant', '')) + ';' + on('thread_pool') + ';' + on('prefill_ime') + ';' + str(s.get('kernels') or 'k3') + ';' + str(int(s.get('arena_prefault_mb', 0))) + ';' + on('ime') + ';' + on('prefill_xsai_ame'))"
@@ -521,6 +522,12 @@ function(buddy_add_model)
   list(GET _mdl_spec_fields 5 MDL_ARENA_PREFAULT_MB)
   list(GET _mdl_spec_fields 6 MDL_IME)
   list(GET _mdl_spec_fields 7 MDL_PREFILL_XSAI_AME)
+  if(MDL_PREFILL_XSAI_AME AND MDL_ARENA)
+    message(FATAL_ERROR
+      "buddy_add_model (${MDL_NAME}): \"prefill_xsai_ame\" and \"arena\" "
+      "are mutually exclusive; XSAI models use a reclaiming model-private "
+      "memory pool.")
+  endif()
   if(MDL_PREFILL_XSAI_AME AND NOT IS_RVV_CROSSCOMPILE AND NOT HAVE_LOCAL_RVV)
     message(FATAL_ERROR
       "buddy_add_model (${MDL_NAME}): \"prefill_xsai_ame\" targets the XSAI "
@@ -1511,7 +1518,11 @@ function(buddy_add_model)
     # Stops the process when the library loads on a CPU without the XSAI
     # matrix unit, or one of other tile dimensions.
     list(APPEND _mdl_runtime_srcs
-      "${BUDDY_SOURCE_DIR}/runtime/xsai/BuddyXsaiAme.c")
+      "${BUDDY_SOURCE_DIR}/runtime/xsai/BuddyXsaiAme.c"
+      "${BUDDY_SOURCE_DIR}/runtime/xsai/BuddyXsaiAllocator.c")
+    if(NOT MDL_THREAD_POOL)
+      list(APPEND MDL_STAGE3_LIBS -lpthread)
+    endif()
   endif()
   if(MDL_THREAD_POOL)
     list(APPEND _mdl_runtime_srcs

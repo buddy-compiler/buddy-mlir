@@ -16,6 +16,11 @@ library and the generated `ModelSession` handle memory:
 
 Both default to `false`; without them nothing changes.
 
+XSAI models (`prefill_xsai_ame`) instead use a reclaiming, model-local reserved
+physical pool for weights, KV/logits, and compiled graph allocations. This does
+not change other backends. It cannot be combined with `arena`; see
+[XSAI physical memory requirements](XSAIAMEQwen3.md#reserved-physical-memory).
+
 ## `hugepages`
 
 The session asks for 2 MiB pages (`madvise(MADV_HUGEPAGE)`) for the weight
@@ -55,7 +60,7 @@ Requirements:
   `max_token_len` positions allocates too much: 42 GiB for f32
   DeepSeek-R1-Distill-Qwen-1.5B (`gen_config.py` rejects `arena` without
   `prefill_chunk`);
-- not with `tiered_kv_cache` or with layer partitioning.
+- not with `tiered_kv_cache`, `prefill_xsai_ame`, or layer partitioning.
 
 Environment variables read by the model library:
 
