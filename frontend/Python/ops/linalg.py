@@ -2697,6 +2697,9 @@ def scalar_tensor_op(node: ScalarTensorOp, symbol_table):
     tensor_type = ir.RankedTensorType.get(
         list(node.tensor_meta["shape"]), element_type
     )
+    # A scalar captured from tensor data is already a rank-zero SSA tensor.
+    if isinstance(node.args[0], str):
+        return to_copy_op(node, symbol_table)
     if dtype in (TensorDType.Complex64, TensorDType.Complex128):
         np_dtype = (
             numpy.complex64
