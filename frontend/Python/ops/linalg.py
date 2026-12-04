@@ -41,6 +41,7 @@ from buddy_mlir.dialects import (
 from ..graph import *
 from ..graph.graph import TensorDType
 from .utils import *
+from .utils import _index, _loops
 
 
 def _safe_get_permutation(perm: list[int]) -> ir.AffineMap:
@@ -2696,6 +2697,9 @@ def scalar_tensor_op(node: ScalarTensorOp, symbol_table):
     tensor_type = ir.RankedTensorType.get(
         list(node.tensor_meta["shape"]), element_type
     )
+    # A scalar captured from tensor data is already a rank-zero SSA tensor.
+    if isinstance(node.args[0], str):
+        return to_copy_op(node, symbol_table)
     if dtype in (TensorDType.Complex64, TensorDType.Complex128):
         np_dtype = (
             numpy.complex64
@@ -3788,7 +3792,7 @@ def index_put_op(
             return op
 
     # Fallback to scalar path
-    def _broadcast_index_tensor(value, target_shape, dim):
+    def _broadcast_index_tensor(value, target_shape):
         try:
             value_type = ir.RankedTensorType(value.type)
             value_shape = list(value_type.shape)
@@ -3797,30 +3801,6 @@ def index_put_op(
             elem_type = value.type
             target_type = ir.RankedTensorType.get(target_shape, elem_type)
             return tensor.SplatOp(target_type, value, []).result
-
-        if (
-            len(value_shape) == 1
-            and dim < len(target_shape)
-            and value_shape[0] == target_shape[dim]
-        ):
-            reshaped = (
-                [1] * dim
-                + [value_shape[0]]
-                + [1] * (len(target_shape) - dim - 1)
-            )
-            if reshaped != value_shape:
-                shape_ty = ir.Type.parse(f"!tosa.shape<{len(reshaped)}>")
-                index_ty = ir.IndexType.get()
-                shape_val = tosa.ConstShapeOp(
-                    shape_ty,
-                    ir.DenseElementsAttr.get(
-                        array.array("q", reshaped),
-                        type=index_ty,
-                        shape=[len(reshaped)],
-                    ),
-                ).result
-                value = tosa.ReshapeOp(value, shape_val).result
-                value_shape = reshaped
 
         if len(value_shape) == 0 and len(target_shape) > 0:
             scalar_val = tensor.ExtractOp(value, []).result
@@ -3872,37 +3852,22 @@ def index_put_op(
 
         return value
 
-    index_iter_shape = input3_shape[:broadcast_rank]
-
-    # Convert index tensors to memrefs.
-    # Prefer full-shape broadcast (covers complex patterns like col2im), and
-    # fall back to broadcast-index-shape for pure advanced-index cases.
-    input2_memref = []
-    input2_use_full_shape = []
-    for i in range(len(input2)):
-        if input2[i] is None:
-            input2_memref.append(None)
-            input2_use_full_shape.append(False)
-            continue
-        input2_ = symbol_table.get((str(input2[i]), 0))
-        if input2_ is None:
-            return
-        use_full_shape = True
-        try:
-            index_tensor = _broadcast_index_tensor(input2_, input3_shape, dim=i)
-            memref_shape = input3_shape
-        except ValueError:
-            use_full_shape = False
-            index_tensor = _broadcast_index_tensor(
-                input2_, index_iter_shape, dim=i
-            )
-            memref_shape = index_iter_shape
-        index_elem_type = ir.RankedTensorType(index_tensor.type).element_type
-        memref_type = ir.MemRefType.get(memref_shape, index_elem_type)
-        input2_memref.append(
-            bufferization.ToBufferOp(memref_type, index_tensor)
-        )
-        input2_use_full_shape.append(use_full_shape)
+    # Consecutive advanced indices replace their original axes. Separated
+    # advanced indices move their common broadcast axes to the front.
+    indexed = [i for i, value in enumerate(input2) if value is not None]
+    adjacent = indexed and indexed[-1] - indexed[0] + 1 == len(indexed)
+    start = indexed[0] if adjacent else 0
+    end = start + broadcast_rank
+    index_iter_shape = input3_shape[start:end]
+    basic_axes = list(range(start)) + list(range(end, len(input3_shape)))
+    basic_axis = dict(zip(non_index_dims, basic_axes, strict=True))
+    input2_memref = {}
+    for dim in indexed:
+        value = symbol_table[(str(input2[dim]), 0)]
+        index_tensor = _broadcast_index_tensor(value, index_iter_shape)
+        element_type = ir.RankedTensorType(index_tensor.type).element_type
+        memref_type = ir.MemRefType.get(index_iter_shape, element_type)
+        input2_memref[dim] = bufferization.ToBufferOp(memref_type, index_tensor)
 
     input3_memref_element_type = input3.type.element_type
     input3_memref_type = ir.MemRefType.get(
@@ -3928,28 +3893,16 @@ def index_put_op(
 
             # Build store indices: use index tensors where available, loop vars otherwise
             store_index = []
-            non_index_cursor = 0
             for d in range(len(output_shape)):
-                if d < len(input2) and input2[d] is not None:
-                    # Use corresponding index tensor
-                    # The index tensor should have shape matching input3_shape
-                    idx_access = (
-                        val_index
-                        if input2_use_full_shape[d]
-                        else val_index[:broadcast_rank]
-                    )
+                if d in input2_memref:
+                    idx_access = val_index[start:end]
                     idx_dim_val = memref.LoadOp(
                         input2_memref[d], idx_access
                     ).result
                     idx_dim = arith.IndexCastOp(ir.IndexType.get(), idx_dim_val)
                     store_index.append(idx_dim)
                 else:
-                    if len(input3_shape) == len(output_shape):
-                        store_index.append(idx_vars[d])
-                    else:
-                        source_pos = broadcast_rank + non_index_cursor
-                        store_index.append(idx_vars[source_pos])
-                        non_index_cursor += 1
+                    store_index.append(idx_vars[basic_axis[d]])
 
             if accumulate:
                 # Load existing value and add
@@ -4416,6 +4369,13 @@ def rand_op(
     output_shape = list(node.tensor_meta.get("shape", []))
     dtype = node.tensor_meta.get("dtype", TensorDType.Float32)
     element_type = mlir_element_type_get(dtype)
+    if getattr(node, "_native_cpu_rng", False) and str(element_type) in (
+        "f32",
+        "f64",
+    ):
+        from ._cpu_random import uniform
+
+        return uniform(output_shape, element_type)
     return _random_constant_tensor(output_shape, element_type, normal=False)
 
 
@@ -4426,6 +4386,13 @@ def randn_op(
     output_shape = list(node.tensor_meta.get("shape", []))
     dtype = node.tensor_meta.get("dtype", TensorDType.Float32)
     element_type = mlir_element_type_get(dtype)
+    if getattr(node, "_native_cpu_rng", False) and str(element_type) in (
+        "f32",
+        "f64",
+    ):
+        from ._cpu_random import normal
+
+        return normal(output_shape, element_type)
     return _random_constant_tensor(output_shape, element_type, normal=True)
 
 
@@ -5107,6 +5074,9 @@ def as_strided_op(
         input_size *= i
     for i in output_shape:
         output_size *= i
+
+    if output_size == 0:
+        return tensor.EmptyOp(output_shape, element_type)
 
     if input_size == output_size:
         # Same size: simple reshape
@@ -8981,145 +8951,61 @@ def pdist_forward_op(
     node: PdistForwardOp,
     symbol_table: dict[tuple[str, int], ir.Operation],
 ):
-    """
-    Compute pairwise distance within a set of vectors using linalg/scf loops.
-
-    _pdist_forward(input, p) -> Tensor
-
-    input: [N, D]
-    p: distance order (p-norm), typically 2.0 for Euclidean
-    output: [N*(N-1)/2] flattened upper triangular distances
-
-    Computes d(input[i], input[j]) for all i < j.
-
-    For p=2 (Euclidean):
-    d[i,j] = sqrt(sum_k((input[i,k] - input[j,k])^2))
-
-    This implementation correctly extracts the upper triangular elements
-    in the order: (0,1), (0,2), ..., (0,N-1), (1,2), ..., (N-2,N-1)
-
-    Parameters:
-        node (PdistForwardOp): The Buddy PdistForwardOp node.
-        symbol_table (dict): A dictionary mapping tensor names to MLIR operations.
-
-    Returns:
-        op: The operation returning the pdist result tensor.
-    """
-    input_tensor = symbol_table.get((str(node.args[0]), 0), node.args[0])
+    """Return the p-norm for each pair of rows in upper-triangular order."""
+    source = symbol_table[(str(node.args[0]), 0)]
+    ty = ir.RankedTensorType(source.type)
+    rows, columns = ty.shape
+    dtype = ty.element_type
     p = node.args[1] if len(node.args) > 1 else 2.0
+    output = tensor.EmptyOp([rows * (rows - 1) // 2], dtype).result
+    zero = arith.ConstantOp(dtype, 0.0).result
+    first, step = _index(0), _index(1)
 
-    input_type = ir.RankedTensorType(input_tensor.type)
-    input_shape = list(input_type.shape)
-    element_type = input_type.element_type
+    def row(indices, state):
+        (i,) = indices
 
-    N = input_shape[0]
-    D = input_shape[1]
+        def pair(indices, state):
+            (j,) = indices
 
-    # Output size: N*(N-1)/2 (upper triangular excluding diagonal)
-    output_size = N * (N - 1) // 2
-    output_shape = [output_size]
-    output_tensor_type = ir.RankedTensorType.get(output_shape, element_type)
+            def accumulate(indices, acc):
+                (k,) = indices
+                a = tensor.ExtractOp(source, [i, k]).result
+                b = tensor.ExtractOp(source, [j, k]).result
+                diff = math.AbsFOp(arith.SubFOp(a, b).result).result
+                if p == float("inf"):
+                    return [arith.MaximumFOp(acc[0], diff).result]
+                if p == 0:
+                    nonzero = arith.CmpFOp(
+                        arith.CmpFPredicate.UNE, diff, zero
+                    ).result
+                    term = arith.UIToFPOp(dtype, nonzero).result
+                elif p == 2:
+                    term = arith.MulFOp(diff, diff).result
+                elif p == 1:
+                    term = diff
+                else:
+                    term = math.PowFOp(
+                        diff, arith.ConstantOp(dtype, float(p)).result
+                    ).result
+                return [arith.AddFOp(acc[0], term).result]
 
-    # Convert input to memref for random access
-    input_memref_type = ir.MemRefType.get(input_shape, element_type)
-    input_memref = bufferization.ToBufferOp(input_memref_type, input_tensor)
+            (value,) = _loops(
+                [(first, _index(columns), step)], [zero], accumulate
+            )
+            if p == 2:
+                value = math.SqrtOp(value).result
+            elif p not in (0, 1, float("inf")):
+                value = math.PowFOp(
+                    value, arith.ConstantOp(dtype, 1 / p).result
+                ).result
+            updated = tensor.InsertOp(value, state[0], [state[1]]).result
+            return [updated, arith.AddIOp(state[1], step).result]
 
-    # Create output memref
-    output_memref_type = ir.MemRefType.get(output_shape, element_type)
-    output_memref = memref.AllocOp(output_memref_type, [], [])
+        return _loops(
+            [(arith.AddIOp(i, step).result, _index(rows), step)], state, pair
+        )
 
-    # Create constants
-    zero_idx = arith.ConstantOp(ir.IndexType.get(), 0)
-    one_idx = arith.ConstantOp(ir.IndexType.get(), 1)
-    n_idx = arith.ConstantOp(ir.IndexType.get(), N)
-    d_idx = arith.ConstantOp(ir.IndexType.get(), D)
-
-    # Create float constants
-    zero_f = arith.ConstantOp(element_type, ir.FloatAttr.get(element_type, 0.0))
-    eps_f = arith.ConstantOp(
-        element_type, ir.FloatAttr.get(element_type, 1e-12)
-    )
-
-    # Output index counter - use memref to track it
-    counter_memref_type = ir.MemRefType.get([1], ir.IndexType.get())
-    counter_memref = memref.AllocOp(counter_memref_type, [], [])
-    memref.StoreOp(zero_idx, counter_memref, [zero_idx])
-
-    # Outer loop: i from 0 to N-1
-    i_loop = scf.ForOp(zero_idx, n_idx, one_idx)
-    with ir.InsertionPoint(i_loop.body):
-        i = i_loop.induction_variable
-
-        # Inner loop start: j from i+1 to N
-        j_start = arith.AddIOp(i, one_idx)
-
-        j_loop = scf.ForOp(j_start.result, n_idx, one_idx)
-        with ir.InsertionPoint(j_loop.body):
-            j = j_loop.induction_variable
-
-            # Compute Euclidean distance between input[i] and input[j]
-            # dist = sqrt(sum_k((input[i,k] - input[j,k])^2))
-
-            # Sum loop over dimension D
-            # Initialize accumulator
-            acc_memref_type = ir.MemRefType.get([1], element_type)
-            acc_memref = memref.AllocOp(acc_memref_type, [], [])
-            memref.StoreOp(zero_f, acc_memref, [zero_idx])
-
-            k_loop = scf.ForOp(zero_idx, d_idx, one_idx)
-            with ir.InsertionPoint(k_loop.body):
-                k = k_loop.induction_variable
-
-                # Load input[i, k] and input[j, k]
-                val_i = memref.LoadOp(input_memref, [i, k])
-                val_j = memref.LoadOp(input_memref, [j, k])
-
-                # diff = input[i,k] - input[j,k]
-                diff = arith.SubFOp(val_i.result, val_j.result)
-
-                # diff_sq = diff * diff
-                diff_sq = arith.MulFOp(diff.result, diff.result)
-
-                # acc += diff_sq
-                old_acc = memref.LoadOp(acc_memref, [zero_idx])
-                new_acc = arith.AddFOp(old_acc.result, diff_sq.result)
-                memref.StoreOp(new_acc, acc_memref, [zero_idx])
-
-                scf.YieldOp(k_loop.inner_iter_args)
-
-            # Load final sum
-            sum_sq = memref.LoadOp(acc_memref, [zero_idx])
-
-            # Add epsilon for numerical stability
-            sum_sq_eps = arith.AddFOp(sum_sq.result, eps_f)
-
-            # Compute sqrt
-            dist = math.SqrtOp(sum_sq_eps.result)
-
-            # Store to output[counter]
-            counter_val = memref.LoadOp(counter_memref, [zero_idx])
-            memref.StoreOp(dist, output_memref, [counter_val.result])
-
-            # Increment counter
-            new_counter = arith.AddIOp(counter_val.result, one_idx)
-            memref.StoreOp(new_counter, counter_memref, [zero_idx])
-
-            # Deallocate inner accumulator
-            memref.DeallocOp(acc_memref)
-
-            scf.YieldOp(j_loop.inner_iter_args)
-
-        scf.YieldOp(i_loop.inner_iter_args)
-
-    # Deallocate counter
-    memref.DeallocOp(counter_memref)
-
-    # Convert output memref to tensor
-    op = bufferization.ToTensorOp(
-        output_tensor_type, output_memref, restrict=True
-    )
-
-    return op
+    return _loops([(first, _index(rows), step)], [output, first], row)[0]
 
 
 def fft_r2c_op(
