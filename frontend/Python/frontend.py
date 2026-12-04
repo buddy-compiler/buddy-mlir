@@ -39,6 +39,7 @@ from buddy_mlir.execution_engine import ExecutionEngine
 from torch._functorch.aot_autograd import aot_module_simplified
 from torch.fx.experimental.proxy_tensor import make_fx
 
+from .foreach_reductions import foreach_powsum, linalg_powsum
 from .graph import DeviceType, Graph, NodeType, TensorDType
 from .graph.operation import *
 from .graph.source_meta import extract_source_meta
@@ -47,6 +48,7 @@ from .graph.transform import (
     maxpool2d_simplify,
     trace_insertion,
 )
+from .grouped_mm import grouped_mm
 from .ops.func import ops_registry as func_ops_registry
 from .ops.linalg import ops_registry as linalg_ops_registry
 from .ops.math import ops_registry as math_ops_registry
@@ -64,6 +66,20 @@ EXTERNAL_CALL_GROUP_LIBS = {
 
 def _is_unsupported_get_attr(gm_node) -> bool:
     return gm_node.op == "get_attr" and "_tensor_constant" not in gm_node.name
+
+
+def _foreach_clone(self, *, memory_format=None):
+    if not self:
+        raise RuntimeError("_foreach_clone expects a nonempty tensor list")
+    return [torch.clone(tensor, memory_format=memory_format) for tensor in self]
+
+
+def _foreach_mm(self, mat2):
+    if not self or len(self) != len(mat2):
+        raise RuntimeError(
+            "_foreach_mm expects equally sized nonempty tensor lists"
+        )
+    return [torch.mm(left, right) for left, right in zip(self, mat2)]
 
 
 class DynamoCompiler:
@@ -124,7 +140,34 @@ class DynamoCompiler:
         if primary_registry is None:
             primary_registry = {}
         self._func_name = func_name
-        self._aot_autograd_decomposition = aot_autograd_decomposition
+        self._aot_autograd_decomposition = dict(
+            aot_autograd_decomposition or {}
+        )
+        foreach_clone = getattr(torch.ops.aten, "_foreach_clone", None)
+        if foreach_clone is not None:
+            self._aot_autograd_decomposition.setdefault(
+                foreach_clone.default, _foreach_clone
+            )
+        powsum = getattr(torch.ops.aten, "linalg__powsum", None)
+        if powsum is not None:
+            self._aot_autograd_decomposition.setdefault(
+                powsum.default, linalg_powsum
+            )
+        powsum = getattr(torch.ops.aten, "_foreach_powsum", None)
+        if powsum is not None:
+            self._aot_autograd_decomposition.setdefault(
+                powsum.Scalar, foreach_powsum
+            )
+        grouped = getattr(torch.ops.aten, "_grouped_mm", None)
+        if grouped is not None:
+            self._aot_autograd_decomposition.setdefault(
+                grouped.default, grouped_mm
+            )
+        foreach_mm = getattr(torch.ops.aten, "_foreach_mm", None)
+        if foreach_mm is not None:
+            self._aot_autograd_decomposition.setdefault(
+                foreach_mm.default, _foreach_mm
+            )
         self._verbose = verbose
         self._verbose_path = (
             Path(verbose_path) if verbose_path is not None else None
