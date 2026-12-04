@@ -36,6 +36,7 @@ import torch
 import torch._dynamo as dynamo
 from buddy_mlir import runtime as rt
 from buddy_mlir.execution_engine import ExecutionEngine
+from torch._decomp import get_decompositions
 from torch._functorch.aot_autograd import aot_module_simplified
 from torch.fx.experimental.proxy_tensor import make_fx
 
@@ -143,6 +144,14 @@ class DynamoCompiler:
         self._aot_autograd_decomposition = dict(
             aot_autograd_decomposition or {}
         )
+        masked_put = getattr(
+            torch.ops.aten, "_unsafe_masked_index_put_accumulate", None
+        )
+        if masked_put is not None:
+            for op, decomposition in get_decompositions(
+                [masked_put.default]
+            ).items():
+                self._aot_autograd_decomposition.setdefault(op, decomposition)
         foreach_clone = getattr(torch.ops.aten, "_foreach_clone", None)
         if foreach_clone is not None:
             self._aot_autograd_decomposition.setdefault(
