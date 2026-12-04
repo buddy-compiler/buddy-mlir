@@ -265,6 +265,7 @@ from ..graph import (
     ZerosOp,
 )
 from .utils import *
+from .utils import _integer_sign_cast
 
 
 def _build_range_tensor(
@@ -2284,6 +2285,27 @@ def ne_tensor_op(node: NeTensorOp, symbol_table):
 
 def _broadcast_binary_operands(input1, input2):
     input1, input2 = _normalize_binary_operator_args(input1, input2)
+    operand_type = ir.RankedTensorType(input1.type).element_type
+    if operand_type == ir.RankedTensorType(
+        input2.type
+    ).element_type and _is_unsigned_integer_type(operand_type):
+        if operand_type.width == 8:
+            # All byte values fit in a signed i32 for TOSA comparisons.
+            i32 = ir.IntegerType.get_signless(32)
+            input1, input2 = (_unsigned_cast(t, i32) for t in (input1, input2))
+        else:
+            # Flipping the high bit maps unsigned order to signed i64 order.
+            i64 = ir.IntegerType.get_signless(64)
+
+            def ordered(element):
+                return arith.XOrIOp(
+                    _integer_sign_cast(element, i64),
+                    arith.ConstantOp(i64, -(1 << 63)),
+                ).result
+
+            input1, input2 = (
+                _map_elements(t, i64, ordered) for t in (input1, input2)
+            )
     input1_shape = list(ir.RankedTensorType(input1.type).shape)
     input2_shape = list(ir.RankedTensorType(input2.type).shape)
 
@@ -2761,32 +2783,92 @@ def slice_op(node: SliceOp, symbol_table):
     return op
 
 
+def _map_elements(value, result_type, convert):
+    source = ir.RankedTensorType(value.type)
+    shape = list(source.shape)
+    sizes = [
+        tensor.DimOp(value, arith.ConstantOp(ir.IndexType.get(), i)).result
+        if dim < 0
+        else dim
+        for i, dim in enumerate(shape)
+    ]
+    output = tensor.EmptyOp(sizes, result_type)
+    op = linalg.MapOp([output.result.type], [value], output)
+    block = ir.Block.create_at_start(
+        op.regions[0], [source.element_type, result_type]
+    )
+    with ir.InsertionPoint(block):
+        linalg.YieldOp([convert(block.arguments[0])])
+    return op.results[0]
+
+
+def _unsigned_cast(value, target):
+    source = ir.RankedTensorType(value.type).element_type
+    if source == target:
+        return value
+
+    def convert(element):
+        if isinstance(source, ir.ComplexType) or isinstance(
+            target, ir.ComplexType
+        ):
+            raise NotImplementedError(
+                "casting between complex and unsigned tensors"
+            )
+        if isinstance(source, ir.FloatType):
+            if target.width == 8:
+                # Use a wider signed intermediate so narrowing wraps to a byte.
+                wide = arith.FPToSIOp(ir.IntegerType.get_signless(64), element)
+                bits = arith.TruncIOp(
+                    ir.IntegerType.get_signless(8), wide
+                ).result
+            else:
+                bits = arith.FPToUIOp(
+                    ir.IntegerType.get_signless(64), element
+                ).result
+            return _integer_sign_cast(bits, target)
+
+        bits = _integer_sign_cast(
+            element, ir.IntegerType.get_signless(source.width)
+        )
+        if isinstance(target, ir.FloatType):
+            return arith.UIToFPOp(target, bits).result
+        out = ir.IntegerType.get_signless(target.width)
+        if target.width == 1:
+            return arith.CmpIOp(
+                arith.CmpIPredicate.ne, bits, arith.ConstantOp(bits.type, 0)
+            ).result
+        if target.width < source.width:
+            bits = arith.TruncIOp(out, bits).result
+        elif target.width > source.width:
+            extend = (
+                arith.ExtUIOp
+                if source.is_unsigned or source.width == 1
+                else arith.ExtSIOp
+            )
+            bits = extend(out, bits).result
+        return _integer_sign_cast(bits, target)
+
+    return _map_elements(value, target, convert)
+
+
 def convert_element_type_op(node: ConvertElementTypeOp, symbol_table):
     """
     Import the element type conversion operation.
     From buddy graph ir's `ConvertElementTypeOp` operator to MLIR TOSA
     `cast` operation.
     """
-    types_mapping = {
-        TensorDType.Float64: ir.F64Type.get(),
-        TensorDType.Float32: ir.F32Type.get(),
-        TensorDType.Float16: ir.F16Type.get(),
-        TensorDType.BFloat16: ir.BF16Type.get(),
-        TensorDType.Int64: ir.IntegerType.get_signless(64),
-        TensorDType.Int32: ir.IntegerType.get_signless(32),
-        TensorDType.Int8: ir.IntegerType.get_signless(8),
-        TensorDType.Bool: ir.IntegerType.get_signless(1),
-        TensorDType.Complex64: ir.ComplexType.get(ir.F32Type.get()),
-        TensorDType.Complex128: ir.ComplexType.get(ir.F64Type.get()),
-    }
     input_tensor = symbol_table.get((str(node.args[0]), 0))
-    if len(node.args) >= 2 and node.args[1] in types_mapping:
-        to_cast_type = types_mapping[node.args[1]]
-    else:
-        to_cast_type = types_mapping.get(
-            node.tensor_meta.get("dtype"), ir.F32Type.get()
-        )
     input_type = ir.RankedTensorType(input_tensor.type).element_type
+    dtype = (
+        node.args[1]
+        if len(node.args) > 1 and isinstance(node.args[1], TensorDType)
+        else node.tensor_meta["dtype"]
+    )
+    to_cast_type = mlir_element_type_get(dtype)
+    if _is_unsigned_integer_type(input_type) or _is_unsigned_integer_type(
+        to_cast_type
+    ):
+        return _unsigned_cast(input_tensor, to_cast_type)
     output_shape = list(node.tensor_meta["shape"])
 
     if isinstance(to_cast_type, ir.ComplexType):
@@ -14646,6 +14728,7 @@ def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
 
 
 # Import func ops registry for CallOp support
+
 
 ops_registry = {
     "AddOp": add_op,

@@ -704,6 +704,10 @@ class DynamoCompiler:
 
     def _torch_dtype_translate(self, dtype):
         match dtype:
+            case "torch.uint8":
+                return TensorDType.UInt8
+            case "torch.uint64":
+                return TensorDType.UInt64
             case "torch.int64":
                 return TensorDType.Int64
             case "torch.int32":
@@ -1434,33 +1438,13 @@ class DynamoCompiler:
                 output tensors.
             """
 
-            def _bf16_tensor_to_numpy_uint16(
-                tensor: torch.Tensor,
-            ) -> np.ndarray:
-                """
-                Convert a CPU bfloat16 tensor to a NumPy uint16 array containing
-                raw BF16 bit patterns (to avoid torch.bfloat16 -> numpy errors).
-                """
-                if tensor.device.type != "cpu":
-                    tensor = tensor.cpu()
-                # BF16 stores the top 16 bits of float32. Casting BF16->F32 is exact.
-                f32 = tensor.to(dtype=torch.float32).contiguous().numpy()
-                u32 = f32.view(np.uint32)
-                return (u32 >> 16).astype(np.uint16, copy=False)
-
-            def _bf16_uint16_numpy_to_f32(npy: np.ndarray) -> np.ndarray:
-                """
-                Convert a NumPy uint16 array (BF16 bit patterns) to float32 NumPy.
-                """
-                u32 = np.asarray(npy, dtype=np.uint32) << 16
-                return u32.view(np.float32)
-
             def _tensor_to_numpy(tensor: torch.Tensor) -> np.ndarray:
                 if tensor.device.type != "cpu":
                     tensor = tensor.cpu()
                 tensor = tensor.contiguous()
                 if tensor.dtype == torch.bfloat16:
-                    return _bf16_tensor_to_numpy_uint16(tensor)
+                    # NumPy transports BF16 memrefs as raw 16-bit words.
+                    tensor = tensor.view(torch.uint16)
                 return tensor.numpy()
 
             input_arrays = []
@@ -1484,12 +1468,14 @@ class DynamoCompiler:
             for i in range(len(graph._output_memref)):
                 out_desc = getattr(output_struct, str(i))
                 out = rt.ranked_memref_to_numpy(ctypes.pointer(out_desc))
-                if isinstance(out, np.ndarray) and out.dtype == np.uint16:
-                    out = _bf16_uint16_numpy_to_f32(out)
-                if isinstance(out, np.ndarray):
-                    output_tensors.append(torch.from_numpy(out))
-                else:
-                    output_tensors.append(torch.tensor(out))
+                tensor = (
+                    torch.from_numpy(out)
+                    if isinstance(out, np.ndarray)
+                    else torch.tensor(out)
+                )
+                if graph._output_element_types[i] == "bf16":
+                    tensor = tensor.view(torch.bfloat16)
+                output_tensors.append(tensor)
             return output_tensors
 
         return exec_buddy_graph
