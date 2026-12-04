@@ -199,12 +199,13 @@ def main() -> int:
         "qwen3_vl_moe",
         "bge_m3",
         "proteinglm",
+        "kimi_audio",
         "yolov8",
     }:
         print(
             "error: unsupported model_family in spec: "
             f"{model_family!r} (supported: deepseek_r1, qwen3, whisper, qwen3_vl, "
-            "qwen3_vl_moe, bge_m3, proteinglm, yolov8)",
+            "qwen3_vl_moe, bge_m3, proteinglm, kimi_audio, yolov8)",
             file=sys.stderr,
         )
         return 1
@@ -414,6 +415,26 @@ def main() -> int:
         if args.hf_config is not None:
             print(
                 "warning: --hf-config is ignored for model_family=proteinglm",
+                file=sys.stderr,
+            )
+    elif model_family == "kimi_audio":
+        if local_model is None:
+            print(
+                "error: model_family=kimi_audio requires --local-model "
+                "(local HuggingFace Kimi-Audio-7B-Instruct snapshot)",
+                file=sys.stderr,
+            )
+            return 1
+        cmake_args.extend(
+            [
+                f"-DBUDDY_KIMI_AUDIO_SPEC={spec}",
+                "-DBUDDY_BUILD_KIMI_AUDIO_MODEL=ON",
+                f"-DBUDDY_KIMI_AUDIO_MODEL_PATH={local_model}",
+            ]
+        )
+        if args.hf_config is not None:
+            print(
+                "warning: --hf-config is ignored for model_family=kimi_audio",
                 file=sys.stderr,
             )
     elif model_family == "yolov8":

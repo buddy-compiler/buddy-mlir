@@ -98,6 +98,7 @@ void registerMatMulVectorizationPass();
 void registerMatMulVectorizationDecodePass();
 void registerMatMulVectorizationDecodePackedPass();
 void registerDequantMatMulVectorizationDecodePass();
+void registerDequantMatMulVectorizationPackedPass();
 void registerInt4DequantMatMulVectorizationDecodePass();
 void registerMatMulParallelVectorizationTilingPass();
 void registerMatMulParallelVectorizationPass();
@@ -227,6 +228,7 @@ int main(int argc, char **argv) {
   mlir::buddy::registerMatMulVectorizationDecodePass();
   mlir::buddy::registerMatMulVectorizationDecodePackedPass();
   mlir::buddy::registerDequantMatMulVectorizationDecodePass();
+  mlir::buddy::registerDequantMatMulVectorizationPackedPass();
   mlir::buddy::registerInt4DequantMatMulVectorizationDecodePass();
   mlir::buddy::registerMatMulParallelVectorizationPass();
   mlir::buddy::registerMatMulTransposeBUnrollVecPass();
