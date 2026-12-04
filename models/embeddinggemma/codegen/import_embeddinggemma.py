@@ -197,7 +197,6 @@ print(
 # 6. Graph optimization
 # ==============================================================================
 graph.perform([eliminate_transpose])
-kernel_path = os.path.join(a.output_dir, "embeddinggemma_ime.mlir")
 if variant == "fp16_comp3":
     from embeddinggemma_ime import (
         PROJECTION_COUNTS,
@@ -208,14 +207,13 @@ if variant == "fp16_comp3":
     )
 
     kernels = rewrite_graph(graph, batch_size * max_seq_len)
+    kernel_path = os.path.join(a.output_dir, "embeddinggemma_ime.mlir")
     with open(kernel_path, "w") as f:
         f.write(gen_kernels(kernels))
     print(
         f"[import-embeddinggemma] {sum(PROJECTION_COUNTS.values())} Linear calls, "
         f"{RMS_NORM_COUNT} RMSNorm calls, {len(kernels)} generated wrappers"
     )
-elif os.path.exists(kernel_path):
-    os.remove(kernel_path)
 graph.fuse_ops([simply_fuse])
 
 driver = GraphDriver(graph)

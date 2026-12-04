@@ -44,7 +44,6 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
-#include <cmath>
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -197,10 +196,7 @@ void EmbeddinggemmaRunner::run(const RunConfig &cfg) {
       (cfg.batchSize > 0 && static_cast<size_t>(cfg.batchSize) != batchSize))
     throw std::runtime_error(
         "EmbeddinggemmaRunner: batch size differs from compiled model");
-  std::vector<std::string> prompts = cfg.prompts;
-  if (prompts.empty())
-    prompts.assign(batchSize, cfg.prompt);
-  if (prompts.size() != batchSize)
+  if (!cfg.prompts.empty() && cfg.prompts.size() != batchSize)
     throw std::runtime_error(
         "EmbeddinggemmaRunner: prompt count differs from compiled batch size");
 
@@ -215,7 +211,8 @@ void EmbeddinggemmaRunner::run(const RunConfig &cfg) {
   size_t validTokens = 0;
   for (size_t row = 0; row < batchSize; ++row) {
     std::vector<int64_t> inputIdVec, attentionMaskVec;
-    tokenizer.encode(prompts[row], maxSeqLen, inputIdVec, attentionMaskVec);
+    const auto &prompt = cfg.prompts.empty() ? cfg.prompt : cfg.prompts[row];
+    tokenizer.encode(prompt, maxSeqLen, inputIdVec, attentionMaskVec);
     if (!suppress)
       validTokens +=
           std::count(attentionMaskVec.begin(), attentionMaskVec.end(), 1);
@@ -260,11 +257,6 @@ void EmbeddinggemmaRunner::run(const RunConfig &cfg) {
     throw std::runtime_error("EmbeddinggemmaRunner: invalid output descriptor");
 
   if (!suppress) {
-    double norm2 = 0.0;
-    for (size_t d = 0; d < kHiddenSize; ++d) {
-      const double value = embedding[d];
-      norm2 += value * value;
-    }
     const double seconds = std::chrono::duration<double>(t1 - t0).count();
     std::cerr << "\033[33;1mEmbeddingGemma Sentence Embedding\033[0m\n";
     std::cerr << "  seq_len : " << maxSeqLen << "\n";
@@ -272,7 +264,6 @@ void EmbeddinggemmaRunner::run(const RunConfig &cfg) {
     std::cerr << "  valid_tokens : " << validTokens << "\n";
     std::cerr << "  dim     : " << kHiddenSize << "\n";
     std::cerr << "  time    : " << seconds << "s\n";
-    std::cerr << "  |emb|   : " << std::sqrt(norm2) << " (L2-normalized)\n";
   }
 
   if (batchSize > 1)
