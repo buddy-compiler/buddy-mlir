@@ -2499,11 +2499,11 @@ struct LinalgTransposeToVectorPattern : public RewritePattern {
 };
 
 struct LinalgGenericToVIRPattern : public RewritePattern {
-  LinalgGenericToVIRPattern(MLIRContext *ctx, bool expOnly = false)
+  LinalgGenericToVIRPattern(MLIRContext *ctx, ArrayRef<StringRef> selectedOps)
       : RewritePattern(MatchAnyOpTypeTag(), /*benefit=*/1, ctx),
-        expOnly(expOnly) {}
+        selectedOps(selectedOps.begin(), selectedOps.end()) {}
 
-  bool expOnly;
+  SmallVector<StringRef, 2> selectedOps;
 
   LogicalResult matchAndRewrite(Operation *op,
                                 PatternRewriter &rewriter) const override {
@@ -2514,13 +2514,17 @@ struct LinalgGenericToVIRPattern : public RewritePattern {
     if (!linalgOp.hasPureBufferSemantics()) {
       return rewriter.notifyMatchFailure(op, "expected pure buffer semantics");
     }
-    if (expOnly) {
-      if (!isa<linalg::GenericOp>(op))
+    if (!selectedOps.empty()) {
+      if (!isa<linalg::GenericOp>(op) ||
+          llvm::any_of(linalgOp.getIteratorTypesArray(),
+                       linalg::isReductionIterator))
         return failure();
-      bool hasExp = false;
-      op->walk([&](math::ExpOp) { hasExp = true; });
-      if (!hasExp || llvm::any_of(linalgOp.getIteratorTypesArray(),
-                                  linalg::isReductionIterator))
+      WalkResult match = op->walk([&](Operation *inner) {
+        return llvm::is_contained(selectedOps, inner->getName().getStringRef())
+                   ? WalkResult::interrupt()
+                   : WalkResult::advance();
+      });
+      if (!match.wasInterrupted())
         return failure();
     }
     // Guardrail: current VIR lowering handles elementwise/matmul-like patterns.
@@ -3334,6 +3338,10 @@ public:
       *this, "exp-only",
       llvm::cl::desc("Only vectorize parallel generic kernels containing exp"),
       llvm::cl::init(false)};
+  ListOption<std::string> elementwiseOps{
+      *this, "elementwise-ops",
+      llvm::cl::desc("Only vectorize parallel generic kernels containing one "
+                     "of the given operation names (e.g. math.exp,math.tanh)")};
 
   StringRef getArgument() const final { return "lower-linalg-to-vir"; }
   StringRef getDescription() const final {
@@ -3343,7 +3351,11 @@ public:
   void runOnOperation() override {
     MLIRContext *ctx = &getContext();
     RewritePatternSet patterns(ctx);
-    if (!expOnly) {
+    SmallVector<StringRef, 2> selectedOps(elementwiseOps.begin(),
+                                          elementwiseOps.end());
+    if (expOnly)
+      selectedOps.push_back(math::ExpOp::getOperationName());
+    if (selectedOps.empty()) {
       patterns.add<LinalgFillRank0Pattern>(ctx);
       patterns.add<LinalgReduceToVIRPattern>(ctx);
       patterns.add<LinalgContractionNamedToVIRPattern>(ctx);
@@ -3364,7 +3376,7 @@ public:
             ctx, targetVectorBits, targetVectorRegs, useScalable);
       patterns.add<LinalgMatmulToVIRPattern>(ctx);
     }
-    patterns.add<LinalgGenericToVIRPattern>(ctx, expOnly);
+    patterns.add<LinalgGenericToVIRPattern>(ctx, selectedOps);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       signalPassFailure();
     }

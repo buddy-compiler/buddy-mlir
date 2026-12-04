@@ -16,7 +16,9 @@ import sys
 
 import numpy
 from buddy.compiler.graph.transform import k3_w4
+from buddy.compiler.graph.transform.rmsnorm import emit_rmsnorm
 from buddy_mlir import ir
+from buddy_mlir.dialects import func
 from buddy_mlir.execution_engine import ExecutionEngine
 from buddy_mlir.runtime import (
     get_ranked_memref_descriptor,
@@ -518,3 +520,70 @@ for start in (0, 37):
     print(f"vir decode qk_norm start {start}: same bits {same}")
 # CHECK: vir decode qk_norm start 0: same bits True
 # CHECK-NEXT: vir decode qk_norm start 37: same bits True
+
+
+# The shared RMSNorm body can allocate its result or write directly into a
+# caller-owned buffer with a padded row stride. Both must produce the same
+# bits; the provided-buffer path must leave its surrounding storage intact.
+def shared_rmsnorm(m, k, lanes, provided):
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.create()
+        f32 = ir.F32Type.get()
+        matrix = ir.MemRefType.get([m, k], f32)
+        row = ir.MemRefType.get([k], f32)
+        dynamic = ir.ShapedType.get_dynamic_stride_or_offset()
+        destination = ir.MemRefType.get(
+            [m, k], f32, layout=ir.StridedLayoutAttr.get(dynamic, [dynamic, 1])
+        )
+        arguments = [matrix, row] + ([destination] if provided else [])
+        with ir.InsertionPoint(module.body):
+            fn = func.FuncOp(
+                "shared_rmsnorm",
+                ir.FunctionType.get(
+                    arguments, [destination if provided else matrix]
+                ),
+            )
+            fn.attributes["llvm.emit_c_interface"] = ir.UnitAttr.get()
+            block = fn.add_entry_block()
+            with ir.InsertionPoint(block):
+                result = emit_rmsnorm(
+                    block.arguments[0],
+                    block.arguments[1],
+                    rows=m,
+                    width=k,
+                    epsilon=EPS,
+                    vector_size=lanes,
+                    output=block.arguments[2] if provided else None,
+                )
+                func.ReturnOp([result])
+        module.operation.verify()
+        return str(module)
+
+
+norm_rng = numpy.random.default_rng(7)
+for m, k, lanes in ((1, 256, 32), (8, 768, 32), (8, 256, 16)):
+    x = norm_rng.standard_normal((m, k)).astype(numpy.float32)
+    if m > 1:
+        x[0] = 0
+    nw = (1 + 0.1 * norm_rng.standard_normal(k)).astype(numpy.float32)
+    storage = numpy.full((m + 2, k + 16), 12345, dtype=numpy.float32)
+    destination = storage[1:-1, :k]
+    outputs = []
+    for provided in (False, True):
+        ee = jit([], kernels=shared_rmsnorm(m, k, lanes, provided))
+        arguments = [x, nw] + ([destination] if provided else [])
+        (y,) = call(ee, "shared_rmsnorm", 1, [2], *arguments)
+        outputs.append(y.copy())
+    assert outputs[0].tobytes() == outputs[1].tobytes()
+    assert numpy.array_equal(destination, outputs[1])
+    assert (storage[0] == 12345).all() and (storage[-1] == 12345).all()
+    assert (storage[1:-1, k:] == 12345).all()
+    report(
+        f"shared rmsnorm m{m} k{k} lanes{lanes}",
+        outputs[1],
+        rmsnorm(x, nw, EPS),
+        1e-6,
+    )
+# CHECK: shared rmsnorm m1 k256 lanes32: (1, 256) error ok
+# CHECK-NEXT: shared rmsnorm m8 k768 lanes32: (8, 768) error ok
+# CHECK-NEXT: shared rmsnorm m8 k256 lanes16: (8, 256) error ok
