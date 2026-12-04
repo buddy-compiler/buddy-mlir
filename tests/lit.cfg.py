@@ -3,6 +3,7 @@
 import os
 import platform
 import re
+import subprocess
 
 import lit.formats
 import lit.util
@@ -160,6 +161,44 @@ if config.buddy_mlir_enable_python_packages:
     # initialises a CUDA context; this exhausts GPU memory and causes
     # spurious AcceleratorError / CUDA OOM failures.
     llvm_config.with_environment("CUDA_VISIBLE_DEVICES", "")
+
+    # Query the interpreter used by %PYTHON. ATen overloads can differ even
+    # between builds of the same PyTorch release.
+    packets = (
+        "_foreach_clone",
+        "_foreach_mm",
+        "_foreach_powsum",
+        "_grouped_mm",
+        "_philox_key_fold_in",
+        "_philox_key_split",
+        "_philox_normal_",
+        "_philox_randint_",
+        "_philox_uniform_",
+        "_upsample_inter_area2d",
+        "_upsample_lanczos2d_aa",
+        "_upsample_lanczos2d_aa_backward",
+        "linalg__powsum",
+        "linalg_matrix_sqrth",
+        "linalg_polar",
+    )
+    probe = """
+import sys
+import torch
+
+if torch._C.has_lapack:
+    print("torch-lapack")
+for name in sys.argv[1:]:
+    packet = getattr(torch.ops.aten, name, None)
+    if packet is not None:
+        for overload in packet.overloads():
+            print(f"aten-{name}.{overload}")
+"""
+    features = subprocess.check_output(
+        [python_executable, "-c", probe, *packets],
+        env=config.environment,
+        text=True,
+    )
+    config.available_features.update(features.splitlines())
 
     buddy_init = os.path.join(
         config.buddy_python_packages_dir, "buddy_mlir", "__init__.py"

@@ -19,12 +19,49 @@
 # ===---------------------------------------------------------------------------
 
 import buddy_mlir.ir as ir
-from buddy_mlir.dialects import arith, linalg, tensor
+from buddy_mlir.dialects import arith, linalg, scf, tensor
 
 from ..graph import TensorDType
 
 LARGE_SPLAT_TENSOR_ELEMENT_THRESHOLD = 10_000
 LARGE_ZERO_TENSOR_ELEMENT_THRESHOLD = LARGE_SPLAT_TENSOR_ELEMENT_THRESHOLD
+
+
+def _argument(node, index, name, default=None):
+    if len(node.args) > index:
+        return node.args[index]
+    return getattr(node, "kwargs", {}).get(name, default)
+
+
+def _index(value):
+    kind = ir.IndexType.get()
+    return arith.ConstantOp(kind, ir.IntegerAttr.get(kind, value)).result
+
+
+def _loops(bounds, states, body, indices=()):
+    if not bounds:
+        return body(indices, states)
+    lower, upper, step = bounds[0]
+    loop = scf.ForOp(lower, upper, step, iter_args=states)
+    with ir.InsertionPoint(loop.body):
+        result = _loops(
+            bounds[1:],
+            list(loop.inner_iter_args),
+            body,
+            (*indices, loop.induction_variable),
+        )
+        scf.YieldOp(result)
+    return list(loop.results)
+
+
+def _integer_sign_cast(value, target_type):
+    if value.type == target_type:
+        return value
+    return ir.Operation.create(
+        "builtin.unrealized_conversion_cast",
+        operands=[value],
+        results=[target_type],
+    ).results[0]
 
 
 def _static_element_count(shape: list[int]) -> int | None:
@@ -97,6 +134,10 @@ def mlir_element_type_get(type_name):
             return ir.IntegerType.get_signless(8)
         case TensorDType.Int32:
             return ir.IntegerType.get_signless(32)
+        case TensorDType.UInt8:
+            return ir.IntegerType.get_unsigned(8)
+        case TensorDType.UInt64:
+            return ir.IntegerType.get_unsigned(64)
         case TensorDType.Int64:
             return ir.IntegerType.get_signless(64)
         case TensorDType.Bool:
@@ -128,6 +169,14 @@ def mlir_element_attr_get(type_name, value):
         case TensorDType.Int32:
             return ir.IntegerAttr.get(
                 ir.IntegerType.get_signless(32), int(value)
+            )
+        case TensorDType.UInt8:
+            return ir.IntegerAttr.get(
+                ir.IntegerType.get_unsigned(8), int(value)
+            )
+        case TensorDType.UInt64:
+            return ir.IntegerAttr.get(
+                ir.IntegerType.get_unsigned(64), int(value)
             )
         case TensorDType.Int64:
             return ir.IntegerAttr.get(
