@@ -21,7 +21,7 @@
 // tokenizer (EmbeddinggemmaTokenizer.h, a pure-C++ reimplementation of
 // tokenizer.json), then invokes the AOT forward graph:
 //
-//   forward(weights: memref<params_size x f32>,
+//   forward(weights: memref<param_count x f32>,
 //           input_ids: memref<batch_size x max_seq_len x i64>,
 //           attention_mask: memref<batch_size x max_seq_len x i64>)
 //     -> (embedding: memref<batch_size x hidden_size x f32>)
@@ -45,6 +45,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <iostream>
@@ -97,7 +98,7 @@ std::string findConstantPath(const ModelManifest &manifest,
 }
 
 llvm::sys::fs::mapped_file_region mapWeights(const std::string &path,
-                                             size_t paramsSize) {
+                                             size_t weightSlots) {
   namespace fs = llvm::sys::fs;
   // A nonblocking open lets us reject a FIFO without waiting for a writer.
   const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
@@ -120,10 +121,10 @@ llvm::sys::fs::mapped_file_region mapWeights(const std::string &path,
       size > std::numeric_limits<size_t>::max())
     throw std::runtime_error(
         "EmbeddinggemmaRunner: invalid weight file size: " + path);
-  if (size / sizeof(float) != paramsSize)
+  if (size / sizeof(float) != weightSlots)
     throw std::runtime_error("EmbeddinggemmaRunner: " + path + " has " +
-                             std::to_string(size) + " bytes, the model reads " +
-                             std::to_string(paramsSize) + " f32 slots");
+                             std::to_string(size) + " bytes, expected " +
+                             std::to_string(weightSlots) + " f32 slots");
 
   std::error_code error;
   fs::mapped_file_region mapping(fd, fs::mapped_file_region::readonly,
@@ -136,11 +137,15 @@ llvm::sys::fs::mapped_file_region mapWeights(const std::string &path,
 
 class MappedWeights : public MemRef<float, 1> {
 public:
-  MappedWeights(const std::string &path, size_t paramsSize)
-      : mapping(mapWeights(path, paramsSize)) {
+  MappedWeights(const std::string &path, size_t weightSlots, const char *tag)
+      : mapping(mapWeights(path, weightSlots)) {
+    if (std::memcmp(mapping.const_data() + mapping.size() - sizeof(float), tag,
+                    sizeof(float)) != 0)
+      throw std::runtime_error(
+          "EmbeddinggemmaRunner: weight file does not match weight_layout");
     allocated = aligned = const_cast<float *>(
         reinterpret_cast<const float *>(mapping.const_data()));
-    sizes[0] = mapping.size() / sizeof(float);
+    sizes[0] = weightSlots - 1;
     setStrides();
   }
 
@@ -161,14 +166,14 @@ void EmbeddinggemmaRunner::run(const RunConfig &cfg) {
   const bool suppress = cfg.suppressStats;
 
   const ModelManifest manifest = ModelManifest::loadFromRax(cfg.raxPath);
-  const size_t paramsSize = parseSizeAttr(manifest, "params_size");
-  if (paramsSize == 0)
+  const size_t weightSlots = parseSizeAttr(manifest, "params_size");
+  if (weightSlots <= 1)
     throw std::runtime_error(
         "EmbeddinggemmaRunner: manifest requires a positive params_size "
         "(rebuild the .rax)");
   const auto layout = manifest.moduleAttrs.find("weight_layout");
   if (layout == manifest.moduleAttrs.end() ||
-      (layout->second != "f32_v1" && layout->second != "fp16_comp3_v1"))
+      (layout->second != "f32_v2" && layout->second != "fp16_comp3_v2"))
     throw std::runtime_error(
         "EmbeddinggemmaRunner: unsupported or missing weight_layout "
         "(rebuild the .rax)");
@@ -225,6 +230,13 @@ void EmbeddinggemmaRunner::run(const RunConfig &cfg) {
     throw std::runtime_error("EmbeddinggemmaRunner: dlopen failed: " + soPath +
                              ": " + dlerror());
   llvm::scope_exit closeModel([handle] { dlclose(handle); });
+  const std::string contract = "buddy_embeddinggemma_" + layout->second + "_p" +
+                               std::to_string(weightSlots - 1) + "_b" +
+                               std::to_string(batchSize) + "_s" +
+                               std::to_string(maxSeqLen);
+  if (!dlsym(handle, contract.c_str()))
+    throw std::runtime_error(
+        "EmbeddinggemmaRunner: model library does not match the RAX manifest");
   dlerror();
   auto forward =
       reinterpret_cast<ForwardFn>(dlsym(handle, "_mlir_ciface_forward"));
@@ -233,7 +245,8 @@ void EmbeddinggemmaRunner::run(const RunConfig &cfg) {
         "EmbeddinggemmaRunner: missing _mlir_ciface_forward in " + soPath +
         ": " + std::string(err));
 
-  MappedWeights paramsContainer(weightsPath, paramsSize);
+  MappedWeights paramsContainer(weightsPath, weightSlots,
+                                layout->second == "f32_v2" ? "EGF2" : "EGH2");
   MemRef<float, 2> embedding({batchSize, kHiddenSize}, false, 0);
 
   const auto t0 = std::chrono::high_resolution_clock::now();

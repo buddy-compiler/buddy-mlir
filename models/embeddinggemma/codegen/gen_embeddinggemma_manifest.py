@@ -20,7 +20,7 @@
 #
 # The buffer/function layout mirrors the AOT forward ABI produced by
 # codegen/import_embeddinggemma.py:
-#   forward(weights: memref<params_size x f32>,
+#   forward(weights: memref<param_count x f32>,
 #           input_ids: memref<batch_size x max_seq_len x i64>,
 #           attention_mask: memref<batch_size x max_seq_len x i64>)
 #     -> (embedding: memref<batch_size x hidden_size x f32>)
@@ -31,6 +31,12 @@ import argparse
 import json
 import os
 import sys
+
+# arg0.data ends with one four-byte layout tag outside the forward memref.
+WEIGHT_LAYOUTS = {
+    "f32": ("f32_v2", b"EGF2"),
+    "fp16_comp3": ("fp16_comp3_v2", b"EGH2"),
+}
 
 
 def normalize_uri(raw: str) -> str:
@@ -68,13 +74,12 @@ def gen_manifest(
 ) -> str:
     model_family = spec["model_family"]
     variant = spec.get("variant", "f32")
-    weight_layout = {"f32": "f32_v1", "fp16_comp3": "fp16_comp3_v1"}.get(
-        variant
-    )
-    if weight_layout is None:
+    if variant not in WEIGHT_LAYOUTS:
         raise ValueError(f"Unsupported EmbeddingGemma variant: {variant}")
+    weight_layout, _ = WEIGHT_LAYOUTS[variant]
     model_id = spec.get("model_id", f"{model_family}_{variant}")
     batch_size, max_seq_len, hidden_size, params_size = spec_shape(spec)
+    weight_slots = params_size + 1
     max_position_embeddings = int(spec.get("max_position_embeddings", 2048))
     so_name = "embeddinggemma_model.so"
     weight_file = "arg0.data"
@@ -92,7 +97,7 @@ def gen_manifest(
     p(f"rhal.module @{model_family} attributes {{")
     p(f'    version = "{version}",')
     p(f'    model_name = "{model_id}",')
-    p(f'    params_size = "{params_size}",')
+    p(f'    params_size = "{weight_slots}",')
     p(f'    weight_layout = "{weight_layout}",')
     p(f'    vocab_uri = "file:{tokenizer_file}",')
     p(f'    max_seq_len = "{max_seq_len}",')
@@ -102,7 +107,7 @@ def gen_manifest(
     p(f'    runner_library = "{normalize_uri(runner_library)}"}} {{')
     p("")
     p('  rhal.constant @params {id = 1 : i32, storage = "external",')
-    p(f"                         type = tensor<{params_size}xf32>,")
+    p(f"                         type = tensor<{weight_slots}xf32>,")
     p(f'                         uri = "file:{weight_file}"}}')
     p("")
     p('  rhal.codeobj @model_kernels {id = 1 : i32, kind = "host_shared_lib",')

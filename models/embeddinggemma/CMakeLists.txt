@@ -33,7 +33,13 @@ endif()
 
 set(_embeddinggemma_manifest_script
   "${CMAKE_CURRENT_SOURCE_DIR}/codegen/gen_embeddinggemma_manifest.py")
-set(_embeddinggemma_import_extra_deps "${_embeddinggemma_manifest_script}")
+file(GLOB_RECURSE _embeddinggemma_model_files FOLLOW_SYMLINKS CONFIGURE_DEPENDS
+  "${BUDDY_EMBEDDINGGEMMA_MODEL_PATH}/*.json"
+  "${BUDDY_EMBEDDINGGEMMA_MODEL_PATH}/*.safetensors"
+  "${BUDDY_EMBEDDINGGEMMA_MODEL_PATH}/*.bin"
+  "${BUDDY_EMBEDDINGGEMMA_MODEL_PATH}/*.model")
+set(_embeddinggemma_import_extra_deps
+  "${_embeddinggemma_manifest_script}" ${_embeddinggemma_model_files})
 set(_embeddinggemma_import_extra_outputs)
 if(_embeddinggemma_variant STREQUAL "fp16_comp3")
   if(NOT IS_RVV_CROSSCOMPILE AND NOT HAVE_LOCAL_RVV)

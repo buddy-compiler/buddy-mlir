@@ -2210,10 +2210,10 @@ static bool isRank0MemRef(Value v) {
   return ty && ty.getRank() == 0;
 }
 
-static void transformProjectedPermutationOperands(
+static LogicalResult transformProjectedPermutationOperands(
     linalg::LinalgOp linalgOp, PatternRewriter &rewriter,
     ArrayRef<OpFoldResult> commonShape,
-    DenseMap<OpOperand *, Value> &transformedMemRefs) {
+    DenseMap<Value, Value> &transformedMemRefs) {
   Location loc = linalgOp.getLoc();
   for (OpOperand *opOperand : linalgOp.getOpOperandsMatchingBBargs()) {
     // (a rank-0 input is loaded as a scalar, mapInputsToVIRVectors)
@@ -2222,14 +2222,18 @@ static void transformProjectedPermutationOperands(
       continue;
     }
     auto indexingMap = linalgOp.getMatchingIndexingMap(opOperand);
+    if (!indexingMap.isProjectedPermutation(/*allowZeroInResults=*/true)) {
+      return rewriter.notifyMatchFailure(
+          linalgOp, "non-projected permutation operands not supported yet");
+    }
     if (linalgOp.isDpsInput(opOperand)) {
       Value sub = transformInputMemrefForProjectedPermutation(
           rewriter, loc, linalgOp, opOperand, indexingMap, commonShape);
-      transformedMemRefs[opOperand] = sub;
+      transformedMemRefs[opOperand->get()] = sub;
     } else {
       Value tr = transformOutputMemrefForProjectedPermutation(
           rewriter, loc, opOperand, indexingMap);
-      transformedMemRefs[opOperand] = tr;
+      transformedMemRefs[opOperand->get()] = tr;
     }
   }
 
@@ -2237,21 +2241,26 @@ static void transformProjectedPermutationOperands(
   // arguments, but `storeYieldValues(...)` still needs every init buffer to be
   // transformed before creating the final `vir.store`.
   for (OpOperand &initOpd : linalgOp.getDpsInitsMutable()) {
-    if (transformedMemRefs.contains(&initOpd))
+    if (transformedMemRefs.count(initOpd.get()))
       continue;
     auto indexingMap = linalgOp.getMatchingIndexingMap(&initOpd);
+    if (!indexingMap.isProjectedPermutation(/*allowZeroInResults=*/true)) {
+      return rewriter.notifyMatchFailure(
+          linalgOp, "non-projected permutation outputs not supported yet");
+    }
     Value tr = transformOutputMemrefForProjectedPermutation(
         rewriter, loc, &initOpd, indexingMap);
-    transformedMemRefs[&initOpd] = tr;
+    transformedMemRefs[initOpd.get()] = tr;
   }
+  return success();
 }
 
 /// Load input memrefs into VIR vectors.
-static void mapInputsToVIRVectors(linalg::LinalgOp linalgOp,
-                                  PatternRewriter &rewriter,
-                                  ArrayRef<int64_t> virShape,
-                                  const DenseMap<OpOperand *, Value> &memMap,
-                                  IRMapping &valueMap) {
+static LogicalResult mapInputsToVIRVectors(linalg::LinalgOp linalgOp,
+                                           PatternRewriter &rewriter,
+                                           ArrayRef<int64_t> virShape,
+                                           const DenseMap<Value, Value> &memMap,
+                                           IRMapping &valueMap) {
   Location loc = linalgOp.getLoc();
   for (OpOperand *opOperand : linalgOp.getOpOperandsMatchingBBargs()) {
     auto bbArg = linalgOp.getMatchingBlockArgument(opOperand);
@@ -2267,7 +2276,13 @@ static void mapInputsToVIRVectors(linalg::LinalgOp linalgOp,
                               .getResult());
       continue;
     }
-    Value base = memMap.lookup(opOperand);
+    auto indexingMap = linalgOp.getMatchingIndexingMap(opOperand);
+    if (!indexingMap.isProjectedPermutation(/*allowZeroInResults=*/true)) {
+      // TODO: Support non-projected-permutation with gather.
+      return rewriter.notifyMatchFailure(
+          linalgOp, "non-projected permutation operands not supported yet");
+    }
+    Value base = memMap.lookup(opOperand->get());
     // Load the whole memref as a conceptual vector.
     SmallVector<Value> zeroIdx(0);
     auto memrefTy = cast<MemRefType>(opOperand->get().getType());
@@ -2277,6 +2292,7 @@ static void mapInputsToVIRVectors(linalg::LinalgOp linalgOp,
         buddy::vir::LoadOp::create(rewriter, loc, vecTy, base, zeroIdx);
     valueMap.map(bbArg, loaded.getResult());
   }
+  return success();
 }
 
 /// Convert the body of a LinalgOp to use VIR operations. Since all inputs are
@@ -2332,10 +2348,11 @@ static LogicalResult convertBodyToVIR(linalg::LinalgOp linalgOp,
   return success();
 }
 
-static LogicalResult
-storeYieldValues(linalg::LinalgOp linalgOp, PatternRewriter &rewriter,
-                 const DenseMap<OpOperand *, Value> &memMap,
-                 IRMapping &valueMap, DenseMap<Value, Value> &vm) {
+static LogicalResult storeYieldValues(linalg::LinalgOp linalgOp,
+                                      PatternRewriter &rewriter,
+                                      const DenseMap<Value, Value> &memMap,
+                                      IRMapping &valueMap,
+                                      DenseMap<Value, Value> &vm) {
   Location loc = linalgOp.getLoc();
   auto yield = cast<linalg::YieldOp>(linalgOp.getBlock()->getTerminator());
   for (auto [i, yv] : llvm::enumerate(yield.getOperands())) {
@@ -2363,7 +2380,13 @@ storeYieldValues(linalg::LinalgOp linalgOp, PatternRewriter &rewriter,
       Value scalar = valueMap.lookup(yv);
       mapped = buddy::vir::BroadcastOp::create(rewriter, loc, outVecTy, scalar);
     }
-    Value base = memMap.lookup(initOpd);
+    auto indexingMap = linalgOp.getMatchingIndexingMap(initOpd);
+    if (!indexingMap.isProjectedPermutation(/*allowZeroInResults=*/true)) {
+      // TODO: Support non-projected-permutation with scatter.
+      return rewriter.notifyMatchFailure(
+          linalgOp, "non-projected permutation outputs not supported yet");
+    }
+    Value base = memMap.lookup(initOpd->get());
     // Use implicit indices for vir.store. The lowering to vector will interpret
     // empty indices as using the leading-dim IVs (if any) and the VL IV.
     SmallVector<Value> emptyIdx;
@@ -2504,15 +2527,6 @@ struct LinalgGenericToVIRPattern : public RewritePattern {
       if (!match.wasInterrupted())
         return failure();
     }
-    if (!llvm::all_of(op->getOperandTypes(), [](Type type) {
-          if (auto memref = dyn_cast<MemRefType>(type))
-            return memref.isStrided() &&
-                   memref.getElementType().isIntOrIndexOrFloat();
-          return type.isIntOrIndexOrFloat();
-        }))
-      return rewriter.notifyMatchFailure(
-          linalgOp, "VIR requires scalar elements and strided memref layouts");
-
     // Guardrail: current VIR lowering handles elementwise/matmul-like patterns.
     // Reject reduction/index-based forms early to avoid partial rewrites.
     for (auto itTy : linalgOp.getIteratorTypesArray()) {
@@ -2567,12 +2581,6 @@ struct LinalgGenericToVIRPattern : public RewritePattern {
       return rewriter.notifyMatchFailure(linalgOp,
                                          "cast generic shape unsupported");
     }
-    if (!llvm::all_of(linalgOp.getIndexingMapsArray(), [](AffineMap map) {
-          return map.isProjectedPermutation(/*allowZeroInResults=*/true);
-        }))
-      return rewriter.notifyMatchFailure(linalgOp,
-                                         "expected projected permutations");
-
     // Compute VIR vector shape and VL value.
     SmallVector<int64_t> virShape;
     SmallVector<OpFoldResult> commonShape;
@@ -2592,8 +2600,8 @@ struct LinalgGenericToVIRPattern : public RewritePattern {
     // Create vir.set_vl region to host vector code.
     (void)createSetVLRegion(rewriter, loc, vlVal);
 
-    // Each operand can use a different indexing map for the same memref.
-    DenseMap<OpOperand *, Value> transformedMemRefs;
+    // Prepare transformed memrefs and mapping from bbargs to vir vectors.
+    DenseMap<Value, Value> transformedMemRefs;
     IRMapping valueMap;
 
     // Carry values defined above.
@@ -2603,12 +2611,14 @@ struct LinalgGenericToVIRPattern : public RewritePattern {
                  valuesDefinedAbove.getArrayRef());
 
     // 1) Transform inputs and outputs with projected permutations.
-    transformProjectedPermutationOperands(linalgOp, rewriter, commonShape,
-                                          transformedMemRefs);
+    if (failed(transformProjectedPermutationOperands(
+            linalgOp, rewriter, commonShape, transformedMemRefs)))
+      return failure();
 
     // 2) Load inputs into VIR vectors (projected permutation only).
-    mapInputsToVIRVectors(linalgOp, rewriter, virShape, transformedMemRefs,
-                          valueMap);
+    if (failed(mapInputsToVIRVectors(linalgOp, rewriter, virShape,
+                                     transformedMemRefs, valueMap)))
+      return failure();
 
     // 3) Convert the body to VIR elementwise ops.
     DenseMap<Value, Value> vm;

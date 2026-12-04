@@ -18,6 +18,7 @@
 import argparse
 import json
 import os
+import tempfile
 
 import numpy
 import torch
@@ -27,7 +28,8 @@ from buddy.compiler.graph import GraphDriver
 from buddy.compiler.graph.transform import eliminate_transpose, simply_fuse
 from buddy.compiler.ops import tosa
 from buddy_mlir import ir
-from gen_embeddinggemma_manifest import spec_shape
+from buddy_mlir.dialects import func
+from gen_embeddinggemma_manifest import WEIGHT_LAYOUTS, spec_shape
 from sentence_transformers import SentenceTransformer
 from torch._inductor.decomposition import decompositions as inductor_decomp
 
@@ -129,8 +131,9 @@ a = p.parse_args()
 with open(a.spec) as f:
     spec = json.load(f)
 variant = spec.get("variant", "f32")
-if variant not in ("f32", "fp16_comp3"):
+if variant not in WEIGHT_LAYOUTS:
     raise ValueError(f"Unsupported EmbeddingGemma variant: {variant}")
+weight_layout, layout_tag = WEIGHT_LAYOUTS[variant]
 
 model_path = (
     os.environ.get("EMBEDDINGGEMMA_MODEL_PATH")
@@ -221,6 +224,18 @@ subgraph_module = driver.subgraphs[0]._imported_module
 if variant == "fp16_comp3":
     lower_calls(subgraph_module)
 forward_module = driver.construct_main_graph(True)
+contract_symbol = (
+    f"buddy_embeddinggemma_{weight_layout}_p{params_size}"
+    f"_b{batch_size}_s{max_seq_len}"
+)
+with (
+    forward_module.context,
+    ir.Location.unknown(),
+    ir.InsertionPoint(forward_module.body),
+):
+    contract = func.FuncOp(contract_symbol, ([], []))
+    with ir.InsertionPoint(contract.add_entry_block()):
+        func.ReturnOp([])
 if target_cpu := spec.get("target_cpu"):
     for module in (subgraph_module, forward_module):
         with module.context:
@@ -243,13 +258,20 @@ with open(os.path.join(a.output_dir, "forward.mlir"), "w") as module_file:
 param_count = sum(param.numel() for param in params)
 if param_count != params_size:
     raise ValueError("Exported parameter count differs from the model spec")
-with open(os.path.join(a.output_dir, "arg0.data"), "wb") as weight_file:
-    for param in params:
-        param.detach().cpu().numpy().reshape([-1]).astype(
-            numpy.float32, copy=False
-        ).tofile(weight_file)
+with tempfile.TemporaryDirectory(dir=a.output_dir) as weight_dir:
+    temporary_weights = os.path.join(weight_dir, "arg0.data")
+    with open(temporary_weights, "wb", buffering=0) as weight_file:
+        for param in params:
+            param.detach().cpu().numpy().reshape([-1]).astype(
+                numpy.float32, copy=False
+            ).tofile(weight_file)
+        if weight_file.write(layout_tag) != len(layout_tag):
+            raise OSError(
+                "Could not write the EmbeddingGemma weight layout tag"
+            )
+    os.replace(temporary_weights, os.path.join(a.output_dir, "arg0.data"))
 
 print(
     f"[import-embeddinggemma] Wrote forward.mlir, subgraph0.mlir, "
-    f"arg0.data ({param_count} f32 elems) to {a.output_dir}"
+    f"arg0.data ({param_count} f32 elems and a layout tag) to {a.output_dir}"
 )

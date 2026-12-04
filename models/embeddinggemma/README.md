@@ -28,6 +28,7 @@ cmake --build build --target buddy-cli
 The RAX package includes the runner, compiled model, weights, and tokenizer.
 Use `buddy-cli --model` with the `.rax` package, which supplies the compiled
 shape and weight metadata required by the runner. Inference needs no Python.
+Rebuild older RAX packages to include the weight layout tag.
 
 ## Configuration
 
@@ -87,8 +88,10 @@ IME requires `batch_size * max_seq_len` divisible by 8. An F32 spec may set
   remain F32.
 - **Runner.** Integer-ID BPE looks up symbol pairs while preserving vocabulary
   IDs and merge order. A read-only `mmap` of `arg0.data` avoids the heap copy.
-  Keep the weight file intact during inference and publish replacements
-  atomically, since truncating the mapped file in place can cause `SIGBUS`.
+  The importer publishes weights atomically. The runner checks the weight
+  layout tag, file size, and the library's compiled shape before inference.
+  The manifest's `params_size` counts the four-byte tag as one extra slot.
+  The spec's `params_size` counts the parameters sent to the compiled model.
 
 `embeddinggemma_ime.py` implements the compensated operand split, scaling,
 correction, and packed layout. It reuses the shared A100 MMA and F32 RMSNorm
