@@ -29,6 +29,9 @@ config.test_source_root = os.path.dirname(__file__)
 config.test_exec_root = os.path.join(config.buddy_obj_root, "tests")
 
 config.substitutions.append(("%PATH%", config.environment["PATH"]))
+if config.buddy_test_has_lapack:
+    config.available_features.add("buddy-lapack")
+
 config.substitutions.append(("%shlibext", config.llvm_shlib_ext))
 
 openmp_runtime_dir = config.mlir_runner_utils_dir

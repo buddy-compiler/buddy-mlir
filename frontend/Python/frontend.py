@@ -217,6 +217,8 @@ class DynamoCompiler:
             "_philox_uniform.default": PhiloxUniformOp,
             "_philox_normal.default": PhiloxNormalOp,
             "_philox_randint.default": PhiloxRandintOp,
+            "linalg_polar.default": LinalgPolarOp,
+            "linalg_matrix_sqrth.default": MatrixSqrthOp,
             "_upsample_inter_area2d.default": InterArea2dOp,
             "_philox_key_split.default": PhiloxKeySplitOp,
             "neg.default": NegOp,
@@ -1550,16 +1552,36 @@ class DynamoCompiler:
         shared_libs.append(
             get_openmp_runtime_path(lib_base_path, lib_extension)
         )
-        buddy_lib_base_path = os.path.abspath(
-            os.path.join(path_prefix, "../../../lib")
-        )
+
+        def external_library(name):
+            # CMake places runtime libraries alongside python_packages; the
+            # wheel stages the same files under the sibling buddy_tools package.
+            root = Path(path_prefix).parents[1]
+            filename = name + lib_extension
+            build_library = root.parent / "lib" / filename
+            wheel_library = root / "buddy_tools" / "lib" / filename
+            return str(
+                wheel_library if wheel_library.is_file() else build_library
+            )
+
+        read_lapack_status = None
+        if any(
+            isinstance(n, (MatrixSqrthOp, LinalgPolarOp)) for n in graph.body
+        ):
+            library = external_library("libbuddy_external_lapack")
+            if not os.path.isfile(library):
+                raise RuntimeError(
+                    "Build buddy_external_lapack with LP64 LAPACK for matrix_sqrth and linalg_polar"
+                )
+            shared_libs.append(library)
+            read_lapack_status = ctypes.CDLL(library).buddy_take_lapack_info
+            read_lapack_status.restype = ctypes.c_int
+            read_lapack_status.argtypes = []
         enabled_external_groups = getattr(graph, "_enabled_external_groups", [])
         if self._enable_external_calls:
             for group_name in enabled_external_groups:
                 lib_name = EXTERNAL_CALL_GROUP_LIBS[group_name]
-                shared_libs.append(
-                    os.path.join(buddy_lib_base_path, lib_name + lib_extension)
-                )
+                shared_libs.append(external_library(lib_name))
 
         # Define execution engine.
         ee = ExecutionEngine(
@@ -1608,6 +1630,18 @@ class DynamoCompiler:
             output_slot = ctypes.pointer(output_ptr)
 
             ee.invoke(graph._func_name, output_slot, *input_slots)
+            if read_lapack_status is not None:
+                info = read_lapack_status()
+                if info == -10000:
+                    raise RuntimeError(
+                        "LAPACK workspace exceeds the LP64 size limit"
+                    )
+                if info == -10001:
+                    raise MemoryError("could not allocate LAPACK workspace")
+                if info:
+                    raise RuntimeError(
+                        f"LAPACK factorization failed with info={info}"
+                    )
 
             output_tensors = []
             for i in range(len(graph._output_memref)):

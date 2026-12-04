@@ -6,6 +6,11 @@ add_llvm_executable(buddy-kernel-contract-policy-test
 target_link_libraries(buddy-kernel-contract-policy-test PRIVATE
   BuddyKernelContract MLIRParser MLIRFuncDialect MLIRMemRefDialect)
 
+set(BUDDY_TEST_HAS_LAPACK 0)
+if(TARGET buddy_external_lapack)
+  set(BUDDY_TEST_HAS_LAPACK 1)
+endif()
+
 configure_lit_site_cfg(
   ${CMAKE_CURRENT_SOURCE_DIR}/lit.site.cfg.py.in
   ${CMAKE_CURRENT_BINARY_DIR}/lit.site.cfg.py
@@ -41,6 +46,10 @@ if(BUDDY_MLIR_ENABLE_DIP_LIB)
   if(BUDDY_ENABLE_PNG)
     list(APPEND BUDDY_TEST_DEPENDS buddy-new-image-container-test-png)
   endif()
+endif()
+
+if(BUDDY_TEST_HAS_LAPACK)
+  list(APPEND BUDDY_TEST_DEPENDS buddy_external_lapack)
 endif()
 
 if(MLIR_ENABLE_BINDINGS_PYTHON)
