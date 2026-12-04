@@ -276,7 +276,7 @@ from ._philox import (
     philox_uniform,
 )
 from .utils import *
-from .utils import _integer_sign_cast
+from .utils import _index, _integer_sign_cast, _loops
 
 
 def _build_range_tensor(
@@ -11475,91 +11475,52 @@ def rev_op(node: RevOp, symbol_table):
 def adaptive_avg_pool2d_backward_op(
     node: AdaptiveAvgPool2dBackwardOp, symbol_table
 ):
-    """
-    Import the adaptive_avg_pool2d_backward operation.
-    From buddy graph ir's `AdaptiveAvgPool2dBackwardOp` operator to MLIR operations.
-    aten._adaptive_avg_pool2d_backward(grad_output, self) -> Tensor
-
-    Distributes gradients uniformly over pooling regions.
-    For adaptive average pooling, the gradient at each input position is
-    grad_output / (region_size) where region_size is the pooling kernel size.
-    """
-    grad_output = symbol_table.get((str(node.args[0]), 0))
-    input_tensor = symbol_table.get((str(node.args[1]), 0))
-
-    grad_shape = list(ir.RankedTensorType(grad_output.type).shape)
-    input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
-    input_dtype = ir.RankedTensorType(input_tensor.type).element_type
-
-    N, C, out_h, out_w = grad_shape
-    _, _, H, W = input_shape
-
-    # Calculate effective kernel size for each output position
-    # For adaptive pooling, kernel_h = ceil(H / out_h), kernel_w = ceil(W / out_w)
-    kernel_h = (H + out_h - 1) // out_h
-    kernel_w = (W + out_w - 1) // out_w
-    stride_h = H // out_h
-    stride_w = W // out_w
-
-    # Convert NCHW to NHWC for TOSA operations
-    perm_nchw_to_nhwc = [0, 2, 3, 1]
-    perm_attr1 = _create_permutation_attr(perm_nchw_to_nhwc)
-
-    # Reshape grad_output to NHWC
-    nhwc_grad_shape = [N, out_h, out_w, C]
-    nhwc_grad_type = ir.RankedTensorType.get(nhwc_grad_shape, input_dtype)
-    grad_nhwc = tosa.TransposeOp(nhwc_grad_type, grad_output, perm_attr1)
-
-    # Scale gradient by 1/(kernel_h * kernel_w)
-    scale_factor = 1.0 / (kernel_h * kernel_w)
-    scale_attr = ir.DenseElementsAttr.get(
-        memoryview(array.array("f", [scale_factor])),
-        type=ir.RankedTensorType.get([], input_dtype),
-    )
-    scale_tensor = tosa.ConstOp(scale_attr).result
-
-    scaled_grad = tosa.MulOp(
-        nhwc_grad_type, grad_nhwc.result, scale_tensor
+    """Accumulate each output gradient over its adaptive pooling window."""
+    grad = symbol_table[(str(node.args[0]), 0)]
+    source = symbol_table[(str(node.args[1]), 0)]
+    shape = list(ir.RankedTensorType(source.type).shape)
+    grad_shape = list(ir.RankedTensorType(grad.type).shape)
+    dtype = ir.RankedTensorType(grad.type).element_type
+    zero = arith.ConstantOp(dtype, 0.0).result
+    result = tensor.SplatOp(
+        ir.RankedTensorType.get(shape, dtype), zero, []
     ).result
+    lower, step = _index(0), _index(1)
 
-    # Use tosa.resize to upsample the gradient back to input size
-    # TOSA resize expects NHWC format
-    output_nhwc_shape = [N, H, W, C]
-    output_nhwc_type = ir.RankedTensorType.get(output_nhwc_shape, input_dtype)
+    def distribute(indices, state):
+        def window(position, size, bins):
+            size, bins = _index(size), _index(bins)
+            start = arith.DivUIOp(
+                arith.MulIOp(position, size).result, bins
+            ).result
+            stop = arith.CeilDivUIOp(
+                arith.MulIOp(arith.AddIOp(position, step).result, size).result,
+                bins,
+            ).result
+            return start, stop, step
 
-    # Calculate scale and offset for resize
-    # scale = (out_size * 2) / in_size for each dimension
-    scale_h = (H * 2) // out_h
-    scale_w = (W * 2) // out_w
-    offset_h = 0
-    offset_w = 0
-    border_h = 0
-    border_w = 0
+        rows = window(indices[-2], shape[-2], grad_shape[-2])
+        cols = window(indices[-1], shape[-1], grad_shape[-1])
+        area = arith.MulIOp(
+            arith.SubIOp(rows[1], rows[0]).result,
+            arith.SubIOp(cols[1], cols[0]).result,
+        ).result
+        count = arith.IndexCastOp(ir.IntegerType.get_signless(64), area).result
+        divisor = arith.SIToFPOp(dtype, count).result
+        value = arith.DivFOp(
+            tensor.ExtractOp(grad, list(indices)).result, divisor
+        ).result
 
-    scale_attr = ir._denseI64ArrayAttr(
-        [scale_h, scale_w, scale_h, scale_w], None
-    )
-    offset_attr = ir._denseI64ArrayAttr([offset_h, offset_w], None)
-    border_attr = ir._denseI64ArrayAttr([border_h, border_w], None)
+        def accumulate(pixel, dest):
+            address = [*indices[:-2], *pixel]
+            previous = tensor.ExtractOp(dest[0], address).result
+            updated = arith.AddFOp(previous, value).result
+            return [tensor.InsertOp(updated, dest[0], address).result]
 
-    # Use nearest neighbor interpolation for backward pass
-    mode = ir.StringAttr.get("NEAREST_NEIGHBOR")
+        return _loops([rows, cols], state, accumulate)
 
-    resized = tosa.ResizeOp(
-        output_nhwc_type,
-        scaled_grad,
-        scale_attr,
-        offset_attr,
-        border_attr,
-        mode,
-    ).result
-
-    # Convert back NHWC to NCHW
-    perm_nhwc_to_nchw = [0, 3, 1, 2]
-    perm_attr2 = _create_permutation_attr(perm_nhwc_to_nchw)
-
-    result_type = ir.RankedTensorType.get(input_shape, input_dtype)
-    return tosa.TransposeOp(result_type, resized, perm_attr2)
+    bounds = [(lower, _index(n), step) for n in grad_shape]
+    return _loops(bounds, [result], distribute)[0]
 
 
 def avg_pool2d_backward_op(node: AvgPool2dBackwardOp, symbol_table):
