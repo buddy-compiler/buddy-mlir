@@ -116,8 +116,7 @@ llvm::sys::fs::mapped_file_region mapWeights(const std::string &path,
     throw std::runtime_error(
         "EmbeddinggemmaRunner: expected a regular weight file: " + path);
   const uint64_t size = status.getSize();
-  if (size == 0 || size % sizeof(float) != 0 ||
-      size > std::numeric_limits<size_t>::max())
+  if (size % sizeof(float) != 0 || size > std::numeric_limits<size_t>::max())
     throw std::runtime_error(
         "EmbeddinggemmaRunner: invalid weight file size: " + path);
   if (size / sizeof(float) != weightSlots)

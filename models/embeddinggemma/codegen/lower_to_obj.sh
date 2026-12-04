@@ -56,10 +56,9 @@ fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-TOSA="builtin.module(func.func(tosa-to-linalg-named, tosa-to-linalg, tosa-to-tensor, tosa-to-arith))"
+TOSA="builtin.module(func.func(tosa-to-linalg-named, tosa-to-linalg, tosa-to-tensor, tosa-to-arith),canonicalize)"
 
 "$LLVM_BIN/mlir-opt" "$IN" -pass-pipeline "$TOSA" \
-  | "$LLVM_BIN/mlir-opt" -test-linalg-transform-patterns=test-decompose-pad-tensor \
   | "$BUDDY_OPT" \
       -arith-expand -eliminate-empty-tensors -convert-elementwise-to-linalg \
       -linalg-fold-into-elementwise \
