@@ -41,6 +41,7 @@ from buddy_mlir.dialects import (
 from ..graph import *
 from ..graph.graph import TensorDType
 from .utils import *
+from .utils import _index, _loops
 
 
 def _safe_get_permutation(perm: list[int]) -> ir.AffineMap:
@@ -8930,145 +8931,49 @@ def pdist_forward_op(
     node: PdistForwardOp,
     symbol_table: dict[tuple[str, int], ir.Operation],
 ):
-    """
-    Compute pairwise distance within a set of vectors using linalg/scf loops.
-
-    _pdist_forward(input, p) -> Tensor
-
-    input: [N, D]
-    p: distance order (p-norm), typically 2.0 for Euclidean
-    output: [N*(N-1)/2] flattened upper triangular distances
-
-    Computes d(input[i], input[j]) for all i < j.
-
-    For p=2 (Euclidean):
-    d[i,j] = sqrt(sum_k((input[i,k] - input[j,k])^2))
-
-    This implementation correctly extracts the upper triangular elements
-    in the order: (0,1), (0,2), ..., (0,N-1), (1,2), ..., (N-2,N-1)
-
-    Parameters:
-        node (PdistForwardOp): The Buddy PdistForwardOp node.
-        symbol_table (dict): A dictionary mapping tensor names to MLIR operations.
-
-    Returns:
-        op: The operation returning the pdist result tensor.
-    """
-    input_tensor = symbol_table.get((str(node.args[0]), 0), node.args[0])
+    """Return the p-norm for each pair of rows in upper-triangular order."""
+    source = symbol_table[(str(node.args[0]), 0)]
+    ty = ir.RankedTensorType(source.type)
+    rows, columns = ty.shape
+    dtype = ty.element_type
     p = node.args[1] if len(node.args) > 1 else 2.0
+    output = tensor.EmptyOp([rows * (rows - 1) // 2], dtype).result
+    zero = arith.ConstantOp(dtype, 0.0).result
+    first, step = _index(0), _index(1)
 
-    input_type = ir.RankedTensorType(input_tensor.type)
-    input_shape = list(input_type.shape)
-    element_type = input_type.element_type
+    def row(indices, state):
+        i, = indices
+        def pair(indices, state):
+            j, = indices
+            def accumulate(indices, acc):
+                k, = indices
+                a = tensor.ExtractOp(source, [i, k]).result
+                b = tensor.ExtractOp(source, [j, k]).result
+                diff = math.AbsFOp(arith.SubFOp(a, b).result).result
+                if p == float("inf"):
+                    return [arith.MaximumFOp(acc[0], diff).result]
+                if p == 0:
+                    nonzero = arith.CmpFOp(arith.CmpFPredicate.UNE, diff, zero).result
+                    term = arith.UIToFPOp(dtype, nonzero).result
+                elif p == 2:
+                    term = arith.MulFOp(diff, diff).result
+                elif p == 1:
+                    term = diff
+                else:
+                    term = math.PowFOp(diff, arith.ConstantOp(dtype, float(p)).result).result
+                return [arith.AddFOp(acc[0], term).result]
 
-    N = input_shape[0]
-    D = input_shape[1]
+            value, = _loops([(first, _index(columns), step)], [zero], accumulate)
+            if p == 2:
+                value = math.SqrtOp(value).result
+            elif p not in (0, 1, float("inf")):
+                value = math.PowFOp(value, arith.ConstantOp(dtype, 1 / p).result).result
+            updated = tensor.InsertOp(value, state[0], [state[1]]).result
+            return [updated, arith.AddIOp(state[1], step).result]
 
-    # Output size: N*(N-1)/2 (upper triangular excluding diagonal)
-    output_size = N * (N - 1) // 2
-    output_shape = [output_size]
-    output_tensor_type = ir.RankedTensorType.get(output_shape, element_type)
+        return _loops([(arith.AddIOp(i, step).result, _index(rows), step)], state, pair)
 
-    # Convert input to memref for random access
-    input_memref_type = ir.MemRefType.get(input_shape, element_type)
-    input_memref = bufferization.ToBufferOp(input_memref_type, input_tensor)
-
-    # Create output memref
-    output_memref_type = ir.MemRefType.get(output_shape, element_type)
-    output_memref = memref.AllocOp(output_memref_type, [], [])
-
-    # Create constants
-    zero_idx = arith.ConstantOp(ir.IndexType.get(), 0)
-    one_idx = arith.ConstantOp(ir.IndexType.get(), 1)
-    n_idx = arith.ConstantOp(ir.IndexType.get(), N)
-    d_idx = arith.ConstantOp(ir.IndexType.get(), D)
-
-    # Create float constants
-    zero_f = arith.ConstantOp(element_type, ir.FloatAttr.get(element_type, 0.0))
-    eps_f = arith.ConstantOp(
-        element_type, ir.FloatAttr.get(element_type, 1e-12)
-    )
-
-    # Output index counter - use memref to track it
-    counter_memref_type = ir.MemRefType.get([1], ir.IndexType.get())
-    counter_memref = memref.AllocOp(counter_memref_type, [], [])
-    memref.StoreOp(zero_idx, counter_memref, [zero_idx])
-
-    # Outer loop: i from 0 to N-1
-    i_loop = scf.ForOp(zero_idx, n_idx, one_idx)
-    with ir.InsertionPoint(i_loop.body):
-        i = i_loop.induction_variable
-
-        # Inner loop start: j from i+1 to N
-        j_start = arith.AddIOp(i, one_idx)
-
-        j_loop = scf.ForOp(j_start.result, n_idx, one_idx)
-        with ir.InsertionPoint(j_loop.body):
-            j = j_loop.induction_variable
-
-            # Compute Euclidean distance between input[i] and input[j]
-            # dist = sqrt(sum_k((input[i,k] - input[j,k])^2))
-
-            # Sum loop over dimension D
-            # Initialize accumulator
-            acc_memref_type = ir.MemRefType.get([1], element_type)
-            acc_memref = memref.AllocOp(acc_memref_type, [], [])
-            memref.StoreOp(zero_f, acc_memref, [zero_idx])
-
-            k_loop = scf.ForOp(zero_idx, d_idx, one_idx)
-            with ir.InsertionPoint(k_loop.body):
-                k = k_loop.induction_variable
-
-                # Load input[i, k] and input[j, k]
-                val_i = memref.LoadOp(input_memref, [i, k])
-                val_j = memref.LoadOp(input_memref, [j, k])
-
-                # diff = input[i,k] - input[j,k]
-                diff = arith.SubFOp(val_i.result, val_j.result)
-
-                # diff_sq = diff * diff
-                diff_sq = arith.MulFOp(diff.result, diff.result)
-
-                # acc += diff_sq
-                old_acc = memref.LoadOp(acc_memref, [zero_idx])
-                new_acc = arith.AddFOp(old_acc.result, diff_sq.result)
-                memref.StoreOp(new_acc, acc_memref, [zero_idx])
-
-                scf.YieldOp(k_loop.inner_iter_args)
-
-            # Load final sum
-            sum_sq = memref.LoadOp(acc_memref, [zero_idx])
-
-            # Add epsilon for numerical stability
-            sum_sq_eps = arith.AddFOp(sum_sq.result, eps_f)
-
-            # Compute sqrt
-            dist = math.SqrtOp(sum_sq_eps.result)
-
-            # Store to output[counter]
-            counter_val = memref.LoadOp(counter_memref, [zero_idx])
-            memref.StoreOp(dist, output_memref, [counter_val.result])
-
-            # Increment counter
-            new_counter = arith.AddIOp(counter_val.result, one_idx)
-            memref.StoreOp(new_counter, counter_memref, [zero_idx])
-
-            # Deallocate inner accumulator
-            memref.DeallocOp(acc_memref)
-
-            scf.YieldOp(j_loop.inner_iter_args)
-
-        scf.YieldOp(i_loop.inner_iter_args)
-
-    # Deallocate counter
-    memref.DeallocOp(counter_memref)
-
-    # Convert output memref to tensor
-    op = bufferization.ToTensorOp(
-        output_tensor_type, output_memref, restrict=True
-    )
-
-    return op
+    return _loops([(first, _index(rows), step)], [output, first], row)[0]
 
 
 def fft_r2c_op(
