@@ -189,6 +189,20 @@ runner = dynamo_compiler.dynamo_run()
 out_tensors = runner(input_tensor_0, input_tensor_1, ...)
 ```
 
+For `as_strided`, the standalone runner returns materialized values. The
+source must have a static, dense layout with nonnegative strides. The view
+accepts nonnegative strides, including zero. For a nonempty view, the storage
+offset and every position read by the view must lie within the storage
+interval represented by the source tensor. This restriction also applies
+when the underlying storage extends beyond a sliced source tensor. At
+execution, the shapes, strides, and storage offsets of inputs used to
+determine that layout must match those captured at import.
+External AOT callers must preserve that specialization when packing inputs.
+The `torch.compile` backend can use the functional FX graph when an input
+layout changes or when view aliasing or writes must be preserved. It treats
+outputs as potential aliases when FX cannot establish that they use
+separate storage, even if tracing metadata reports no alias.
+
 Note: Ensure shared libraries like `libmlir_runner_utils`, `libmlir_c_runner_utils`, and `libomp` are visible locally (paths composed in `frontend.py` for `llvm/build/lib`).
 
 ---
