@@ -401,6 +401,8 @@ class DynamoCompiler:
             "_native_batch_norm_legit.no_stats": NativeBatchNormLegitNoStatsOp,
             "_native_batch_norm_legit_no_training.default": NativeBatchNormLegitNoTrainingOp,
             "native_dropout.default": NativeDropoutOp,
+            "_upsample_lanczos2d_aa_backward.default": UpsampleLanczos2dBackwardOp,
+            "_upsample_lanczos2d_aa.default": UpsampleLanczos2dOp,
             "upsample_bilinear2d.vec": UpsampleBilinear2dVecOp,
             "upsample_nearest2d.vec": UpsampleNearest2dVecOp,
             "upsample_trilinear3d.default": UpsampleTrilinear3dOp,

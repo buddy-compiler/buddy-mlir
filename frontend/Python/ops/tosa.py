@@ -264,6 +264,7 @@ from ..graph import (
     ZerosLikeOp,
     ZerosOp,
 )
+from ._lanczos2d import upsample_lanczos2d, upsample_lanczos2d_backward
 from ._philox import (
     philox_key_fold,
     philox_key_fold_tensor,
@@ -14892,12 +14893,14 @@ ops_registry = {
     "NativeBatchNormLegitNoTrainingOp": native_batch_norm_legit_no_training_op,
     "NativeDropoutOp": native_dropout_op,
     # Upsampling operations
+    "UpsampleLanczos2dBackwardOp": upsample_lanczos2d_backward,
     "PhiloxKeyFoldOp": philox_key_fold,
     "PhiloxKeyFoldTensorOp": philox_key_fold_tensor,
     "PhiloxUniformOp": philox_uniform,
     "PhiloxNormalOp": philox_normal,
     "PhiloxRandintOp": philox_randint,
     "PhiloxKeySplitOp": philox_key_split,
+    "UpsampleLanczos2dOp": upsample_lanczos2d,
     "UpsampleBilinear2dVecOp": upsample_bilinear2d_vec_op,
     "UpsampleNearest2dVecOp": upsample_nearest2d_vec_op,
     "UpsampleTrilinear3dOp": upsample_trilinear3d_op,
