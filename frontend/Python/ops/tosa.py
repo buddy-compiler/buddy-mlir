@@ -264,6 +264,14 @@ from ..graph import (
     ZerosLikeOp,
     ZerosOp,
 )
+from ._philox import (
+    philox_key_fold,
+    philox_key_fold_tensor,
+    philox_key_split,
+    philox_normal,
+    philox_randint,
+    philox_uniform,
+)
 from .utils import *
 from .utils import _integer_sign_cast
 
@@ -14884,6 +14892,12 @@ ops_registry = {
     "NativeBatchNormLegitNoTrainingOp": native_batch_norm_legit_no_training_op,
     "NativeDropoutOp": native_dropout_op,
     # Upsampling operations
+    "PhiloxKeyFoldOp": philox_key_fold,
+    "PhiloxKeyFoldTensorOp": philox_key_fold_tensor,
+    "PhiloxUniformOp": philox_uniform,
+    "PhiloxNormalOp": philox_normal,
+    "PhiloxRandintOp": philox_randint,
+    "PhiloxKeySplitOp": philox_key_split,
     "UpsampleBilinear2dVecOp": upsample_bilinear2d_vec_op,
     "UpsampleNearest2dVecOp": upsample_nearest2d_vec_op,
     "UpsampleTrilinear3dOp": upsample_trilinear3d_op,
