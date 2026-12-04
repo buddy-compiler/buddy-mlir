@@ -3788,7 +3788,7 @@ def index_put_op(
             return op
 
     # Fallback to scalar path
-    def _broadcast_index_tensor(value, target_shape, dim):
+    def _broadcast_index_tensor(value, target_shape):
         try:
             value_type = ir.RankedTensorType(value.type)
             value_shape = list(value_type.shape)
@@ -3797,30 +3797,6 @@ def index_put_op(
             elem_type = value.type
             target_type = ir.RankedTensorType.get(target_shape, elem_type)
             return tensor.SplatOp(target_type, value, []).result
-
-        if (
-            len(value_shape) == 1
-            and dim < len(target_shape)
-            and value_shape[0] == target_shape[dim]
-        ):
-            reshaped = (
-                [1] * dim
-                + [value_shape[0]]
-                + [1] * (len(target_shape) - dim - 1)
-            )
-            if reshaped != value_shape:
-                shape_ty = ir.Type.parse(f"!tosa.shape<{len(reshaped)}>")
-                index_ty = ir.IndexType.get()
-                shape_val = tosa.ConstShapeOp(
-                    shape_ty,
-                    ir.DenseElementsAttr.get(
-                        array.array("q", reshaped),
-                        type=index_ty,
-                        shape=[len(reshaped)],
-                    ),
-                ).result
-                value = tosa.ReshapeOp(value, shape_val).result
-                value_shape = reshaped
 
         if len(value_shape) == 0 and len(target_shape) > 0:
             scalar_val = tensor.ExtractOp(value, []).result
@@ -3872,37 +3848,22 @@ def index_put_op(
 
         return value
 
-    index_iter_shape = input3_shape[:broadcast_rank]
-
-    # Convert index tensors to memrefs.
-    # Prefer full-shape broadcast (covers complex patterns like col2im), and
-    # fall back to broadcast-index-shape for pure advanced-index cases.
-    input2_memref = []
-    input2_use_full_shape = []
-    for i in range(len(input2)):
-        if input2[i] is None:
-            input2_memref.append(None)
-            input2_use_full_shape.append(False)
-            continue
-        input2_ = symbol_table.get((str(input2[i]), 0))
-        if input2_ is None:
-            return
-        use_full_shape = True
-        try:
-            index_tensor = _broadcast_index_tensor(input2_, input3_shape, dim=i)
-            memref_shape = input3_shape
-        except ValueError:
-            use_full_shape = False
-            index_tensor = _broadcast_index_tensor(
-                input2_, index_iter_shape, dim=i
-            )
-            memref_shape = index_iter_shape
-        index_elem_type = ir.RankedTensorType(index_tensor.type).element_type
-        memref_type = ir.MemRefType.get(memref_shape, index_elem_type)
-        input2_memref.append(
-            bufferization.ToBufferOp(memref_type, index_tensor)
-        )
-        input2_use_full_shape.append(use_full_shape)
+    # Consecutive advanced indices replace their original axes. Separated
+    # advanced indices move their common broadcast axes to the front.
+    indexed = [i for i, value in enumerate(input2) if value is not None]
+    adjacent = indexed and indexed[-1] - indexed[0] + 1 == len(indexed)
+    start = indexed[0] if adjacent else 0
+    end = start + broadcast_rank
+    index_iter_shape = input3_shape[start:end]
+    basic_axes = list(range(start)) + list(range(end, len(input3_shape)))
+    basic_axis = dict(zip(non_index_dims, basic_axes, strict=True))
+    input2_memref = {}
+    for dim in indexed:
+        value = symbol_table[(str(input2[dim]), 0)]
+        index_tensor = _broadcast_index_tensor(value, index_iter_shape)
+        element_type = ir.RankedTensorType(index_tensor.type).element_type
+        memref_type = ir.MemRefType.get(index_iter_shape, element_type)
+        input2_memref[dim] = bufferization.ToBufferOp(memref_type, index_tensor)
 
     input3_memref_element_type = input3.type.element_type
     input3_memref_type = ir.MemRefType.get(
@@ -3928,28 +3889,16 @@ def index_put_op(
 
             # Build store indices: use index tensors where available, loop vars otherwise
             store_index = []
-            non_index_cursor = 0
             for d in range(len(output_shape)):
-                if d < len(input2) and input2[d] is not None:
-                    # Use corresponding index tensor
-                    # The index tensor should have shape matching input3_shape
-                    idx_access = (
-                        val_index
-                        if input2_use_full_shape[d]
-                        else val_index[:broadcast_rank]
-                    )
+                if d in input2_memref:
+                    idx_access = val_index[start:end]
                     idx_dim_val = memref.LoadOp(
                         input2_memref[d], idx_access
                     ).result
                     idx_dim = arith.IndexCastOp(ir.IndexType.get(), idx_dim_val)
                     store_index.append(idx_dim)
                 else:
-                    if len(input3_shape) == len(output_shape):
-                        store_index.append(idx_vars[d])
-                    else:
-                        source_pos = broadcast_rank + non_index_cursor
-                        store_index.append(idx_vars[source_pos])
-                        non_index_cursor += 1
+                    store_index.append(idx_vars[basic_axis[d]])
 
             if accumulate:
                 # Load existing value and add
