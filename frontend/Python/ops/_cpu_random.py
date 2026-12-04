@@ -116,3 +116,11 @@ def permutation(n, dtype):
         return [tensor.InsertOp(a, updated, [j]).result]
 
     return _loops([(first, _index(count), step)], [output], swap)[0]
+
+
+def normal(shape, dtype):
+    from buddy_mlir.dialects import bufferization
+    output = memref.AllocOp(ir.MemRefType.get(shape, dtype), [], []).result
+    address = memref.ExtractAlignedPointerAsIndexOp(output).result
+    _call_kernel("buddy_cpu_normal_" + str(dtype), [address, _index(math.prod(shape))])
+    return bufferization.ToTensorOp(ir.RankedTensorType.get(shape, dtype), output, restrict=True)

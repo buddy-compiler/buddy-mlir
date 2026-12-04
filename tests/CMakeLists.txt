@@ -11,6 +11,11 @@ if(TARGET buddy_external_lapack)
   set(BUDDY_TEST_HAS_LAPACK 1)
 endif()
 
+set(BUDDY_TEST_HAS_TORCH_NORMAL 0)
+if(TARGET buddy_torch_normal)
+  set(BUDDY_TEST_HAS_TORCH_NORMAL 1)
+endif()
+
 configure_lit_site_cfg(
   ${CMAKE_CURRENT_SOURCE_DIR}/lit.site.cfg.py.in
   ${CMAKE_CURRENT_BINARY_DIR}/lit.site.cfg.py
@@ -57,6 +62,10 @@ if(MLIR_ENABLE_BINDINGS_PYTHON)
 endif()
 if(BUDDY_MLIR_ENABLE_PYTHON_PACKAGES)
   list(APPEND BUDDY_TEST_DEPENDS python-package-buddy-mlir python-package-buddy)
+endif()
+
+if(TARGET buddy_torch_normal)
+  list(APPEND BUDDY_TEST_DEPENDS buddy_torch_normal)
 endif()
 
 add_lit_testsuite(check-tests "Running the buddy regression tests..."
