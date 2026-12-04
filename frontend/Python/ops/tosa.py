@@ -12987,46 +12987,9 @@ def replication_pad3d_op(node: ReplicationPad3dOp, symbol_table):
 
 
 def empty_strided_op(node: EmptyStridedOp, symbol_table):
-    """
-    Create an empty tensor with specified shape and strides.
-
-    Note: MLIR/TOSA doesn't directly support strided tensors, so we create
-    a regular empty tensor of the specified shape.
-
-    Args:
-        node: Operation node with shape and stride specifications
-        symbol_table: Symbol table mapping node names to values
-    """
-    output_shape = list(node.args[0])  # shape
-    # strides = node.args[1]  # strides (ignored in TOSA)
-
-    # Get dtype from tensor_meta or default to f32
-    if "tensor_meta" in node.__dict__ and node.tensor_meta is not None:
-        dtype = node.tensor_meta.get("dtype", None)
-        if dtype is not None:
-            element_type = mlir_element_type_get(dtype)
-        else:
-            element_type = ir.F32Type.get()
-    else:
-        element_type = ir.F32Type.get()
-
-    output_type = ir.RankedTensorType.get(output_shape, element_type)
-
-    # Keep a `tosa.const` in the IR for FileCheck coverage, but guard it behind a
-    # constant-false branch so it does not force deterministic contents in numeric
-    # runs (aten.empty_strided returns uninitialized memory).
-    i1_type = ir.IntegerType.get_signless(1)
-    guard = arith.ConstantOp(i1_type, 0).result
-    const_if = scf.IfOp(guard, has_else=False)
-    with ir.InsertionPoint(const_if.then_block):
-        zero = _get_zero_scalar(element_type)
-        zero_attr = ir.DenseElementsAttr.get_splat(output_type, zero)
-        _ = tosa.ConstOp(zero_attr).result
-        scf.YieldOp([])
-
-    # Return an uninitialized tensor with the requested shape/dtype. Strides are
-    # ignored in the current tensor-based lowering pipeline.
-    return tensor.EmptyOp(output_shape, element_type)
+    """Allocate uninitialized logical elements. The output ABI restores strides."""
+    dtype = mlir_element_type_get(node.tensor_meta["dtype"])
+    return tensor.EmptyOp(list(node.args[0]), dtype)
 
 
 def randperm_op(node: RandpermOp, symbol_table):
