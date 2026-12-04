@@ -4369,6 +4369,13 @@ def rand_op(
     output_shape = list(node.tensor_meta.get("shape", []))
     dtype = node.tensor_meta.get("dtype", TensorDType.Float32)
     element_type = mlir_element_type_get(dtype)
+    if getattr(node, "_native_uniform", False) and str(element_type) in (
+        "f32",
+        "f64",
+    ):
+        from ._cpu_random import uniform
+
+        return uniform(output_shape, element_type)
     return _random_constant_tensor(output_shape, element_type, normal=False)
 
 
