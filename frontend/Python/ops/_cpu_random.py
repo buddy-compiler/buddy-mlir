@@ -27,8 +27,23 @@ def _fill_bits(address, size, bits):
         _errors.value = error
 
 
+@ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t)
+def _normal_cb(address, size, is_f64):
+    """Sample standard normals from the same locked CPU generator as eager."""
+    if not size:
+        return
+    try:
+        torch.from_numpy(_c_float_array(address, size, is_f64)).normal_(
+            0.0, 1.0
+        )
+    except Exception as error:
+        _errors.value = error
+
+
 def register(engine):
     engine.register_runtime("buddy_cpu_uniform_bits", _fill_bits)
+    engine.register_runtime("buddy_cpu_normal_f32", _normal_cb)
+    engine.register_runtime("buddy_cpu_normal_f64", _normal_cb)
     engine.register_runtime("buddy_cpu_permutation_words", _permutation_words)
 
 
@@ -136,3 +151,18 @@ def permutation(n, dtype):
         return [tensor.InsertOp(a, updated, [j]).result]
 
     return _loops([(first, _index(count), step)], [output], swap)[0]
+
+
+def normal(shape, dtype):
+    from buddy_mlir.dialects import bufferization
+
+    output = memref.AllocOp(ir.MemRefType.get(shape, dtype), [], []).result
+    address = memref.ExtractAlignedPointerAsIndexOp(output).result
+    _call_kernel(
+        "buddy_cpu_normal_" + str(dtype),
+        [address, _index(math.prod(shape)), _index(int(str(dtype) == "f64"))],
+        keep_alive=[output],
+    )
+    return bufferization.ToTensorOp(
+        ir.RankedTensorType.get(shape, dtype), output, restrict=True
+    )

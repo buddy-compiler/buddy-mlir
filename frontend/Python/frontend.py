@@ -1278,7 +1278,9 @@ class DynamoCompiler:
                                 gm_node.kwargs, substitute_scalar
                             ),
                         )
-                        if isinstance(buddy_node, (RandOp, RandpermOp)):
+                        if isinstance(
+                            buddy_node, (RandOp, RandnOp, RandpermOp)
+                        ):
                             buddy_node._native_cpu_rng = return_type == "buddy"
                         buddy_node._torch_op = str(gm_node.target.__name__)
                         buddy_node._torch_out_kwarg_names = (
