@@ -84,6 +84,7 @@ from ..operation import (
     RsqrtOp,
     ScaledDotProductFlashAttentionForCpuOp,
     SigmoidOp,
+    SiluOp,
     SubOp,
     SumDimOp,
     TopkOp,
@@ -452,17 +453,29 @@ class _Rewriter:
     # -- rewrites -----------------------------------------------------------
 
     def rewrite_qkv(self):
-        """Three projections of one input, all biased (Qwen2) or all
-        without bias (Qwen3) -> one "multi" kernel."""
+        """Two or more eligible sibling projections of one input (e.g. Q/K/V,
+        4-way Q/K/V/gate, or 2-way hybrid GDN input projections), all biased
+        or all without bias -> one "multi" kernel sharing activation
+        quantization, RMSNorm fusion, and one parallel region."""
         groups = {}
         for node in list(self.g.body):
-            if isinstance(node, (AddMMOp, MatmulOp)) and self.is_linear(node):
-                lhs_pos = self._weight_arg(node)[0]
+            if (
+                isinstance(node, (AddMMOp, MatmulOp))
+                and self.is_linear(node)
+                and node.name not in self.keep_f32
+            ):
+                lhs_pos, w_pos, _ = self._weight_arg(node)
+                rows = list(node.tensor_meta["shape"])[0]
+                if rows != self.m:
+                    continue
+                kdim, n = self.weight(str(node.args[w_pos])).shape
+                if kdim % G != 0 or n % NB != 0:
+                    continue
                 lhs = self.g.node_table[str(node.args[lhs_pos])]
                 src = str(lhs.args[0]) if isinstance(lhs, ViewOp) else lhs.name
-                groups.setdefault((src, type(node)), []).append(node)
+                groups.setdefault((src, type(node), kdim), []).append(node)
         for nodes in groups.values():
-            if len(nodes) != 3:
+            if len(nodes) < 2:
                 continue
             lhs_pos, w_pos, b_pos = self._weight_arg(nodes[0])
             ws = [str(n.args[w_pos]) for n in nodes]
@@ -510,6 +523,8 @@ class _Rewriter:
             except ValueError:
                 return False
 
+        if isinstance(node, SiluOp):
+            return get(node.args[0]), [node]
         if isinstance(node, MulOp):
             for x, s in (node.args[:2], node.args[1::-1]):
                 sg = get(s)
@@ -707,6 +722,8 @@ class _Rewriter:
             w = str(node.args[1])
             W = self.weight(w)
             kdim, n = W.shape
+            if kdim % G != 0 or n % NB != 0:
+                continue
             rows = list(node.tensor_meta["shape"])[0]
             lhs = str(node.args[0])
             self.unlink(node)
@@ -1084,9 +1101,9 @@ def k3_w4_rewrite(
     layout (prefill and decode).
     """
     rw = rewriter(graph, m, threads, use_ime, ime_weights, cache=cache)
-    rw.rewrite_qkv()
     rw.rewrite_glu()
     rw.rewrite_moe()
+    rw.rewrite_qkv()
     rw.rewrite_plain()
     rw.rewrite_attention(pos_input)
     rw.fuse_rmsnorm()
