@@ -164,9 +164,14 @@ python3 tools/buddy-codegen/build_model.py \
   --build-dir build
 ```
 
+For DeepSeek R1, we recommend `--temperature 0.6 --top-p 0.95`.
+Use a temperature in `[0.5, 0.7]`, preferably `0.6`; greedy decoding
+(`--temperature 0`) may increase repetition.
+
 ```bash
 ./build/bin/buddy-cli \
   --model ./build/models/deepseek_r1/deepseek_r1.rax \
+  --temperature 0.6 --top-p 0.95 \
   --prompt "Tell me a joke in 200 words."
 
 # Equivalent to: numactl --cpunodebind=0,1,2,3 --interleave=0,1,2,3 taskset -c 0-47
@@ -174,6 +179,7 @@ python3 tools/buddy-codegen/build_model.py \
   --numa 0,1,2,3 \
   --cpus 0-47 \
   --model ./build/models/deepseek_r1/deepseek_r1.rax \
+  --temperature 0.6 --top-p 0.95 \
   --prompt "Tell me a joke in 200 words."
 ```
 
