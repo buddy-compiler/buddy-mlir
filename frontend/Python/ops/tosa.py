@@ -11476,26 +11476,34 @@ def adaptive_avg_pool2d_backward_op(
     grad_shape = list(ir.RankedTensorType(grad.type).shape)
     dtype = ir.RankedTensorType(grad.type).element_type
     zero = arith.ConstantOp(dtype, 0.0).result
-    result = tensor.SplatOp(ir.RankedTensorType.get(shape, dtype), zero, []).result
+    result = tensor.SplatOp(
+        ir.RankedTensorType.get(shape, dtype), zero, []
+    ).result
     lower, step = _index(0), _index(1)
 
     def distribute(indices, state):
         def window(position, size, bins):
             size, bins = _index(size), _index(bins)
-            start = arith.DivUIOp(arith.MulIOp(position, size).result, bins).result
+            start = arith.DivUIOp(
+                arith.MulIOp(position, size).result, bins
+            ).result
             stop = arith.CeilDivUIOp(
-                arith.MulIOp(arith.AddIOp(position, step).result, size).result, bins
+                arith.MulIOp(arith.AddIOp(position, step).result, size).result,
+                bins,
             ).result
             return start, stop, step
 
         rows = window(indices[-2], shape[-2], grad_shape[-2])
         cols = window(indices[-1], shape[-1], grad_shape[-1])
         area = arith.MulIOp(
-            arith.SubIOp(rows[1], rows[0]).result, arith.SubIOp(cols[1], cols[0]).result
+            arith.SubIOp(rows[1], rows[0]).result,
+            arith.SubIOp(cols[1], cols[0]).result,
         ).result
         count = arith.IndexCastOp(ir.IntegerType.get_signless(64), area).result
         divisor = arith.SIToFPOp(dtype, count).result
-        value = arith.DivFOp(tensor.ExtractOp(grad, list(indices)).result, divisor).result
+        value = arith.DivFOp(
+            tensor.ExtractOp(grad, list(indices)).result, divisor
+        ).result
 
         def accumulate(pixel, dest):
             address = [*indices[:-2], *pixel]
@@ -11541,25 +11549,39 @@ def avg_pool2d_backward_op(node: AvgPool2dBackwardOp, symbol_table):
         ).result
         lo = arith.MaxSIOp(start, _index(0)).result
         hi = arith.MinSIOp(end, _index(size)).result
-        count = arith.SubIOp(end, start) if include_pad else arith.SubIOp(hi, lo)
+        count = (
+            arith.SubIOp(end, start) if include_pad else arith.SubIOp(hi, lo)
+        )
         return (lo, hi, step), count.result
 
     def distribute(indices, state):
         rows, height = window(indices[-2], -2)
         cols, width = window(indices[-1], -1)
-        area = _index(override) if override is not None else arith.MulIOp(height, width).result
-        count = arith.IndexCastOp(dtype if integer else ir.IntegerType.get_signless(64), area).result
+        area = (
+            _index(override)
+            if override is not None
+            else arith.MulIOp(height, width).result
+        )
+        count = arith.IndexCastOp(
+            dtype if integer else ir.IntegerType.get_signless(64), area
+        ).result
         gradient = tensor.ExtractOp(grad, list(indices)).result
         if integer:
             value = arith.DivSIOp(gradient, count).result
         else:
-            value = arith.DivFOp(gradient, arith.SIToFPOp(dtype, count).result).result
+            value = arith.DivFOp(
+                gradient, arith.SIToFPOp(dtype, count).result
+            ).result
 
         def accumulate(pixel, dest):
             address = [*indices[:-2], *pixel]
             previous = tensor.ExtractOp(dest[0], address).result
             add = arith.AddIOp if integer else arith.AddFOp
-            return [tensor.InsertOp(add(previous, value).result, dest[0], address).result]
+            return [
+                tensor.InsertOp(
+                    add(previous, value).result, dest[0], address
+                ).result
+            ]
 
         return _loops([rows, cols], state, accumulate)
 
@@ -11569,17 +11591,22 @@ def avg_pool2d_backward_op(node: AvgPool2dBackwardOp, symbol_table):
 
 def convolution_backward_op(node: ConvolutionBackwardOp, symbol_table):
     """Accumulate the derivatives of each valid input-weight product."""
-    grad, source, weight = [symbol_table[(str(arg), 0)] for arg in node.args[:3]]
+    grad, source, weight = [
+        symbol_table[(str(arg), 0)] for arg in node.args[:3]
+    ]
     stride, padding, dilation, transposed, _, groups, mask = node.args[4:11]
     xshape, wshape, gshape = [
-        list(ir.RankedTensorType(value.type).shape) for value in (source, weight, grad)
+        list(ir.RankedTensorType(value.type).shape)
+        for value in (source, weight, grad)
     ]
     dtype = ir.RankedTensorType(source.type).element_type
     zero = arith.ConstantOp(dtype, 0.0).result
     first, step = _index(0), _index(1)
 
     def zeros(shape):
-        return tensor.SplatOp(ir.RankedTensorType.get(shape, dtype), zero, []).result
+        return tensor.SplatOp(
+            ir.RankedTensorType.get(shape, dtype), zero, []
+        ).result
 
     def bounds(shape):
         return [(first, _index(n), step) for n in shape]
@@ -11589,32 +11616,44 @@ def convolution_backward_op(node: ConvolutionBackwardOp, symbol_table):
         updated = arith.AddFOp(old, value).result
         return tensor.InsertOp(updated, dest, pos).result
 
-    dx, dw, db = (zeros(shape if enabled else [0]) for shape, enabled in
-                  zip((xshape, wshape, [gshape[1]]), mask))
+    dx, dw, db = (
+        zeros(shape if enabled else [0])
+        for shape, enabled in zip((xshape, wshape, [gshape[1]]), mask)
+    )
     if mask[2]:
+
         def bias(indices, state):
             val = tensor.ExtractOp(grad, list(indices)).result
             return [add_at(state[0], [indices[1]], val)]
-        db, = _loops(bounds(gshape), [db], bias)
+
+        (db,) = _loops(bounds(gshape), [db], bias)
 
     if mask[0] or mask[1]:
-        outer_shape, inner_shape = (xshape, gshape) if transposed else (gshape, xshape)
+        outer_shape, inner_shape = (
+            (xshape, gshape) if transposed else (gshape, xshape)
+        )
         rank = len(stride)
         per_group = outer_shape[1] // groups
 
         def product(indices, state):
             n, channel = indices[:2]
-            spatial = indices[2:2+rank]
-            local, *kernel = indices[2+rank:]
+            spatial = indices[2 : 2 + rank]
+            local, *kernel = indices[2 + rank :]
             group = arith.DivUIOp(channel, _index(per_group)).result
-            other = arith.AddIOp(arith.MulIOp(group, _index(wshape[1])).result, local).result
+            other = arith.AddIOp(
+                arith.MulIOp(group, _index(wshape[1])).result, local
+            ).result
             pos = []
             valid = arith.ConstantOp(ir.IntegerType.get_signless(1), 1).result
             for i, (point, tap) in enumerate(zip(spatial, kernel)):
                 origin = arith.MulIOp(point, _index(stride[i])).result
                 offset = arith.MulIOp(tap, _index(dilation[i])).result
-                coord = arith.SubIOp(arith.AddIOp(origin, offset).result, _index(padding[i])).result
-                inside = arith.CmpIOp(arith.CmpIPredicate.ult, coord, _index(inner_shape[2+i])).result
+                coord = arith.SubIOp(
+                    arith.AddIOp(origin, offset).result, _index(padding[i])
+                ).result
+                inside = arith.CmpIOp(
+                    arith.CmpIPredicate.ult, coord, _index(inner_shape[2 + i])
+                ).result
                 valid = arith.AndIOp(valid, inside).result
                 pos.append(coord)
             outer = [n, channel, *spatial]
@@ -11627,10 +11666,14 @@ def convolution_backward_op(node: ConvolutionBackwardOp, symbol_table):
                 updated = list(state)
                 if mask[0]:
                     w = tensor.ExtractOp(weight, wp).result
-                    updated[0] = add_at(state[0], xp, arith.MulFOp(w, gradient).result)
+                    updated[0] = add_at(
+                        state[0], xp, arith.MulFOp(w, gradient).result
+                    )
                 if mask[1]:
                     x = tensor.ExtractOp(source, xp).result
-                    updated[1] = add_at(state[1], wp, arith.MulFOp(x, gradient).result)
+                    updated[1] = add_at(
+                        state[1], wp, arith.MulFOp(x, gradient).result
+                    )
                 scf.YieldOp(updated)
             with ir.InsertionPoint(branch.else_block):
                 scf.YieldOp(state)
@@ -12883,6 +12926,7 @@ def randperm_op(node: RandpermOp, symbol_table):
 
     if getattr(node, "_native_cpu_rng", False):
         from ._cpu_random import permutation
+
         return permutation(n, element_type)
 
     output_shape = [n]

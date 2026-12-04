@@ -1,8 +1,7 @@
 # RUN: %PYTHON %s
 import torch
-from torch._inductor.decomposition import decompositions
 from buddy.compiler.frontend import DynamoCompiler, TorchCompileBackend
-
+from torch._inductor.decomposition import decompositions
 
 op = torch.ops.aten._adaptive_avg_pool2d_backward.default
 compiler = DynamoCompiler(aot_autograd_decomposition=decompositions)

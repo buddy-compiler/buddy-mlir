@@ -1,11 +1,13 @@
 # RUN: %PYTHON %s
 import torch
-from torch._inductor.decomposition import decompositions
 from buddy.compiler.frontend import DynamoCompiler, TorchCompileBackend
+from torch._inductor.decomposition import decompositions
 
 op = torch.ops.aten.resize_.default
 compiler = DynamoCompiler(aot_autograd_decomposition=decompositions)
-native = torch.compile(op, backend=TorchCompileBackend(compiler), fullgraph=True, dynamic=False)
+native = torch.compile(
+    op, backend=TorchCompileBackend(compiler), fullgraph=True, dynamic=False
+)
 source = torch.ones(1)
 expected = source.clone()
 ref = op(expected, [0])

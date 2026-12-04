@@ -145,9 +145,13 @@ class DynamoCompiler:
         self._aot_autograd_decomposition = dict(
             aot_autograd_decomposition or {}
         )
-        masked_put = getattr(torch.ops.aten, "_unsafe_masked_index_put_accumulate", None)
+        masked_put = getattr(
+            torch.ops.aten, "_unsafe_masked_index_put_accumulate", None
+        )
         if masked_put is not None:
-            for op, decomposition in get_decompositions([masked_put.default]).items():
+            for op, decomposition in get_decompositions(
+                [masked_put.default]
+            ).items():
                 self._aot_autograd_decomposition.setdefault(op, decomposition)
         foreach_clone = getattr(torch.ops.aten, "_foreach_clone", None)
         if foreach_clone is not None:
@@ -1274,7 +1278,9 @@ class DynamoCompiler:
                                 gm_node.kwargs, substitute_scalar
                             ),
                         )
-                        if isinstance(buddy_node, (RandOp, RandnOp, RandpermOp)):
+                        if isinstance(
+                            buddy_node, (RandOp, RandnOp, RandpermOp)
+                        ):
                             buddy_node._native_cpu_rng = return_type == "buddy"
                         buddy_node._torch_op = str(gm_node.target.__name__)
                         buddy_node._torch_out_kwarg_names = (
@@ -1597,12 +1603,18 @@ class DynamoCompiler:
                 lib_name = EXTERNAL_CALL_GROUP_LIBS[group_name]
                 shared_libs.append(external_library(lib_name))
 
-        if any(isinstance(node, RandnOp) and getattr(node, "_native_cpu_rng", False)
-               and node.tensor_meta["dtype"] in (TensorDType.Float32, TensorDType.Float64)
-               for node in graph.body):
+        if any(
+            isinstance(node, RandnOp)
+            and getattr(node, "_native_cpu_rng", False)
+            and node.tensor_meta["dtype"]
+            in (TensorDType.Float32, TensorDType.Float64)
+            for node in graph.body
+        ):
             library = external_library("libbuddy_torch_normal")
             if not os.path.isfile(library):
-                raise RuntimeError("Configure Buddy with the active PyTorch installation and build buddy_torch_normal")
+                raise RuntimeError(
+                    "Configure Buddy with the active PyTorch installation and build buddy_torch_normal"
+                )
             shared_libs.append(library)
 
         # Define execution engine.
@@ -1613,7 +1625,9 @@ class DynamoCompiler:
             enable_pic=platform.machine().startswith("riscv"),
         )
 
-        uses_cpu_rng = any(getattr(node, "_native_cpu_rng", False) for node in graph.body)
+        uses_cpu_rng = any(
+            getattr(node, "_native_cpu_rng", False) for node in graph.body
+        )
         if uses_cpu_rng:
             _cpu_random.register(ee)
 

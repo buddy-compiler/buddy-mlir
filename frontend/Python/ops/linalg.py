@@ -4369,8 +4369,12 @@ def rand_op(
     output_shape = list(node.tensor_meta.get("shape", []))
     dtype = node.tensor_meta.get("dtype", TensorDType.Float32)
     element_type = mlir_element_type_get(dtype)
-    if getattr(node, "_native_cpu_rng", False) and str(element_type) in ("f32", "f64"):
+    if getattr(node, "_native_cpu_rng", False) and str(element_type) in (
+        "f32",
+        "f64",
+    ):
         from ._cpu_random import uniform
+
         return uniform(output_shape, element_type)
     return _random_constant_tensor(output_shape, element_type, normal=False)
 
@@ -4382,8 +4386,12 @@ def randn_op(
     output_shape = list(node.tensor_meta.get("shape", []))
     dtype = node.tensor_meta.get("dtype", TensorDType.Float32)
     element_type = mlir_element_type_get(dtype)
-    if getattr(node, "_native_cpu_rng", False) and str(element_type) in ("f32", "f64"):
+    if getattr(node, "_native_cpu_rng", False) and str(element_type) in (
+        "f32",
+        "f64",
+    ):
         from ._cpu_random import normal
+
         return normal(output_shape, element_type)
     return _random_constant_tensor(output_shape, element_type, normal=True)
 
@@ -8954,36 +8962,48 @@ def pdist_forward_op(
     first, step = _index(0), _index(1)
 
     def row(indices, state):
-        i, = indices
+        (i,) = indices
+
         def pair(indices, state):
-            j, = indices
+            (j,) = indices
+
             def accumulate(indices, acc):
-                k, = indices
+                (k,) = indices
                 a = tensor.ExtractOp(source, [i, k]).result
                 b = tensor.ExtractOp(source, [j, k]).result
                 diff = math.AbsFOp(arith.SubFOp(a, b).result).result
                 if p == float("inf"):
                     return [arith.MaximumFOp(acc[0], diff).result]
                 if p == 0:
-                    nonzero = arith.CmpFOp(arith.CmpFPredicate.UNE, diff, zero).result
+                    nonzero = arith.CmpFOp(
+                        arith.CmpFPredicate.UNE, diff, zero
+                    ).result
                     term = arith.UIToFPOp(dtype, nonzero).result
                 elif p == 2:
                     term = arith.MulFOp(diff, diff).result
                 elif p == 1:
                     term = diff
                 else:
-                    term = math.PowFOp(diff, arith.ConstantOp(dtype, float(p)).result).result
+                    term = math.PowFOp(
+                        diff, arith.ConstantOp(dtype, float(p)).result
+                    ).result
                 return [arith.AddFOp(acc[0], term).result]
 
-            value, = _loops([(first, _index(columns), step)], [zero], accumulate)
+            (value,) = _loops(
+                [(first, _index(columns), step)], [zero], accumulate
+            )
             if p == 2:
                 value = math.SqrtOp(value).result
             elif p not in (0, 1, float("inf")):
-                value = math.PowFOp(value, arith.ConstantOp(dtype, 1 / p).result).result
+                value = math.PowFOp(
+                    value, arith.ConstantOp(dtype, 1 / p).result
+                ).result
             updated = tensor.InsertOp(value, state[0], [state[1]]).result
             return [updated, arith.AddIOp(state[1], step).result]
 
-        return _loops([(arith.AddIOp(i, step).result, _index(rows), step)], state, pair)
+        return _loops(
+            [(arith.AddIOp(i, step).result, _index(rows), step)], state, pair
+        )
 
     return _loops([(first, _index(rows), step)], [output, first], row)[0]
 
