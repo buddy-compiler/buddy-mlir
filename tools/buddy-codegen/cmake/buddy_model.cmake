@@ -499,10 +499,13 @@ function(buddy_add_model)
   # - "prefill_ime": true (docs/K3DeepSeekR1.md): the model library gets the
   #   prefill tiles for the matrix engine of the K3 A100 cores,
   #   k3_kernels_ime.o, and runtime/spacemit/BuddySpacemitTcm.c for the
-  #   SpacemiT TCM they read their activations from.
+  #   SpacemiT TCM they read their activations from;
+  # - "prefill_xsai_ame": true (docs/XSAIAMEQwen3.md): the model library gets
+  #   runtime/xsai/BuddyXsaiAme.c, which stops a process on a CPU without
+  #   the XSAI matrix unit the prefill matmul run on.
   execute_process(
     COMMAND "${Python3_EXECUTABLE}" -c
-            "import json,sys; s=json.load(open(sys.argv[1])); on=lambda k: 'ON' if s.get(k) is True else 'OFF'; print(on('arena') + ';' + str(s.get('variant', '')) + ';' + on('thread_pool') + ';' + on('prefill_ime') + ';' + str(s.get('kernels') or 'k3') + ';' + str(int(s.get('arena_prefault_mb', 0))) + ';' + on('ime'))"
+            "import json,sys; s=json.load(open(sys.argv[1])); on=lambda k: 'ON' if s.get(k) is True else 'OFF'; print(on('arena') + ';' + str(s.get('variant', '')) + ';' + on('thread_pool') + ';' + on('prefill_ime') + ';' + str(s.get('kernels') or 'k3') + ';' + str(int(s.get('arena_prefault_mb', 0))) + ';' + on('ime') + ';' + on('prefill_xsai_ame'))"
             "${MDL_SPEC}"
     OUTPUT_VARIABLE _mdl_spec_fields
     OUTPUT_STRIP_TRAILING_WHITESPACE
@@ -517,6 +520,13 @@ function(buddy_add_model)
   list(GET _mdl_spec_fields 4 MDL_W4_KERNELS)
   list(GET _mdl_spec_fields 5 MDL_ARENA_PREFAULT_MB)
   list(GET _mdl_spec_fields 6 MDL_IME)
+  list(GET _mdl_spec_fields 7 MDL_PREFILL_XSAI_AME)
+  if(MDL_PREFILL_XSAI_AME AND NOT IS_RVV_CROSSCOMPILE AND NOT HAVE_LOCAL_RVV)
+    message(FATAL_ERROR
+      "buddy_add_model (${MDL_NAME}): \"prefill_xsai_ame\" targets the XSAI "
+      "matrix unit (RISC-V); build it with --is-rvv-crosscompile or on a "
+      "RISC-V host.")
+  endif()
   # The A210 kernels target RVV cores with VLEN 128 and Zvfh
   # (docs/A210DeepSeekR1.md): a RISC-V build for another exact VLEN assumes
   # vector lengths the A210 does not have, and without Zvfh the f16 weight
@@ -596,6 +606,13 @@ function(buddy_add_model)
                     MDL_LAYER_PARTITION))
     message(FATAL_ERROR
       "buddy_add_model (${MDL_NAME}): \"arena\" needs MODEL_KIND "
+      "llm_prefill_decode without layer partitioning.")
+  endif()
+  # Only the unpartitioned model library links BuddyXsaiAme.c.
+  if(MDL_PREFILL_XSAI_AME AND
+     (NOT MDL_MODEL_KIND STREQUAL "llm_prefill_decode" OR MDL_LAYER_PARTITION))
+    message(FATAL_ERROR
+      "buddy_add_model (${MDL_NAME}): \"prefill_xsai_ame\" needs MODEL_KIND "
       "llm_prefill_decode without layer partitioning.")
   endif()
   if(MDL_THREAD_POOL AND MDL_LAYER_PARTITION)
@@ -1489,6 +1506,12 @@ function(buddy_add_model)
     # IME convolutions of "ime" (models/yolov8) weights.
     list(APPEND _mdl_runtime_srcs
       "${BUDDY_SOURCE_DIR}/runtime/spacemit/BuddySpacemitTcm.c")
+  endif()
+  if(MDL_PREFILL_XSAI_AME)
+    # Stops the process when the library loads on a CPU without the XSAI
+    # matrix unit, or one of other tile dimensions.
+    list(APPEND _mdl_runtime_srcs
+      "${BUDDY_SOURCE_DIR}/runtime/xsai/BuddyXsaiAme.c")
   endif()
   if(MDL_THREAD_POOL)
     list(APPEND _mdl_runtime_srcs

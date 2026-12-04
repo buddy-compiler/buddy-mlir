@@ -33,6 +33,7 @@ from .onednn_replace import (
     replace_matmul_with_onednn_selective,
 )
 from .pack_decode_weights import pack_decode_matmul_weights
+from .promote_matmul_accumulator import promote_matmul_accumulator
 from .quantization import (
     weight_only_channel_wise,
 )
@@ -51,6 +52,7 @@ __all__ = [
     "gqa_attention_fusion",
     "maxpool2d_simplify",
     "pack_decode_matmul_weights",
+    "promote_matmul_accumulator",
     "replace_matmul_with_buddy_runtime",
     "replace_matmul_with_onednn",
     "replace_matmul_with_onednn_selective",
