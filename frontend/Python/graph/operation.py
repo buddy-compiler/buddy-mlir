@@ -1477,6 +1477,14 @@ class PhiloxRandintOp(Op):
         self._op_type = OpType.ElementwiseType
 
 
+class InterArea2dOp(Op):
+    """Area resampling of an NCHW input."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ReshapeType
+
+
 class PhiloxKeySplitOp(Op):
     """Derive a batch of independent keys using Philox-4x32-10."""
 

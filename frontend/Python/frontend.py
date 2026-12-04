@@ -217,6 +217,7 @@ class DynamoCompiler:
             "_philox_uniform.default": PhiloxUniformOp,
             "_philox_normal.default": PhiloxNormalOp,
             "_philox_randint.default": PhiloxRandintOp,
+            "_upsample_inter_area2d.default": InterArea2dOp,
             "_philox_key_split.default": PhiloxKeySplitOp,
             "neg.default": NegOp,
             "cat.default": CatOp,
