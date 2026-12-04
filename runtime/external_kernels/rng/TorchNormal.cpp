@@ -6,8 +6,7 @@
 #include <cstdint>
 #include <mutex>
 
-template <typename T>
-static void sample(T *out, intptr_t size) {
+template <typename T> static void sample(T *out, intptr_t size) {
   if (!size)
     return;
   auto *gen = at::detail::getDefaultCPUGenerator().get<at::CPUGeneratorImpl>();
