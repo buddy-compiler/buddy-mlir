@@ -382,7 +382,7 @@ function(buddy_add_model)
     MDL                                      # prefix
     ""                                       # flags
     "NAME;SPEC;RUNNER_SRC;RUNNER_PLUGIN_SRC;RUNNER_HDR;MODEL_PLUGIN_SRC;MODEL_PLUGIN_LIBRARY;HF_CONFIG;LOCAL_MODEL;BUILD_DIR;MLIR_DIR;NUM_THREADS;LLC_ATTRS;COMPILE_JOBS;TIERED_KV_CACHE;MODEL_KIND;IMPORT_SCRIPT;LOWER_SCRIPT;MANIFEST_SCRIPT;LOCAL_MODEL_ENV;MODEL_SO_NAME;TEMPLATE_PARTITION_CAPABLE"
-    "EXTRA_SRCS;TIERED_CACHE_SIZES;ASSET_FILES;RUNTIME_LINK_LIBS" # multi-value
+    "EXTRA_SRCS;TIERED_CACHE_SIZES;ASSET_FILES;RUNTIME_LINK_LIBS;KERNEL_SRCS;KERNEL_LIBRARIES;KERNEL_INCLUDE_DIRS" # multi-value
     ${ARGN}
   )
 
@@ -1480,7 +1480,8 @@ function(buddy_add_model)
   endif()
 
   # Runtime support compiled into the model library (spec fields above).
-  set(_mdl_runtime_srcs)
+  set(_mdl_runtime_srcs ${MDL_KERNEL_SRCS})
+  list(APPEND MDL_STAGE3_LIBS ${MDL_KERNEL_LIBRARIES})
   if(MDL_ARENA)
     list(APPEND _mdl_runtime_srcs "${BUDDY_SOURCE_DIR}/runtime/arena/BuddyArena.c")
   endif()
@@ -1508,6 +1509,11 @@ function(buddy_add_model)
       set(_opts ${RISCV_LINK_OPTS})
     endif()
     # "arena_prefault_mb": the arena's pages faulted in at load
+    if(_src IN_LIST MDL_KERNEL_SRCS)
+      foreach(_dir IN LISTS MDL_KERNEL_INCLUDE_DIRS)
+        list(APPEND _opts "-I${_dir}")
+      endforeach()
+    endif()
     if(_name STREQUAL "BuddyArena" AND MDL_ARENA_PREFAULT_MB GREATER 0)
       list(APPEND _opts
         "-DBUDDY_ARENA_DEFAULT_PREFAULT_MB=${MDL_ARENA_PREFAULT_MB}")
