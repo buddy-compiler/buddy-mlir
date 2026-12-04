@@ -1,23 +1,26 @@
 # EmbeddingGemma
 
-Buddy compiles [google/embeddinggemma-300m](https://huggingface.co/google/embeddinggemma-300m)
-into a fixed-shape `.rax` for `buddy-cli`. One forward runs the Gemma3 encoder,
-masked mean pooling, two dense layers, and L2 normalization. It returns one
-768-dimensional embedding per input.
+Buddy compiles `google/embeddinggemma-300m` into a fixed-shape `.rax` for
+`buddy-cli`. The Gemma3 encoder, masked mean pooling, two dense layers, and
+L2 normalization produce one 768-dimensional embedding per input.
 
 ## Build and run
 
-Start with a configured Buddy build with Python packages enabled. Use its Python
-environment with `torch`, `transformers`, and `sentence_transformers`, and a
-local Hugging Face snapshot of the model. See the [Buddy build instructions](../../README.md).
-Run the following commands from the repository root:
+Run the build commands from the repository root with `torch`, `transformers`,
+and `sentence_transformers` in the build's Python environment. Use a local
+model snapshot. To download one, accept the access terms on the
+[Hugging Face model page](https://huggingface.co/google/embeddinggemma-300m).
+
+### Host F32
+
+Use a configured build with Python packages enabled. See the
+[Buddy build instructions](../../README.md).
 
 ```bash
-export EMBEDDINGGEMMA_MODEL_PATH=/path/to/embeddinggemma-300m
 cmake --build build --target python-package-buddy-mlir
 python3 tools/buddy-codegen/build_model.py \
   --spec models/embeddinggemma/specs/f32.json \
-  --build-dir build --local-model "$EMBEDDINGGEMMA_MODEL_PATH"
+  --build-dir build --local-model /path/to/embeddinggemma-300m
 cmake --build build --target buddy-cli
 
 ./build/bin/buddy-cli \
@@ -25,40 +28,27 @@ cmake --build build --target buddy-cli
   --prompt "The quick brown fox jumps over the lazy dog"
 ```
 
-The RAX package includes the runner, compiled model, weights, and tokenizer.
-Use `buddy-cli --model` with the `.rax` package, which supplies the compiled
-shape and weight metadata required by the runner. Inference needs no Python.
-Rebuild older RAX packages to include the weight layout tag.
+### SpacemiT K3
 
-## Configuration
-
-[The default F32 spec](specs/f32.json) compiles batch size 1 and sequence length
-128. Change `batch_size` / `max_seq_len` and rebuild with `--spec` for another
-shape. Use integers with `batch_size >= 1` and `max_seq_len >= 2`. For direct
-CMake builds, select the spec with `BUDDY_EMBEDDINGGEMMA_SPEC` and build
-`embeddinggemma_rax`.
-
-For a compiled batch of size B, pass `--prompt-file` with exactly B input
-lines and `--batch-size B`. Use `--no-stats` for JSON output only.
-
-Both checked-in specs compile the model's OpenMP regions for four threads.
-Update `num_threads` in the spec and rebuild to change this count. CMake uses
-one thread if the field is omitted.
-
-## SpacemiT K3
-
-Use the [cross-compilation setup](../../docs/CrossCompilingRaxFile.md) and the
-standard model target:
+The Make targets build the cross-compilation dependencies and select VLEN
+1024 and Zfh/Zvfh for the K3 model.
 
 ```bash
 make riscv-model-embeddinggemma-k3_fp16_comp3 \
-  RISCV_MODEL_LOCAL="$EMBEDDINGGEMMA_MODEL_PATH"
+  RISCV_MODEL_LOCAL=/path/to/embeddinggemma-300m
 make riscv-cli
 ```
 
-The default outputs are
-`build-riscv/embeddinggemma-k3_fp16_comp3/models/embeddinggemma/embeddinggemma.rax`
-and `build-cross-rv/bin/buddy-cli`. Copy both to the board, then run:
+Copy the default outputs to the board.
+
+- `build-riscv/embeddinggemma-k3_fp16_comp3/models/embeddinggemma/embeddinggemma.rax`
+- `build-cross-rv/bin/buddy-cli`
+
+The default `.rax` embeds the model, weights, tokenizer, runner, and runtime
+libraries. With `BUDDY_RAX_EMBED_PAYLOAD=OFF`, also copy the referenced files
+from the same build and preserve their paths relative to the `.rax`.
+
+On the board, use the assigned A100 cores in the `taskset` mask.
 
 ```bash
 OMP_PROC_BIND=FALSE sh -c \
@@ -67,51 +57,50 @@ OMP_PROC_BIND=FALSE sh -c \
      --model embeddinggemma.rax --prompt "hello world"'
 ```
 
-Adjust the CPU mask to the assigned A100 cores. For direct CMake builds,
-select [the IME spec](specs/k3_fp16_comp3.json), set
-`BUDDY_RISCV_ENABLE_ZFH_ZVFH=ON` and `BUDDY_RISCV_VLEN=1024`.
-IME requires `batch_size * max_seq_len` divisible by 8. An F32 spec may set
-`"target_cpu": "spacemit-a100"` to select A100 LLVM scheduling.
+## Configuration
+
+Both checked-in specs compile batch size 1, sequence length 128, and four
+OpenMP threads. Set `batch_size`, `max_seq_len`, or `num_threads` in the spec
+and rebuild. Batch size and thread count default to 1 when omitted. Use at
+least two tokens for BOS and EOS, within the checkpoint's 2048-token limit.
+The K3 IME spec requires `batch_size * max_seq_len` divisible by 8.
+
+Pass exactly one line per batch row with `--prompt-file`. The optional
+`--batch-size` checks the compiled batch size. A single `--prompt` is used
+for every row. Supply task prefixes explicitly when comparing with HF
+`encode_query` or `encode_document`. Use `--no-stats` to suppress run logs.
+
+For direct CMake builds, set `BUDDY_BUILD_EMBEDDINGGEMMA_MODEL=ON` and
+`BUDDY_EMBEDDINGGEMMA_MODEL_PATH`, select the spec with
+`BUDDY_EMBEDDINGGEMMA_SPEC`, and build `embeddinggemma_rax`. When
+cross-compiling the K3 spec, set `IS_RVV_CROSSCOMPILE=ON`,
+`BUDDY_RISCV_ENABLE_ZFH_ZVFH=ON`, and `BUDDY_RISCV_VLEN=1024`.
 
 ## Implementation
 
-- **IME.** All 168 encoder attention and feed-forward Linear projections use
-  compensated FP16 `high*high + 2^-11 * (low*high + high*low)` with F32
-  accumulation and output. Weights are packed offline. Use the model library and
-  weights from the same build because F32 and IME have different weight layouts.
-- **RVV and lowering.** Use BLIS-style MatMul and RVV attention BatchMatMul,
-  fold transposes, and release temporary buffers after their last use. The
-  default F32 spec uses standard math lowering. The K3 spec adds fused encoder
-  RMSNorm, `linalg-flatten-elementwise`, and vectorized GELU and Softmax using
-  `polynomial-approximate-math=ops=tanh` and `approximate-vector-exp`.
-  Attention QK/PV, pooling, both final dense layers, and final L2 normalization
-  remain F32.
-- **Runner.** Integer-ID BPE looks up symbol pairs while preserving vocabulary
-  IDs and merge order. A read-only `mmap` of `arg0.data` avoids the heap copy.
-  The importer publishes weights atomically. The runner checks the weight
-  layout tag, file size, and the library's compiled shape before inference.
-  The manifest's `params_size` counts the four-byte tag as one extra slot.
-  The spec's `params_size` counts the parameters sent to the compiled model.
+The K3 spec uses compensated FP16 operands for all 168 encoder Linear
+projections, with offline weight packing and F32 accumulation and output.
+It reuses the shared A100 MMA and `kernels_ime` pipeline, with fused F32
+RMSNorm and shared passes for elementwise flattening and vectorized GELU
+and Softmax. Attention QK/PV, pooling, both final dense layers, and L2
+normalization stay F32. The default F32 spec uses standard math lowering.
 
-`embeddinggemma_ime.py` implements the compensated operand split, scaling,
-correction, and packed layout. It reuses the shared A100 MMA and F32 RMSNorm
-emitters and MLIR kernel builders. The shared `kernels_ime` pipeline lowers
-the generated module for A100.
+The runner uses C++ BPE and read-only weight mapping. It checks the weight
+layout, file size, and compiled shape before inference. Inference needs no
+Python.
 
 ## Recorded K3 results
 
-The final comparison covered batches 1, 2, and 4 at 128, 256, and 512 tokens on
-four A100 cores with four threads. Each configuration had three measured runs
-per shape with warm weight pages and a fresh process per run. First-forward
-latency excludes tokenization and model setup. Peak RSS covers the whole
-process.
+The measurements cover batches 1, 2, and 4 at 128, 256, and 512 tokens on four
+A100 cores. Each implementation ran each shape three times in fresh processes
+with four threads and warm weight pages. First forward excludes tokenization
+and setup. Peak RSS covers the whole process.
 
-The optimized RAX (`51b8ba5a`, `fp16_comp3`) was 23.24–38.24× faster on the
-first forward than the F32 RAX baseline (`9c8e15c7`) and 7.11–19.03× faster
-than native HF F32. Peak process RSS fell 71.6–93.5% relative to the RAX
-baseline. All 81 measured runs met the HF F32 accuracy gate of cosine
-similarity > 0.99 and maximum absolute error < 1e-5. The optimized RAX reached
-a maximum absolute error of 5.66e-7 and a minimum cosine similarity of
-0.9999999999976.
-These speedups include a change in precision. Full workload tables and
-profiling are in [PR #1070](https://github.com/buddy-compiler/buddy-mlir/pull/1070).
+The optimized `fp16_comp3` RAX (`51b8ba5a`) ran the first forward 23.24–38.24×
+faster than F32 RAX (`9c8e15c7`) and 7.11–19.03× faster than native HF F32.
+Peak RSS fell 71.6–93.5% relative to F32 RAX. These comparisons include the
+precision change. All 81 measured runs passed the HF F32 accuracy gate
+(cosine similarity > 0.99 and maximum absolute error < 1e-5). The 27
+optimized runs reached a maximum absolute error of `5.66e-7` and a minimum
+cosine similarity of `0.9999999999976`. Full tables and profiling are in
+[PR #1070](https://github.com/buddy-compiler/buddy-mlir/pull/1070).
