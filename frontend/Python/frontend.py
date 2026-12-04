@@ -1314,13 +1314,17 @@ class DynamoCompiler:
                 # memref lowering can materialize a contiguous buffer, e.g.
                 # for a transposed clone or a channels-last resize.
                 output_strides = {}
+                uninitialized = set()
                 for index, node in enumerate(tensor_outputs):
                     schema = getattr(node.target, "_schema", None)
                     if schema is not None and schema.name in (
                         "aten::clone",
+                        "aten::empty_strided",
                         "aten::_upsample_inter_area2d",
                         "aten::_upsample_lanczos2d_aa",
                     ):
+                        if schema.name == "aten::empty_strided":
+                            uninitialized.add(index)
                         output_strides[index] = tuple(
                             int(stride)
                             for stride in node.meta["tensor_meta"].stride
@@ -1346,7 +1350,9 @@ class DynamoCompiler:
                                 stride,
                                 dtype=out.dtype,
                                 device=out.device,
-                            ).copy_(out)
+                            )
+                            if index not in uninitialized:
+                                outs[index].copy_(out)
                     for i, value in non_tensor_outputs.items():
                         outs.insert(i, value)
                     if len(outs) == 1:

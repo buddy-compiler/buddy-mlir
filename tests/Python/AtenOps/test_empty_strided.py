@@ -32,5 +32,5 @@ print(graph._imported_module)
 
 # CHECK: module
 # CHECK: func.func
-# CHECK: tosa.const
+# CHECK: tensor.empty
 # CHECK: return
