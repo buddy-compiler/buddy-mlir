@@ -50,6 +50,7 @@ from .graph.transform import (
     trace_insertion,
 )
 from .grouped_mm import grouped_mm
+from .ops import _cpu_random
 from .ops.func import ops_registry as func_ops_registry
 from .ops.linalg import ops_registry as linalg_ops_registry
 from .ops.math import ops_registry as math_ops_registry
@@ -1273,6 +1274,8 @@ class DynamoCompiler:
                                 gm_node.kwargs, substitute_scalar
                             ),
                         )
+                        if isinstance(buddy_node, RandOp):
+                            buddy_node._native_uniform = return_type == "buddy"
                         buddy_node._torch_op = str(gm_node.target.__name__)
                         buddy_node._torch_out_kwarg_names = (
                             self._extract_tensor_out_kwarg_names(gm_node.target)
@@ -1602,6 +1605,10 @@ class DynamoCompiler:
             enable_pic=platform.machine().startswith("riscv"),
         )
 
+        uses_uniform = any(getattr(node, "_native_uniform", False) for node in graph.body)
+        if uses_uniform:
+            _cpu_random.register(ee)
+
         def exec_buddy_graph(*args):
             """
             Execute a graph using TorchDynamo with the provided input tensors.
@@ -1641,6 +1648,8 @@ class DynamoCompiler:
             output_slot = ctypes.pointer(output_ptr)
 
             ee.invoke(graph._func_name, output_slot, *input_slots)
+            if uses_uniform:
+                _cpu_random.check_errors()
             if read_lapack_status is not None:
                 info = read_lapack_status()
                 if info == -10000:
