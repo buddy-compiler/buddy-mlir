@@ -16,6 +16,6 @@ for dtype in (torch.float32, torch.float64):
         torch.manual_seed(17)
         torch.randn(1)
         for expected in refs:
-            torch.testing.assert_close(native([n], dtype=dtype), expected)
+            torch.testing.assert_close(native([n], dtype=dtype), expected, rtol=0, atol=0)
         assert torch.equal(torch.get_rng_state(), end)
         assert compiler.imported_graphs

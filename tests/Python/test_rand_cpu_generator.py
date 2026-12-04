@@ -7,7 +7,7 @@ def sample(x):
     return x + torch.rand(x.shape, dtype=x.dtype)
 
 for dtype in (torch.float32, torch.float64):
-    x = torch.ones(2, 3, dtype=dtype)
+    x = torch.zeros(2, 3, dtype=dtype)
     compiler = DynamoCompiler(aot_autograd_decomposition=decompositions)
     native = torch.compile(sample, backend=TorchCompileBackend(compiler), fullgraph=True, dynamic=False)
     for seed in (0, 42):
