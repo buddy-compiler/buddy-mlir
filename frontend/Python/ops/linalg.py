@@ -5061,6 +5061,9 @@ def as_strided_op(
     for i in output_shape:
         output_size *= i
 
+    if output_size == 0:
+        return tensor.EmptyOp(output_shape, element_type)
+
     if input_size == output_size:
         # Same size: simple reshape
         shape_ty = ir.Type.parse(f"!tosa.shape<{len(output_shape)}>")
