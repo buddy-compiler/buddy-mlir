@@ -11568,182 +11568,76 @@ def avg_pool2d_backward_op(node: AvgPool2dBackwardOp, symbol_table):
 
 
 def convolution_backward_op(node: ConvolutionBackwardOp, symbol_table):
-    """
-    Import the convolution_backward operation.
-    From buddy graph ir's `ConvolutionBackwardOp` operator to MLIR operations.
-    aten.convolution_backward(grad_output, input, weight, bias_sizes, stride,
-                              padding, dilation, transposed, output_padding,
-                              groups, output_mask) -> (Tensor, Tensor, Tensor)
+    """Accumulate the derivatives of each valid input-weight product."""
+    grad, source, weight = [symbol_table[(str(arg), 0)] for arg in node.args[:3]]
+    stride, padding, dilation, transposed, _, groups, mask = node.args[4:11]
+    xshape, wshape, gshape = [
+        list(ir.RankedTensorType(value.type).shape) for value in (source, weight, grad)
+    ]
+    dtype = ir.RankedTensorType(source.type).element_type
+    zero = arith.ConstantOp(dtype, 0.0).result
+    first, step = _index(0), _index(1)
 
-    Computes gradients for input, weight, and bias.
-    - grad_input: transposed convolution of grad_output with weight
-    - grad_weight: convolution of input with grad_output
-    - grad_bias: sum of grad_output over batch and spatial dimensions
-    """
-    grad_output = symbol_table.get((str(node.args[0]), 0))
-    input_tensor = symbol_table.get((str(node.args[1]), 0))
-    weight = symbol_table.get((str(node.args[2]), 0))
-    bias_sizes = node.args[3]  # Can be None
-    stride = node.args[4]
-    padding = node.args[5]
-    dilation = node.args[6]
-    transposed = node.args[7]
-    output_padding = node.args[8]
-    groups = node.args[9]
-    output_mask = node.args[
-        10
-    ]  # [bool, bool, bool] for grad_input, grad_weight, grad_bias
+    def zeros(shape):
+        return tensor.SplatOp(ir.RankedTensorType.get(shape, dtype), zero, []).result
 
-    grad_shape = list(ir.RankedTensorType(grad_output.type).shape)
-    input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
-    weight_shape = list(ir.RankedTensorType(weight.type).shape)
-    input_dtype = ir.RankedTensorType(input_tensor.type).element_type
+    def bounds(shape):
+        return [(first, _index(n), step) for n in shape]
 
-    N, C_out, out_h, out_w = grad_shape
-    _, C_in, H, W = input_shape
-    K_out, K_in, kH, kW = weight_shape
+    def add_at(dest, pos, value):
+        old = tensor.ExtractOp(dest, pos).result
+        updated = arith.AddFOp(old, value).result
+        return tensor.InsertOp(updated, dest, pos).result
 
-    if isinstance(stride, int):
-        stride_h, stride_w = stride, stride
-    else:
-        stride_h, stride_w = (
-            stride[0],
-            (stride[1] if len(stride) > 1 else stride[0]),
-        )
+    dx, dw, db = (zeros(shape if enabled else [0]) for shape, enabled in
+                  zip((xshape, wshape, [gshape[1]]), mask))
+    if mask[2]:
+        def bias(indices, state):
+            val = tensor.ExtractOp(grad, list(indices)).result
+            return [add_at(state[0], [indices[1]], val)]
+        db, = _loops(bounds(gshape), [db], bias)
 
-    if isinstance(padding, int):
-        pad_h, pad_w = padding, padding
-    else:
-        pad_h, pad_w = (
-            padding[0],
-            (padding[1] if len(padding) > 1 else padding[0]),
-        )
+    if mask[0] or mask[1]:
+        outer_shape, inner_shape = (xshape, gshape) if transposed else (gshape, xshape)
+        rank = len(stride)
+        per_group = outer_shape[1] // groups
 
-    if isinstance(dilation, int):
-        dil_h, dil_w = dilation, dilation
-    else:
-        dil_h, dil_w = (
-            dilation[0],
-            (dilation[1] if len(dilation) > 1 else dilation[0]),
-        )
+        def product(indices, state):
+            n, channel = indices[:2]
+            spatial = indices[2:2+rank]
+            local, *kernel = indices[2+rank:]
+            group = arith.DivUIOp(channel, _index(per_group)).result
+            other = arith.AddIOp(arith.MulIOp(group, _index(wshape[1])).result, local).result
+            pos = []
+            valid = arith.ConstantOp(ir.IntegerType.get_signless(1), 1).result
+            for i, (point, tap) in enumerate(zip(spatial, kernel)):
+                origin = arith.MulIOp(point, _index(stride[i])).result
+                offset = arith.MulIOp(tap, _index(dilation[i])).result
+                coord = arith.SubIOp(arith.AddIOp(origin, offset).result, _index(padding[i])).result
+                inside = arith.CmpIOp(arith.CmpIPredicate.ult, coord, _index(inner_shape[2+i])).result
+                valid = arith.AndIOp(valid, inside).result
+                pos.append(coord)
+            outer = [n, channel, *spatial]
+            inner = [n, other, *pos]
+            xp, gp = (outer, inner) if transposed else (inner, outer)
+            wp = [channel, local, *kernel]
+            branch = scf.IfOp(valid, [v.type for v in state], has_else=True)
+            with ir.InsertionPoint(branch.then_block):
+                gradient = tensor.ExtractOp(grad, gp).result
+                updated = list(state)
+                if mask[0]:
+                    w = tensor.ExtractOp(weight, wp).result
+                    updated[0] = add_at(state[0], xp, arith.MulFOp(w, gradient).result)
+                if mask[1]:
+                    x = tensor.ExtractOp(source, xp).result
+                    updated[1] = add_at(state[1], wp, arith.MulFOp(x, gradient).result)
+                scf.YieldOp(updated)
+            with ir.InsertionPoint(branch.else_block):
+                scf.YieldOp(state)
+            return list(branch.results)
 
-    results = []
-
-    # Compute grad_input using transposed convolution
-    if output_mask[0]:
-        # grad_input = conv_transpose(grad_output, weight)
-        # Convert to NHWC format for TOSA
-        perm_nchw_to_nhwc = [0, 2, 3, 1]
-        perm_attr = _create_permutation_attr(perm_nchw_to_nhwc)
-
-        # Transpose grad_output to NHWC
-        nhwc_grad_shape = [N, out_h, out_w, C_out]
-        nhwc_grad_type = ir.RankedTensorType.get(nhwc_grad_shape, input_dtype)
-        grad_nhwc = tosa.TransposeOp(nhwc_grad_type, grad_output, perm_attr)
-
-        # Transpose weight from OIHW to HWIO (flip for transposed conv)
-        perm_weight = [2, 3, 1, 0]  # OIHW -> HWIO
-        perm_weight_attr = _create_permutation_attr(perm_weight)
-        hwio_weight_shape = [kH, kW, K_in, K_out]
-        hwio_weight_type = ir.RankedTensorType.get(
-            hwio_weight_shape, input_dtype
-        )
-        weight_hwio = tosa.TransposeOp(
-            hwio_weight_type, weight, perm_weight_attr
-        )
-
-        # Use transpose_conv2d for gradient w.r.t. input
-        out_pad = [pad_h, pad_h, pad_w, pad_w]
-        output_nhwc_shape = [N, H, W, C_in]
-        output_nhwc_type = ir.RankedTensorType.get(
-            output_nhwc_shape, input_dtype
-        )
-
-        # Create zero bias
-        zero_bias_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("f", [0.0] * C_in)),
-            type=ir.RankedTensorType.get([C_in], input_dtype),
-        )
-        zero_bias = tosa.ConstOp(zero_bias_attr).result
-
-        out_pad_attr = ir._denseI64ArrayAttr(out_pad, None)
-        stride_attr = ir._denseI64ArrayAttr([stride_h, stride_w], None)
-        out_shape_attr = ir._denseI64ArrayAttr(output_nhwc_shape, None)
-
-        grad_input_nhwc = tosa.TransposeConv2DOp(
-            output_nhwc_type,
-            grad_nhwc.result,
-            weight_hwio.result,
-            zero_bias,
-            out_pad_attr,
-            stride_attr,
-            out_shape_attr,
-        ).result
-
-        # Convert back to NCHW
-        perm_nhwc_to_nchw = [0, 3, 1, 2]
-        perm_attr2 = _create_permutation_attr(perm_nhwc_to_nchw)
-        grad_input_type = ir.RankedTensorType.get(input_shape, input_dtype)
-        grad_input = tosa.TransposeOp(
-            grad_input_type, grad_input_nhwc, perm_attr2
-        )
-        results.append(grad_input.result)
-    else:
-        # Return None/zeros for grad_input
-        zeros_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("f", [0.0])),
-            type=ir.RankedTensorType.get([1], input_dtype),
-        )
-        results.append(tosa.ConstOp(zeros_attr).result)
-
-    # Compute grad_weight
-    if output_mask[1]:
-        # grad_weight = conv(input, grad_output) summed over batch
-        # This is complex in pure TOSA, use a simplified approach
-
-        # Create zeros for grad_weight as placeholder
-        # In practice, this would need linalg.generic or custom implementation
-        grad_weight_shape = weight_shape
-        zeros_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("f", [0.0] * (K_out * K_in * kH * kW))),
-            type=ir.RankedTensorType.get(grad_weight_shape, input_dtype),
-        )
-        grad_weight = tosa.ConstOp(zeros_attr).result
-        results.append(grad_weight)
-    else:
-        zeros_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("f", [0.0])),
-            type=ir.RankedTensorType.get([1], input_dtype),
-        )
-        results.append(tosa.ConstOp(zeros_attr).result)
-
-    # Compute grad_bias
-    if output_mask[2] and bias_sizes is not None:
-        # grad_bias = sum(grad_output, dim=[0, 2, 3])
-        # Sum over batch dimension first
-        axis_0 = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 0)
-        sum_over_batch = tosa.ReduceSumOp(grad_output, axis_0).results[0]
-
-        # Sum over spatial dimensions
-        axis_2 = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 2)
-        sum_over_h = tosa.ReduceSumOp(sum_over_batch, axis_2).results[0]
-
-        axis_2_again = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 2)
-        sum_over_w = tosa.ReduceSumOp(sum_over_h, axis_2_again).results[0]
-
-        # Reshape to (C_out,)
-        grad_bias = tosa.ReshapeOp(
-            sum_over_w, _create_shape_operand([C_out])
-        ).result
-        results.append(grad_bias)
-    else:
-        zeros_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("f", [0.0])),
-            type=ir.RankedTensorType.get([1], input_dtype),
-        )
-        results.append(tosa.ConstOp(zeros_attr).result)
-
-    return tuple(results)
+        dx, dw = _loops(bounds([*outer_shape, *wshape[1:]]), [dx, dw], product)
+    return dx, dw, db
 
 
 def native_group_norm_backward_op(
