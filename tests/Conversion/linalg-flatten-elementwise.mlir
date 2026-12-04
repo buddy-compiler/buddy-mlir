@@ -50,3 +50,26 @@ func.func @flatten(%a: tensor<2x3x4xf32>, %b: tensor<2x3x4xf32>,
   } -> tensor<2x3x4xf32>
   return %result : tensor<2x3x4xf32>
 }
+
+#sparse = #sparse_tensor.encoding<{
+  map = (d0, d1, d2) -> (d0 : compressed, d1 : compressed, d2 : compressed)
+}>
+
+// CHECK-LABEL: func.func @encoded
+// CHECK-NOT: tensor.collapse_shape
+// CHECK: linalg.generic
+// CHECK-SAME: tensor<2x3x4xf32,
+// CHECK-NOT: tensor.expand_shape
+// CHECK: return
+func.func @encoded(%a: tensor<2x3x4xf32, #sparse>,
+                   %b: tensor<2x3x4xf32, #sparse>) -> tensor<2x3x4xf32, #sparse> {
+  %r = linalg.generic {indexing_maps = [#id, #id, #id],
+      iterator_types = ["parallel", "parallel", "parallel"]}
+      ins(%a, %b : tensor<2x3x4xf32, #sparse>, tensor<2x3x4xf32, #sparse>)
+      outs(%a : tensor<2x3x4xf32, #sparse>) {
+  ^bb0(%x: f32, %y: f32, %unused: f32):
+    %v = arith.addf %x, %y : f32
+    linalg.yield %v : f32
+  } -> tensor<2x3x4xf32, #sparse>
+  return %r : tensor<2x3x4xf32, #sparse>
+}

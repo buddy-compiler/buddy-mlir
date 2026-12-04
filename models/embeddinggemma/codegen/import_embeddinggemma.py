@@ -137,7 +137,7 @@ model_path = (
     or os.environ.get("BUDDY_LOCAL_MODEL_PATH")
     or spec.get("hf_model_path", "google/embeddinggemma-300m")
 )
-batch_size, max_seq_len, _ = spec_shape(spec)
+batch_size, max_seq_len, _, params_size = spec_shape(spec)
 os.makedirs(a.output_dir, exist_ok=True)
 
 # ==============================================================================
@@ -241,7 +241,7 @@ with open(os.path.join(a.output_dir, "forward.mlir"), "w") as module_file:
     print(forward_module, file=module_file)
 
 param_count = sum(param.numel() for param in params)
-if param_count != int(spec["params_size"]):
+if param_count != params_size:
     raise ValueError("Exported parameter count differs from the model spec")
 with open(os.path.join(a.output_dir, "arg0.data"), "wb") as weight_file:
     for param in params:

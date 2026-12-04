@@ -644,9 +644,11 @@ def run_pipeline(
                     mode="w+", encoding="utf-8", errors="replace", newline=""
                 )
             )
-            process = subprocess.Popen(
-                cmd, stdin=stdin, stdout=stdout, stderr=stderr
+            process = files.enter_context(
+                subprocess.Popen(cmd, stdin=stdin, stdout=stdout, stderr=stderr)
             )
+            # Stop a live stage before its context manager waits for it.
+            files.callback(process.kill)
             procs.append((process, stderr))
             if stdin is not None:
                 stdin.close()
