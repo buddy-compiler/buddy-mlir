@@ -12881,6 +12881,10 @@ def randperm_op(node: RandpermOp, symbol_table):
     else:
         element_type = ir.IntegerType.get_signless(64)
 
+    if getattr(node, "_native_cpu_rng", False):
+        from ._cpu_random import permutation
+        return permutation(n, element_type)
+
     output_shape = [n]
     output_type = ir.RankedTensorType.get(output_shape, element_type)
 

@@ -1274,8 +1274,8 @@ class DynamoCompiler:
                                 gm_node.kwargs, substitute_scalar
                             ),
                         )
-                        if isinstance(buddy_node, RandOp):
-                            buddy_node._native_uniform = return_type == "buddy"
+                        if isinstance(buddy_node, (RandOp, RandpermOp)):
+                            buddy_node._native_cpu_rng = return_type == "buddy"
                         buddy_node._torch_op = str(gm_node.target.__name__)
                         buddy_node._torch_out_kwarg_names = (
                             self._extract_tensor_out_kwarg_names(gm_node.target)
@@ -1605,8 +1605,8 @@ class DynamoCompiler:
             enable_pic=platform.machine().startswith("riscv"),
         )
 
-        uses_uniform = any(getattr(node, "_native_uniform", False) for node in graph.body)
-        if uses_uniform:
+        uses_cpu_rng = any(getattr(node, "_native_cpu_rng", False) for node in graph.body)
+        if uses_cpu_rng:
             _cpu_random.register(ee)
 
         def exec_buddy_graph(*args):
@@ -1648,7 +1648,7 @@ class DynamoCompiler:
             output_slot = ctypes.pointer(output_ptr)
 
             ee.invoke(graph._func_name, output_slot, *input_slots)
-            if uses_uniform:
+            if uses_cpu_rng:
                 _cpu_random.check_errors()
             if read_lapack_status is not None:
                 info = read_lapack_status()
