@@ -264,6 +264,7 @@ from ..graph import (
     ZerosLikeOp,
     ZerosOp,
 )
+from ._inter_area import upsample_inter_area2d
 from ._lanczos2d import upsample_lanczos2d, upsample_lanczos2d_backward
 from ._philox import (
     philox_key_fold,
@@ -14899,6 +14900,7 @@ ops_registry = {
     "PhiloxUniformOp": philox_uniform,
     "PhiloxNormalOp": philox_normal,
     "PhiloxRandintOp": philox_randint,
+    "InterArea2dOp": upsample_inter_area2d,
     "PhiloxKeySplitOp": philox_key_split,
     "UpsampleLanczos2dOp": upsample_lanczos2d,
     "UpsampleBilinear2dVecOp": upsample_bilinear2d_vec_op,
