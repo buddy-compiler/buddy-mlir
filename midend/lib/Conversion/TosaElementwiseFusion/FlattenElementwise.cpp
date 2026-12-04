@@ -33,8 +33,9 @@ public:
 
   StringRef getArgument() const final { return "linalg-flatten-elementwise"; }
   StringRef getDescription() const final {
-    return "Flatten rank-three pointwise tensor kernels with identity maps, "
-           "including binary kernels and inlined scalar multiplies";
+    return "Flatten rank-three pointwise kernels on unencoded tensors with "
+           "identity maps, including binary kernels and inlined scalar "
+           "multiplies";
   }
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<arith::ArithDialect, linalg::LinalgDialect,
@@ -47,6 +48,11 @@ public:
           op.getNumParallelLoops() != 3 || op.getNumDpsInits() != 1 ||
           !llvm::all_of(op.getIndexingMapsArray(),
                         [](AffineMap map) { return map.isIdentity(); }))
+        return;
+      if (llvm::any_of(op->getOperandTypes(), [](Type type) {
+            auto tensor = dyn_cast<RankedTensorType>(type);
+            return tensor && tensor.getEncoding();
+          }))
         return;
       if (op.getNumDpsInputs() == 2 ||
           (op.getNumDpsInputs() == 1 && op.walk([](arith::MulFOp) {
