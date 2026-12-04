@@ -955,7 +955,6 @@ class DynamoCompiler:
                 params_pos.append(i)
 
         params_flat = [inputs[i] for i in params_pos + buffers_pos]
-        runtime_inputs_flat = [inputs[i] for i in inputs_pos]
 
         if self._verbose:
             if self._verbose_path is None:
@@ -972,6 +971,47 @@ class DynamoCompiler:
 
         def _compiler(_gm: torch.fx.GraphModule, _inputs: list[torch.Tensor]):
             """Compile a FX graph in Aten/Prims IR to MLIR."""
+            # The native memref ABI accepts tensors. Specialize backed symbolic
+            # scalar inputs and let Dynamo invalidate the graph on a new value.
+            from torch.fx.experimental.symbolic_shapes import (
+                free_unbacked_symbols,
+                guard_int,
+            )
+
+            placeholders = [n for n in _gm.graph.nodes if n.op == "placeholder"]
+            scalar_positions = set()
+            specialized = {}
+            for i, (node, value) in enumerate(zip(placeholders, _inputs)):
+                if isinstance(value, torch.SymInt):
+                    scalar_positions.add(i)
+                    if node.users:
+                        specialized[node] = guard_int(value)
+            for node in _gm.graph.nodes:
+                value = node.meta.get("val")
+                if (
+                    node.op == "call_function"
+                    and isinstance(value, torch.SymInt)
+                    and not free_unbacked_symbols(value)
+                ):
+                    specialized[node] = guard_int(value)
+
+            # Keep the AOT graph intact. Its forward may still be executed
+            # when the caller only imports the graph.
+            def substitute_scalar(arg):
+                return specialized.get(arg, arg)
+
+            output = next(
+                node for node in _gm.graph.nodes if node.op == "output"
+            )
+            tensor_outputs = []
+            non_tensor_outputs = {}
+            for i, value in enumerate(output.args[0]):
+                if not isinstance(value, torch.fx.Node):
+                    non_tensor_outputs[i] = value
+                elif value in specialized:
+                    non_tensor_outputs[i] = specialized[value]
+                else:
+                    tensor_outputs.append(value)
             graph = Graph(
                 self._ops_registry,
                 self._func_name,
@@ -981,7 +1021,9 @@ class DynamoCompiler:
                 self._enable_external_calls,
             )
             graph._params_ref = params_flat
-            graph._runtime_inputs_ref = runtime_inputs_flat
+            graph._runtime_inputs_ref = [
+                inputs[i] for i in inputs_pos if i not in scalar_positions
+            ]
             param_nodes = []
             buffers_nodes = []
             input_nodes = []
@@ -992,6 +1034,8 @@ class DynamoCompiler:
             # collect each type of nodes into the corresponding list.
             # ===--------------------------------------------------
             for i, node in enumerate(all_nodes):
+                if node in specialized or i in scalar_positions:
+                    continue
                 if i in params_pos:
                     param_nodes.append(node)
                 elif i in buffers_pos:
@@ -1016,9 +1060,11 @@ class DynamoCompiler:
                     if _is_unsupported_get_attr(gm_node):
                         continue
                     source_meta = extract_source_meta(gm_node)
-                    node_users = []
-                    for user in gm_node.users:
-                        node_users.append(str(user))
+                    node_users = [
+                        str(user)
+                        for user in gm_node.users
+                        if user not in specialized
+                    ]
 
                     if gm_node.op == "call_function":
                         schema = getattr(gm_node.target, "_schema", None)
@@ -1042,7 +1088,10 @@ class DynamoCompiler:
 
                     elif gm_node.op == "output":
                         buddy_node = self._create_node(
-                            gm_node.op, gm_node.name, gm_node.args, node_users
+                            gm_node.op,
+                            gm_node.name,
+                            (tensor_outputs,),
+                            node_users,
                         )
 
                     elif gm_node.target is operator.getitem:
@@ -1156,11 +1205,13 @@ class DynamoCompiler:
                         buddy_node = self._create_node(
                             gm_node_name,
                             gm_node.name,
-                            gm_node.args,
+                            torch.fx.map_arg(gm_node.args, substitute_scalar),
                             node_users,
                             node_shape,
                             node_dtype,
-                            node_kwargs=gm_node.kwargs,
+                            node_kwargs=torch.fx.map_arg(
+                                gm_node.kwargs, substitute_scalar
+                            ),
                         )
                         buddy_node._torch_op = str(gm_node.target.__name__)
                         buddy_node._torch_out_kwarg_names = (
@@ -1193,10 +1244,51 @@ class DynamoCompiler:
             if return_type == "eager":
                 return _gm.forward
             if return_type == "buddy":
-                exec_list = self._dynamo_run_for_graph(graph)
+                exec_list = (
+                    self._dynamo_run_for_graph(graph)
+                    if tensor_outputs
+                    else None
+                )
+
+                # These ATen ops promise a particular output layout. The
+                # memref lowering can materialize a contiguous buffer, e.g.
+                # for a transposed clone or a channels-last resize.
+                output_strides = {}
+                for index, node in enumerate(tensor_outputs):
+                    schema = getattr(node.target, "_schema", None)
+                    if schema is not None and schema.name in (
+                        "aten::clone",
+                        "aten::_upsample_inter_area2d",
+                        "aten::_upsample_lanczos2d_aa",
+                    ):
+                        output_strides[index] = tuple(
+                            int(stride)
+                            for stride in node.meta["tensor_meta"].stride
+                        )
 
                 def _exec(*args):
-                    outs = exec_list(*args)
+                    outs = (
+                        exec_list(
+                            *(
+                                arg
+                                for i, arg in enumerate(args)
+                                if i not in scalar_positions
+                            )
+                        )
+                        if exec_list is not None
+                        else []
+                    )
+                    for index, stride in output_strides.items():
+                        out = outs[index]
+                        if out.stride() != stride:
+                            outs[index] = torch.empty_strided(
+                                out.shape,
+                                stride,
+                                dtype=out.dtype,
+                                device=out.device,
+                            ).copy_(out)
+                    for i, value in non_tensor_outputs.items():
+                        outs.insert(i, value)
                     if len(outs) == 1:
                         return outs[0]
                     return tuple(outs)
