@@ -173,7 +173,6 @@ class DynamoCompiler:
             "bmm.default": BatchMatmulOp,
             "triangular_solve.default": TriangularSolveOp,
             "linalg_solve_triangular.default": LinalgSolveTriangularOp,
-            "cholesky.default": CholeskyOp,
             "linalg_cholesky_ex.default": LinalgCholeskyExOp,
             "cholesky_solve.default": CholeskySolveOp,
             "cholesky_inverse.default": CholeskyInverseOp,
@@ -292,8 +291,6 @@ class DynamoCompiler:
             "gcd_.default": GcdOp,
             "kthvalue.default": KthValueOp,
             "kthvalue.values": KthValueOp,
-            "kthvalue.dimname": KthValueOp,
-            "kthvalue.dimname_out": KthValueOp,
             "_unsafe_index.Tensor": UnsafeIndexOp,
             "eq.Scalar": EqualOp,
             "copy.default": CopyOp,
@@ -436,8 +433,6 @@ class DynamoCompiler:
             "digamma.default": DigammaOp,
             "logcumsumexp.default": LogCumsumExpOp,
             "logcumsumexp.out": LogCumsumExpOp,
-            "logcumsumexp.dimname": LogCumsumExpOp,
-            "logcumsumexp.dimname_out": LogCumsumExpOp,
             "frexp.Tensor": FrexpOp,
             "frexp.Tensor_out": FrexpOp,
             "histc.default": HistcOp,
@@ -451,19 +446,13 @@ class DynamoCompiler:
             "median.default": MedianOp,
             "median.dim": MedianOp,
             "median.dim_values": MedianOp,
-            "median.names_dim": MedianOp,
-            "median.names_dim_values": MedianOp,
             "median.out": MedianOp,
             "nanmedian.default": NanMedianOp,
             "nanmedian.dim": NanMedianOp,
             "nanmedian.dim_values": NanMedianOp,
-            "nanmedian.names_dim": NanMedianOp,
-            "nanmedian.names_dim_values": NanMedianOp,
             "nanmedian.out": NanMedianOp,
             "mode.default": ModeOp,
             "mode.values": ModeOp,
-            "mode.dimname": ModeOp,
-            "mode.dimname_out": ModeOp,
             "new_empty_strided.default": NewEmptyStridedOp,
             "nonzero_static.default": NonzeroStaticOp,
             "min.other": MinimumOp,
@@ -687,6 +676,21 @@ class DynamoCompiler:
             "polar.default": PolarOp,
             "polar.out": PolarOp,
         }
+
+        # Named dimensions and cholesky were removed after PyTorch 2.10.
+        # Keep the corresponding import paths while their schemas exist.
+        for packet, overloads, op_class in (
+            ("cholesky", ("default",), CholeskyOp),
+            ("kthvalue", ("dimname", "dimname_out"), KthValueOp),
+            ("logcumsumexp", ("dimname", "dimname_out"), LogCumsumExpOp),
+            ("median", ("names_dim", "names_dim_values"), MedianOp),
+            ("nanmedian", ("names_dim", "names_dim_values"), NanMedianOp),
+            ("mode", ("dimname", "dimname_out"), ModeOp),
+        ):
+            op = getattr(torch.ops.aten, packet, None)
+            for overload in overloads:
+                if hasattr(op, overload):
+                    self._ops_map[f"{packet}.{overload}"] = op_class
 
     @property
     def imported_graphs(self):
