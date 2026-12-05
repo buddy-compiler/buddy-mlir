@@ -15,7 +15,7 @@ if [ "$arch" = "riscv64" ]; then
     -DBUDDY_ENABLE_PNG=ON
 
   ccache -z
-  ninja -C build \
+  cmake --build build --target \
     buddy-qwen3-0.6b-run
   ccache -s
 else
@@ -37,7 +37,7 @@ else
     -DDEEPSEEKR1_TEST_VARIANT=w4a16
 
   ccache -z
-  ninja -C build \
+  cmake --build build --target \
     buddy-deepseek-r1-w4a16-run \
     buddy-qwen3-0.6b-run \
     transformer-runner \
@@ -52,7 +52,7 @@ fi
 
 if [ "$arch" = "x64" ]; then
   cmake -S . -B build -DBUDDY_WHISPER_EXAMPLES=ON
-  ninja -C build buddy-whisper-run
+  cmake --build build --target buddy-whisper-run
 fi
 
 ctest --test-dir "$PWD/build" \

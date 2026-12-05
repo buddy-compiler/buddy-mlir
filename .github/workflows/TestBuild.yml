@@ -1,6 +1,17 @@
 name: test build process
 
 on:
+  workflow_call:
+    inputs:
+      fallback_sha:
+        type: string
+        required: true
+      pool:
+        type: string
+        default: self-hosted
+      source_key:
+        type: string
+        required: false
   push:
     branches: [ main ]
   pull_request:
@@ -20,17 +31,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, arm64, riscv64]
+        arch: [x64, riscv64]
         python: ["3.12"]
         include:
           - arch: x64
             os: linux
             experimental: false
-            llvm_src: "$HOME/actions-runner/workspace/llvm-project"
-            llvm_build_root: "$HOME/actions-runner/workspace/llvm-cache"
-          - arch: arm64
-            os: macos
-            experimental: true
             llvm_src: "$HOME/actions-runner/workspace/llvm-project"
             llvm_build_root: "$HOME/actions-runner/workspace/llvm-cache"
           - arch: riscv64
@@ -43,7 +49,8 @@ jobs:
       - self-hosted
       - ${{ matrix.arch }}
 
-    steps:
+    if: ${{ !inputs.fallback_sha }}
+    steps: &build-steps
       - name: Print target
         run: |
           echo "Building on ${{ matrix.arch }}"
@@ -56,6 +63,11 @@ jobs:
         with:
           submodules: 'false'
           fetch-depth: 300
+          ref: ${{ inputs.fallback_sha || github.sha }}
+
+      - name: Prepare native macOS build environment
+        if: ${{ matrix.arch == 'arm64' }}
+        run: bash .github/scripts/prepare_macos_build.sh
 
       - name: Checkout LLVM submodule
         uses: ./.github/actions/checkout_llvm
@@ -72,7 +84,6 @@ jobs:
           cache-dependency-glob: requirements.txt
 
       - name: Build buddy-mlir
-        continue-on-error: ${{ matrix.arch == 'arm64' }}
         uses: ./.github/actions/ci-common
         with:
           arch: ${{ matrix.arch }}
@@ -80,7 +91,6 @@ jobs:
           llvm-build-root: ${{ matrix.llvm_build_root }}
 
       - name: Run check-buddy
-        continue-on-error: ${{ matrix.arch == 'arm64' }}
         run: |
           # Newest first: the latest torch releases break most often, so fail
           # fast before spending time on the older, stable ones.
@@ -128,8 +138,77 @@ jobs:
             # 57s on x64 and 587-707s on riscv64, check-tests 34s and 150-190s,
             # and the BuddyJIT case is a single test out of those 239.
             if [ "${torch_version}" = "${torch_versions[0]}" ]; then
-              ninja -C build check-buddy
+              cmake --build build --target check-buddy
             else
-              ninja -C build check-tests check-buddy-examples-buddyjit
+              cmake --build build --target check-tests check-buddy-examples-buddyjit
             fi
           done
+
+  macos-hosted:
+    # External fork PRs run directly on GitHub's Mac; trusted runs dispatch pool=hosted.
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name != github.repository) ||
+      (github.event_name == 'workflow_dispatch' && inputs.fallback_sha != '' &&
+       inputs.pool == 'hosted')
+    name: Build (macos-arm64-py${{ matrix.python }}, GitHub hosted)
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    continue-on-error: ${{ github.event_name == 'pull_request' }}
+    concurrency:
+      group: macos-hosted-build-${{ inputs.source_key || github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            os: macos
+            python: "3.12"
+            experimental: true
+            llvm_src: "$RUNNER_TEMP/buddy-llvm-src"
+            llvm_build_root: "$RUNNER_TEMP/buddy-llvm-build"
+    runs-on: macos-26
+    steps: *build-steps
+
+  macos-fallback:
+    # External fork PRs cannot enter this Actions-write controller.
+    if: >-
+      ${{ !inputs.fallback_sha &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) }}
+    uses: ./.github/workflows/macos-attempts.yml
+    permissions:
+      actions: write
+      contents: read
+    with:
+      task: build
+      experimental: true
+
+  macos-worker:
+    name: Self-hosted macOS ARM64 fallback
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' && inputs.fallback_sha != '' &&
+          inputs.pool == 'self-hosted' }}
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    concurrency:
+      group: macos-worker-build-${{ inputs.source_key || github.ref }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            os: macos
+            python: "3.12"
+            experimental: true
+            llvm_src: "$HOME/actions-runner/workspace/llvm-project"
+            llvm_build_root: "$HOME/actions-runner/workspace/llvm-cache"
+    runs-on: [self-hosted, arm64]
+    steps: *build-steps
+
+permissions:
+  contents: read
