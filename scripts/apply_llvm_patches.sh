@@ -14,12 +14,16 @@ fi
 if [[ ! -d "${PATCH_DIR}" ]]; then
   exit 0
 fi
+PATCH_DIR="$(cd "${PATCH_DIR}" && pwd -P)"
 
 shopt -s nullglob
-patches=("${PATCH_DIR}"/*.patch)
+patches=()
+for patch in "${PATCH_DIR}"/*.patch; do
+  patches+=("${patch}")
+done
 shopt -u nullglob
 
-if (( ${#patches[@]} == 0 )); then
+if [[ -z "${patches[0]+x}" ]]; then
   exit 0
 fi
 

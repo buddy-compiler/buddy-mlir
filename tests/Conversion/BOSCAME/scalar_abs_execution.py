@@ -82,6 +82,13 @@ def run(command):
     return result.stdout
 
 
+def clang_sysroot_args():
+    if sys.platform != "darwin":
+        return []
+    sdk = os.environ.get("SDKROOT") or run(["xcrun", "--show-sdk-path"]).strip()
+    return ["-isysroot", sdk] if sdk else []
+
+
 source = WORK / "abs.mlir"
 lowered = WORK / "abs.llvm.mlir"
 ll = WORK / "abs.ll"
@@ -103,7 +110,18 @@ assembly = run(
 assert "fabs" not in assembly, assembly
 assert "call" not in assembly, assembly
 library = WORK / "abs.so"
-run([tool("clang"), ll, "-O2", "-shared", "-fPIC", "-o", library])
+run(
+    [
+        tool("clang"),
+        *clang_sysroot_args(),
+        ll,
+        "-O2",
+        "-shared",
+        "-fPIC",
+        "-o",
+        library,
+    ]
+)
 native = ctypes.CDLL(str(library.resolve()))
 native.abs_bits.argtypes = [ctypes.c_uint32]
 native.abs_bits.restype = ctypes.c_uint32

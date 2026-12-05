@@ -17,7 +17,8 @@ CMAKE = os.path.join(
     os.environ["BUDDY_SRC_ROOT"], "tools", "buddy-codegen", "cmake"
 )
 
-libs = sorted(glob.glob(os.path.join(LIB_DIR, "libmlir*.so*")))
+pattern = "libmlir*.dylib*" if sys.platform == "darwin" else "libmlir*.so*"
+libs = sorted(glob.glob(os.path.join(LIB_DIR, pattern)))
 script = os.path.join(tempfile.mkdtemp(), "order.cmake")
 with open(script, "w") as f:
     f.write(
@@ -36,6 +37,22 @@ print(" ".join(names))
 
 
 def needed(lib):
+    if sys.platform == "darwin":
+        out = subprocess.run(
+            ["otool", "-L", lib], capture_output=True, text=True, check=True
+        ).stdout
+        self_name = os.path.basename(lib)
+        deps = []
+        for line in out.splitlines()[1:]:
+            line = line.strip()
+            if " (" in line:
+                name = os.path.basename(line.split(" (", 1)[0])
+                candidate = os.path.join(os.path.dirname(lib), name)
+                if os.path.exists(candidate):
+                    name = os.path.basename(os.path.realpath(candidate))
+                if name != self_name:
+                    deps.append(name)
+        return deps
     dynamic = subprocess.run(
         ["readelf", "-d", lib], capture_output=True, text=True, check=True
     ).stdout

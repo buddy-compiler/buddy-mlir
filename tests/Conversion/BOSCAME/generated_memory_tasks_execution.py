@@ -60,6 +60,13 @@ def run(command):
     return result.stdout
 
 
+def clang_sysroot_args():
+    if sys.platform != "darwin":
+        return []
+    sdk = os.environ.get("SDKROOT") or run(["xcrun", "--show-sdk-path"]).strip()
+    return ["-isysroot", sdk] if sdk else []
+
+
 def task(body, kind):
     return (
         "scf.execute_region {\n"
@@ -243,7 +250,19 @@ void bosc_ame_private_ddr_release(uint64_t p, uint64_t n) {
 }
 """)
 library = WORK / "memory.so"
-run([tool("clang"), ll, runtime, "-O2", "-shared", "-fPIC", "-o", library])
+run(
+    [
+        tool("clang"),
+        *clang_sysroot_args(),
+        ll,
+        runtime,
+        "-O2",
+        "-shared",
+        "-fPIC",
+        "-o",
+        library,
+    ]
+)
 native_library = ctypes.CDLL(str(library.resolve()))
 
 

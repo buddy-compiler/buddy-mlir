@@ -20,8 +20,30 @@ runs:
       run: |
         set -euo pipefail
 
+        patch_script="$GITHUB_WORKSPACE/scripts/apply_llvm_patches.sh"
+        if [ ! -f "$patch_script" ]; then
+          echo "::error::LLVM patch application script not found: $patch_script"
+          exit 1
+        fi
+        patch_dir="${LLVM_PATCH_DIR:-$GITHUB_WORKSPACE/patches/llvm}"
+        hash_inputs=("$patch_script")
+        if [ -d "$patch_dir" ]; then
+          patch_dir="$(cd "$patch_dir" && pwd -P)"
+          shopt -s nullglob
+          for patch_file in "$patch_dir"/*.patch; do
+            hash_inputs+=("$patch_file")
+          done
+          shopt -u nullglob
+        fi
+        # Match the application script's patch selection and order. The script
+        # itself supplies a baseline even when there are no patch files.
+        llvm_patch_key="$(
+          git hash-object --no-filters -- "${hash_inputs[@]}" |
+            git hash-object --stdin
+        )"
+
         py_tag="$(python -c 'import sys; print(f"py{sys.version_info.major}{sys.version_info.minor}")')"
-        llvm_build_dir="${{ inputs.llvm-build-root }}/${{ inputs.arch }}/llvm/${py_tag}/$(git -C "${{ inputs.llvm-src }}" rev-parse HEAD)"
+        llvm_build_dir="${{ inputs.llvm-build-root }}/${{ inputs.arch }}/llvm/${py_tag}/$(git -C "${{ inputs.llvm-src }}" rev-parse HEAD)-${llvm_patch_key}"
 
         echo "LLVM_BUILD_DIR=${llvm_build_dir}" >> "$GITHUB_ENV"
         if [ -f "${llvm_build_dir}/.ci-llvm-ready" ]; then
@@ -46,6 +68,14 @@ runs:
       if: ${{ inputs.arch == 'arm64' }}
       shell: bash
       run: |
+        # Check the real OS; overriding deployment tags cannot make newer
+        # native wheels run on an unsupported macOS release.
+        macos_version="$(sw_vers -productVersion)"
+        if (( ${macos_version%%.*} < 14 )); then
+          echo "::error::macOS ARM64 CI requires macOS 14 or newer (found ${macos_version})."
+          exit 1
+        fi
+
         export PATH="/opt/homebrew/opt/ccache/libexec:$PATH"
         echo "CCACHE_DIR=$HOME/.ccache" >> $GITHUB_ENV
         echo "/opt/homebrew/opt/ccache/libexec" >> "$GITHUB_PATH"
@@ -78,7 +108,8 @@ runs:
       run: |
         mkdir -p "$LLVM_BUILD_DIR"
 
-        RUNTIMES_CMAKE_ARGS=()
+        LLVM_RUNTIMES="openmp"
+        EXTRA_LLVM_CMAKE_ARGS=()
         RUNTIMES_CMAKE_ARGS_VALUE=""
         if [ "${{ inputs.arch }}" = "riscv64" ]; then
           GCC_INSTALL_DIR="$(dirname "$(g++ -print-libgcc-file-name)")"
@@ -88,17 +119,53 @@ runs:
           RUNTIMES_CMAKE_ARGS_VALUE="${RUNTIMES_CMAKE_ARGS_VALUE};-DCMAKE_HAVE_LIBC_PTHREAD=TRUE"
           RUNTIMES_CMAKE_ARGS_VALUE="${RUNTIMES_CMAKE_ARGS_VALUE};-DCMAKE_USE_PTHREADS_INIT=TRUE"
           RUNTIMES_CMAKE_ARGS_VALUE="${RUNTIMES_CMAKE_ARGS_VALUE};-DCMAKE_THREAD_LIBS_INIT="
+        elif [ "${{ inputs.arch }}" = "arm64" ]; then
+          # Darwin links libomp.dylib with the just-built Clang, which requires
+          # compiler-rt builtins (libclang_rt.osx.a) for complex division helpers
+          # (___divdc3/___divsc3). Disable non-builtin components and non-macOS slices.
+          LLVM_RUNTIMES="compiler-rt;openmp"
+          EXTRA_LLVM_CMAKE_ARGS+=(
+            -DCOMPILER_RT_ENABLE_IOS=OFF
+            -DCOMPILER_RT_ENABLE_WATCHOS=OFF
+            -DCOMPILER_RT_ENABLE_TVOS=OFF
+            -DCOMPILER_RT_ENABLE_XROS=OFF
+            -DCOMPILER_RT_ENABLE_MACCATALYST=OFF
+            -DDARWIN_osx_BUILTIN_ARCHS=arm64
+            -DDARWIN_osx_ARCHS=arm64
+            -DCOMPILER_RT_BUILD_SANITIZERS=OFF
+            -DCOMPILER_RT_BUILD_XRAY=OFF
+            -DCOMPILER_RT_BUILD_LIBFUZZER=OFF
+            -DCOMPILER_RT_BUILD_PROFILE=OFF
+            -DCOMPILER_RT_BUILD_CTX_PROFILE=OFF
+            -DCOMPILER_RT_BUILD_MEMPROF=OFF
+            -DCOMPILER_RT_BUILD_COPYPROF=OFF
+            -DCOMPILER_RT_BUILD_ORC=OFF
+            -DCOMPILER_RT_BUILD_GWP_ASAN=OFF
+          )
         fi
         if [ -n "${RUNTIMES_CMAKE_ARGS_VALUE}" ]; then
-          RUNTIMES_CMAKE_ARGS=(-DRUNTIMES_CMAKE_ARGS="${RUNTIMES_CMAKE_ARGS_VALUE}")
+          EXTRA_LLVM_CMAKE_ARGS+=(-DRUNTIMES_CMAKE_ARGS="${RUNTIMES_CMAKE_ARGS_VALUE}")
+        fi
+
+        LLVM_BUILD_TARGETS=(check-clang check-mlir check-openmp)
+        if [[ "${RUNNER_OS:-}" == macOS && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+          # Limit link concurrency to fit 7 GB RAM and build only the LLVM/MLIR/Clang
+          # toolchain, runtimes, and lit utilities needed by Buddy on ephemeral SSDs.
+          EXTRA_LLVM_CMAKE_ARGS+=(
+            -DLLVM_PARALLEL_LINK_JOBS=1
+            -DLLVM_INCLUDE_BENCHMARKS=OFF
+            -DLLVM_INCLUDE_EXAMPLES=OFF
+            -DOPENMP_ENABLE_LIBOMPTARGET=OFF
+          )
+          LLVM_BUILD_TARGETS=(all FileCheck count not)
         fi
 
         cmake -G Ninja -S "${{ inputs.llvm-src }}/llvm" -B "$LLVM_BUILD_DIR" \
           -DCMAKE_C_COMPILER_LAUNCHER=ccache \
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-          "${RUNTIMES_CMAKE_ARGS[@]}" \
+          ${EXTRA_LLVM_CMAKE_ARGS[@]+"${EXTRA_LLVM_CMAKE_ARGS[@]}"} \
           -DLLVM_ENABLE_PROJECTS="mlir;clang" \
-          -DLLVM_ENABLE_RUNTIMES="openmp" \
+          -DLLVM_ENABLE_RUNTIMES="${LLVM_RUNTIMES}" \
           -DLLVM_TARGETS_TO_BUILD="host;RISCV" \
           -DLLVM_ENABLE_ASSERTIONS=ON \
           -DCMAKE_BUILD_TYPE=RELEASE \
@@ -107,7 +174,7 @@ runs:
           -DPython_EXECUTABLE="$(which python)"
 
         ccache -z
-        ninja -C "$LLVM_BUILD_DIR" check-clang check-mlir check-openmp
+        cmake --build "$LLVM_BUILD_DIR" --target "${LLVM_BUILD_TARGETS[@]}"
         ccache -s
         printf 'ready\n' > "$LLVM_BUILD_DIR/.ci-llvm-ready"
 
@@ -130,9 +197,15 @@ runs:
         git submodule status || true
         rm -rf build
 
+        BUDDY_EXTRA_CMAKE_ARGS=()
+        if [[ "${RUNNER_OS:-}" == macOS && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+          BUDDY_EXTRA_CMAKE_ARGS+=(-DLLVM_PARALLEL_LINK_JOBS=1)
+        fi
+
         cmake -G Ninja -S . -B build \
           -DCMAKE_C_COMPILER_LAUNCHER=ccache \
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+          ${BUDDY_EXTRA_CMAKE_ARGS[@]+"${BUDDY_EXTRA_CMAKE_ARGS[@]}"} \
           -DMLIR_DIR=$LLVM_BUILD_DIR/lib/cmake/mlir \
           -DLLVM_DIR=$LLVM_BUILD_DIR/lib/cmake/llvm \
           -DLLVM_ENABLE_ASSERTIONS=ON \
@@ -144,5 +217,5 @@ runs:
           -DPython_EXECUTABLE="$(which python)"
 
         ccache -z
-        ninja -C build
+        cmake --build build
         ccache -s

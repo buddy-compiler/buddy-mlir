@@ -8,6 +8,9 @@
 // RUN:     -shared-libs=%mlir_runner_utils_dir/libmlir_runner_utils%shlibext \
 // RUN:     -shared-libs=%mlir_runner_utils_dir/libmlir_c_runner_utils%shlibext \
 // RUN: | FileCheck %s
+// Out-of-bounds maskedload reads past @gv1 assuming adjacent @gv2 layout,
+// which does not hold on Darwin Mach-O sections.
+// UNSUPPORTED: system-darwin
 
 memref.global "private" @gv0 : memref<8xi32> = dense<[0, 1, 2, 3, 4, 5, 6, 7]>
 
