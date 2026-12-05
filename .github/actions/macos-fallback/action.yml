@@ -1,0 +1,76 @@
+name: Monitor a macOS ARM64 attempt
+description: Dispatch one Mac worker, bound its queue time, and report its result.
+inputs:
+  task:
+    description: The native, build, or examples task to run.
+    required: true
+  pool:
+    description: The hosted or self-hosted runner pool.
+    required: true
+  token:
+    description: A repository token with Actions write access.
+    required: true
+  queue-timeout-seconds:
+    description: Maximum time the Mac worker may wait for a runner.
+    default: '600'
+outputs:
+  child-run-id:
+    description: The workflow run containing this attempt.
+    value: ${{ steps.dispatch.outputs.run_id }}
+  fallback:
+    description: Whether the hosted attempt was unallocated and should fall back to self-hosted.
+    value: ${{ steps.monitor.outputs.fallback }}
+runs:
+  using: composite
+  steps:
+    - name: Dispatch the Mac task
+      id: dispatch
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        FALLBACK_TASK: ${{ inputs.task }}
+        WORKFLOW_REF: ${{ github.head_ref && format('refs/heads/{0}', github.head_ref) || github.ref }}
+        POOL: ${{ inputs.pool }}
+        SOURCE_KEY: ${{ github.event.pull_request.number || github.ref }}
+      run: |
+        set -euo pipefail
+        run_id="$(gh api --method POST \
+          -H 'X-GitHub-Api-Version: 2026-03-10' \
+          "repos/$GITHUB_REPOSITORY/actions/workflows/test-example.yml/dispatches" \
+          -f ref="$WORKFLOW_REF" -f "inputs[fallback_task]=$FALLBACK_TASK" \
+          -f "inputs[fallback_sha]=$GITHUB_SHA" -f "inputs[pool]=$POOL" \
+          -f "inputs[source_key]=$SOURCE_KEY" \
+          --jq '.workflow_run_id')"
+        if [[ ! "$run_id" =~ ^[1-9][0-9]*$ || "$run_id" == "$GITHUB_RUN_ID" ]]; then
+          echo "::error::Dispatch did not return a separate workflow run ID."
+          exit 1
+        fi
+        echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+        echo "$POOL run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id" | tee -a "$GITHUB_STEP_SUMMARY"
+
+    - name: Wait for the Mac result
+      id: monitor
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        CHILD_RUN_ID: ${{ steps.dispatch.outputs.run_id }}
+        QUEUE_TIMEOUT: ${{ inputs.queue-timeout-seconds }}
+        POOL: ${{ inputs.pool }}
+      run: |
+        python3 "$GITHUB_ACTION_PATH/../../scripts/wait_macos_fallback.py" \
+          --run-id "$CHILD_RUN_ID" --queue-timeout-seconds "$QUEUE_TIMEOUT" --pool "$POOL"
+
+    - name: Clean up an unfinished child
+      if: ${{ (cancelled() || failure()) && steps.dispatch.outputs.run_id != '' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        CHILD_RUN_ID: ${{ steps.dispatch.outputs.run_id }}
+      run: |
+        set -euo pipefail
+        child="repos/$GITHUB_REPOSITORY/actions/runs/$CHILD_RUN_ID"
+        if [[ "$(gh api "$child" --jq .status)" != completed ]]; then
+          if ! gh api --method POST "$child/cancel"; then
+            [[ "$(gh api "$child" --jq .status)" == completed ]]
+          fi
+        fi
