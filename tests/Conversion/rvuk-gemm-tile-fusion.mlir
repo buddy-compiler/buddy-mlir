@@ -1,9 +1,18 @@
 // RUN: buddy-opt %s --fuse-rvuk-gemm-destination=allow-fp-contract=true --canonicalize | FileCheck %s
+// RUN: buddy-opt %s --fuse-rvuk-gemm-destination=allow-fp-contract=true --canonicalize --one-shot-bufferize --buffer-deallocation-pipeline | FileCheck %s --check-prefix=DEALLOC
 
 // CHECK-LABEL: func.func @matched
 // CHECK: rvuk.gemm
 // CHECK-NOT: linalg.matmul
 // CHECK: arith.addf
+// DEALLOC-LABEL: func.func @matched(
+// DEALLOC: %[[TMP:.*]] = memref.alloc({{.*}}) : memref<?x4xf32>
+// DEALLOC: rvuk.gemm {{.*}}, %[[TMP]]
+// DEALLOC: %[[VALUE:.*]] = memref.load %[[TMP]][
+// DEALLOC: %[[SUM:.*]] = arith.addf %[[VALUE]],
+// DEALLOC: memref.store %[[SUM]],
+// DEALLOC: memref.dealloc %[[TMP]] :
+// DEALLOC-NEXT: return
 func.func @matched(%a: memref<8x5xf32>, %b: memref<5x4xf32>, %d: memref<8x4xf32>, %rows: index, %other: index) {
   %z = arith.constant 0.0 : f32
   %a_view = memref.subview %a[0,0][%rows,5][1,1] : memref<8x5xf32> to memref<?x5xf32, strided<[5,1]>>

@@ -1,4 +1,23 @@
-// SPDX-License-Identifier: Apache-2.0
+//===- GemmFusion.cpp - Fuse RVUK GEMM with its destination store ---------===//
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+//===----------------------------------------------------------------------===//
+//
+// Fuses tensor matmul with its destination store or final FP16 conversion.
+//
+//===----------------------------------------------------------------------===//
+
 #include "RVUK/RVUK.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
@@ -240,7 +259,10 @@ struct Fuse : PassWrapper<Fuse, OperationPass<ModuleOp>> {
   Option<bool> allowContract{*this, "allow-fp-contract", llvm::cl::init(false)};
   StringRef getArgument() const final { return "fuse-rvuk-gemm-destination"; }
   StringRef getDescription() const final {
-    return "Fuse zero-padded tensor matmul and its output store";
+    return "Fuse zero-padded tensor matmul and its output store. Non-dense "
+           "layouts or stored padding require a temporary memref.alloc. Run "
+           "--buffer-deallocation-pipeline or equivalent deallocation after "
+           "bufferization to free this temporary.";
   }
   void getDependentDialects(DialectRegistry &r) const final {
     r.insert<RVUKDialect, scf::SCFDialect>();
