@@ -47,6 +47,7 @@
 #include "DAP/DAPOps.h"
 #include "DIP/DIPDialect.h"
 #include "DIP/DIPOps.h"
+#include "RVUK/RVUK.h"
 #include "Tile/TileDialect.h"
 #include "Tile/TileOps.h"
 #include "Trace/TraceDialect.h"
@@ -172,6 +173,7 @@ void registerBOSCAMEPlanEmissionPasses();
 int main(int argc, char **argv) {
   // Register all MLIR passes.
   mlir::registerAllPasses();
+  buddy::rvuk::registerGemmPasses();
   mlir::buddy::registerPointwiseConvToGemmPass();
   // Register Vectorization of Convolution.
   mlir::buddy::registerConvVectorizationPass();
@@ -285,6 +287,7 @@ int main(int argc, char **argv) {
                   buddy::ame::AMEDialect,
                   buddy::tile::TileDialect,
                   buddy::trace::BuddyTraceDialect,
+                  buddy::rvuk::RVUKDialect,
                   buddy::ime::IMEDialect,
                   buddy::xsaiame::XSAIAMEDialect>();
   // clang-format on

@@ -33,6 +33,7 @@ target_link_libraries(buddy-opt
   LowerDAPPass
   BuddyTile
   BuddyTrace
+  BuddyRVUK
   LowerLinalgToTilePass
   ${BuddyOptExtraLibs}
   ExtendDAPPass
