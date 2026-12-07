@@ -30,6 +30,7 @@
 # ===----------------------------------------------------------------------===//
 
 import argparse
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -714,6 +715,61 @@ def pack_decode_weights(graph_decode, decode_pack: dict) -> None:
         "stay plain.",
         file=sys.stderr,
     )
+
+
+def fp16_ime_b_exponents(weight):
+    """Compute exact scaling exponents for the 32-column B panels."""
+    k, n = weight.shape
+    bits = weight.detach().numpy().view(numpy.uint16)
+    smallest = numpy.full(n // 32, 0x0400, dtype=numpy.uint16)
+    largest = numpy.zeros(n // 32, dtype=numpy.uint16)
+    # Bound temporary storage for weight matrices with many output columns.
+    for start in range(0, k, 64):
+        magnitudes = (bits[start : start + 64] & 0x7FFF).reshape(
+            -1, n // 32, 32
+        )
+        low = numpy.minimum.reduce(
+            magnitudes, axis=(0, 2), where=magnitudes != 0, initial=0x0400
+        )
+        smallest = numpy.minimum(smallest, low)
+        largest = numpy.maximum(largest, magnitudes.max(axis=(0, 2)))
+    exponents = []
+    for low, high in zip(smallest, largest, strict=True):
+        shift = 11 - int(low).bit_length()
+        exponents.append(shift if (int(high) >> 10) + shift < 31 else -1)
+    return tuple(exponents)
+
+
+def annotate_prefill_b_exponents(graph, params, shapes):
+    """Specialize only RHS operands bound to a frozen FP16 parameter."""
+    selected = set(shapes)
+    weights = {
+        param.name: (i, weight)
+        for i, (param, weight) in enumerate(
+            zip(graph.params, params, strict=True)
+        )
+    }
+    tables = {}
+    for node in graph.body:
+        if type(node) is not MatmulOp:
+            continue
+        rhs = str(node.args[1])
+        if rhs not in weights:
+            continue
+        index, weight = weights[rhs]
+        if weight.ndim != 2 or weight.dtype != torch.float16:
+            continue
+        k, n = weight.shape
+        if f"{k}x{n}" not in selected:
+            continue
+        if index not in tables:
+            tables[index] = (tuple(weight.shape), fp16_ime_b_exponents(weight))
+        node._ime_prefill_b_exponents = (rhs, tables[index][1])
+    if tables:
+        # A previously exported file can be reused only with the same tables.
+        encoded = json.dumps(sorted(tables.items()), separators=(",", ":"))
+        return hashlib.sha256(encoded.encode()).hexdigest()
+    return None
 
 
 def apply_pre_transforms(graph_prefill, graph_decode):
@@ -1469,6 +1525,9 @@ def weights_manifest_payload(config: dict, output_dir: str) -> dict:
     # (the comparison is exact) and their weights are still reused.
     if config.get("variant") == "w4g32":
         payload["w4g32_layout"] = w4g32_layout(config)
+    prefill = config.get("compilation", {}).get("prefill", {})
+    if prefill.get("b_exponents_fingerprint"):
+        payload["prefill_b_exponents"] = prefill["b_exponents_fingerprint"]
     return payload
 
 
@@ -1618,6 +1677,13 @@ def import_model(
     # 3. Pre-fusion transforms
     with timed_import_step("pre_transforms"):
         apply_pre_transforms(graphs_prefill[0], graphs_decode[0])
+
+    prefill = config.get("compilation", {}).get("prefill", {})
+    if prefill.get("ime_preserve_subnormals") and not skip_weights:
+        with timed_import_step("prepare_prefill_b_exponents"):
+            prefill["b_exponents_fingerprint"] = annotate_prefill_b_exponents(
+                graphs_prefill[0], original_params, prefill["ime_shapes"]
+            )
 
     # 3b. Opt-in decode weight panel-packing (see gen_config.derive_decode_pack).
     # Must come after apply_pre_transforms, so the weights are already [K, N],

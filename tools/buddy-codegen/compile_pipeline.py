@@ -448,12 +448,18 @@ def build_stages(
                 "A100 Prefill packing requires matching 32-column panels"
             )
         panel_width = next(iter(panel_widths.values()))
+        preserve_subnormals = (
+            " a100-gemm-preserve-subnormals=true"
+            if prefill.get("ime_preserve_subnormals", False)
+            else ""
+        )
         opts.extend(
             [
                 "-staticize-memref-layout",
                 "-lower-linalg-to-ime="
                 f"target=k3 matmul-shapes={','.join(prefill_shapes)} "
-                f"a100-fp16=true a100-gemm=true gemm-panel-width={panel_width}",
+                f"a100-fp16=true a100-gemm=true gemm-panel-width={panel_width}"
+                f"{preserve_subnormals}",
                 "-lower-ime=target=k3",
                 "-expand-strided-metadata",
             ]
