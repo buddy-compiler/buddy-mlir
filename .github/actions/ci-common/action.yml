@@ -176,10 +176,6 @@ runs:
         ccache -z
         cmake --build "$LLVM_BUILD_DIR" --target "${LLVM_BUILD_TARGETS[@]}"
         ccache -s
-        if [[ "${RUNNER_OS:-}" == macOS && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
-          # Free intermediate CMake object files (~3 GB) on ephemeral 14 GB hosted SSDs.
-          find "$LLVM_BUILD_DIR" -type f -path '*/CMakeFiles/*.o' -delete
-        fi
         printf 'ready\n' > "$LLVM_BUILD_DIR/.ci-llvm-ready"
 
         llvm_cache_dir="$(dirname "$LLVM_BUILD_DIR")"
