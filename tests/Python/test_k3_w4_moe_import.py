@@ -40,6 +40,9 @@ from buddy_mlir.runtime import (  # noqa: E402
 from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM  # noqa: E402
 
 BUDDY_OPT, OMP_DIR = sys.argv[1], sys.argv[2]
+OMP_LIB = os.path.join(
+    OMP_DIR, "libomp.dylib" if sys.platform == "darwin" else "libomp.so"
+)
 THREADS = 4
 CHUNK = 32
 
@@ -196,7 +199,7 @@ def jit(specs):
         return ExecutionEngine(
             ir.Module.parse(llvm),
             opt_level=2,
-            shared_libs=[os.path.join(OMP_DIR, "libomp.so")],
+            shared_libs=[OMP_LIB],
             enable_pic=platform.machine().lower() == "riscv64",
         )
 

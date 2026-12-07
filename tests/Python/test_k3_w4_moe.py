@@ -30,6 +30,9 @@ sys.path.insert(
 import compile_pipeline  # noqa: E402
 
 BUDDY_OPT, OMP_DIR = sys.argv[1], sys.argv[2]
+OMP_LIB = os.path.join(
+    OMP_DIR, "libomp.dylib" if sys.platform == "darwin" else "libomp.so"
+)
 THREADS = 3
 rng = numpy.random.default_rng(0)
 
@@ -50,7 +53,7 @@ def jit(specs, emulate_ime=False):
         return ExecutionEngine(
             module,
             opt_level=2,
-            shared_libs=[os.path.join(OMP_DIR, "libomp.so")],
+            shared_libs=[OMP_LIB],
             enable_pic=platform.machine().lower() == "riscv64",
         )
 

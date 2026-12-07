@@ -18,6 +18,20 @@ if [ "$arch" = "riscv64" ]; then
   cmake --build build --target \
     buddy-qwen3-0.6b-run
   ccache -s
+elif [ "$arch" = "arm64" ] && [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+  # Standard github-hosted macos-26 VMs have 7 GB RAM and 14 GB free SSD; run a
+  # representative LLM (OpenMP) + vision (PNG) subset while self-hosted Macs run
+  # the full multi-model suite below.
+  cmake -S . -B build \
+    -DBUDDY_LENET_EXAMPLES=ON \
+    -DBUDDY_QWEN3_EXAMPLES=ON \
+    -DBUDDY_ENABLE_PNG=ON
+
+  ccache -z
+  cmake --build build --target \
+    buddy-lenet-run \
+    buddy-qwen3-0.6b-run
+  ccache -s
 else
   # The YOLO26 importer needs ultralytics, which depends on torchvision;
   # riscv64 has no torchvision wheel, so YOLO26 is x86/arm only.

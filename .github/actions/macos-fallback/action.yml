@@ -37,7 +37,8 @@ runs:
         run_id="$(gh api --method POST \
           -H 'X-GitHub-Api-Version: 2026-03-10' \
           "repos/$GITHUB_REPOSITORY/actions/workflows/test-example.yml/dispatches" \
-          -f ref="$WORKFLOW_REF" -f "inputs[fallback_task]=$FALLBACK_TASK" \
+          -f ref="$WORKFLOW_REF" -F return_run_details=true \
+          -f "inputs[fallback_task]=$FALLBACK_TASK" \
           -f "inputs[fallback_sha]=$GITHUB_SHA" -f "inputs[pool]=$POOL" \
           -f "inputs[source_key]=$SOURCE_KEY" \
           --jq '.workflow_run_id')"

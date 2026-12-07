@@ -50,10 +50,15 @@ without persistent LLVM caches:
   `compiler-rt` runtimes and non-macOS SDK slices disabled so the just-built
   Clang has `libclang_rt.osx.a` (`___divdc3`/`___divsc3`) when linking
   `libomp.dylib`. On ephemeral `github-hosted` macOS runners, it also limits
-  concurrent links (`-DLLVM_PARALLEL_LINK_JOBS=1`) and builds
+  concurrent links (`-DLLVM_PARALLEL_LINK_JOBS=1`), builds
   `--target all FileCheck count not` instead of compiling and running upstream
   `check-clang check-mlir check-openmp` unit tests (which remain active when
-  populating persistent self-hosted caches).
+  populating persistent self-hosted caches), and deletes intermediate LLVM
+  `CMakeFiles/*.o` objects after linking to reclaim SSD space.
+- `.github/scripts/test_examples.sh` runs `buddy-lenet-run` and
+  `buddy-qwen3-0.6b-run` on ephemeral `github-hosted` macOS runners to stay
+  within the 7 GB RAM / 14 GB SSD budget, while persistent self-hosted macOS
+  runners execute the full `arm64` example suite.
 
 ## Concurrency, checkout SHA, and permissions
 
