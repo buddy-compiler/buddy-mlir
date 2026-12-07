@@ -194,7 +194,11 @@ for name in sys.argv[1:]:
     packet = getattr(torch.ops.aten, name, None)
     if packet is not None:
         for overload in packet.overloads():
-            print(f"aten-{name}.{overload}")
+            op = getattr(packet, overload)
+            if torch._C._dispatch_has_computed_kernel_for_dispatch_key(
+                op.name(), "CPU"
+            ):
+                print(f"aten-{name}.{overload}")
 """
     features = subprocess.check_output(
         [python_executable, "-c", probe, *packets],

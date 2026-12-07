@@ -21,14 +21,26 @@ for dtype in (torch.float32, torch.float64):
     )
     for seed in (17, (1 << 64) - 1):
         key = torch.tensor([seed, 31], dtype=torch.uint64)
-        dst = torch.zeros((3, 5), dtype=dtype)
-        low = torch.linspace(-3, -1, 5, dtype=dtype)
-        high = torch.linspace(1, 3, 3, dtype=dtype).unsqueeze(1)
-        expected = call(dst.clone(), key, low, high)
-        actual = native(dst, key, low, high)
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        torch.testing.assert_close(dst, expected, rtol=0, atol=0)
-        assert torch._C._is_alias_of(actual, dst)
+        for low, high, atol in (
+            (
+                torch.zeros(5, dtype=dtype),
+                torch.ones((3, 1), dtype=dtype),
+                0.0,
+            ),
+            (
+                torch.linspace(-3, -1, 5, dtype=dtype),
+                torch.linspace(1, 3, 3, dtype=dtype).unsqueeze(1),
+                4 * torch.finfo(dtype).eps,
+            ),
+        ):
+            dst = torch.zeros((3, 5), dtype=dtype)
+            expected = call(dst.clone(), key, low, high)
+            actual = native(dst, key, low, high)
+            # Baseline x86-64 wheels rescale without FMA, whereas FMA-enabled
+            # builds contract unit * (high - low) + low.
+            torch.testing.assert_close(actual, expected, rtol=0, atol=atol)
+            assert torch.equal(actual, dst)
+            assert torch._C._is_alias_of(actual, dst)
     assert any(
         type(node).__name__ == "PhiloxUniformOp"
         for graph in compiler.imported_graphs
