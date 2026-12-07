@@ -5077,134 +5077,100 @@ def as_strided_op(
     node: AsStridedOp,
     symbol_table: dict[tuple[str, int], ir.Operation],
 ):
-    """
-    Converts a Buddy AsStridedOp operation to an MLIR operation.
+    """Materialize the values of a static view over dense input storage."""
+    arguments = dict(
+        zip(("self", "size", "stride", "storage_offset"), node.args)
+    )
+    arguments.update(node.kwargs)
+    input_tensor = symbol_table[(str(arguments["self"]), 0)]
+    size = arguments.get("size")
+    strides = arguments.get("stride")
+    offset = arguments.get("storage_offset")
+    if not isinstance(size, (list, tuple)) or not isinstance(
+        strides, (list, tuple)
+    ):
+        raise NotImplementedError("as_strided requires static size and stride")
+    if len(size) != len(strides) or any(
+        not isinstance(value, int) or value < 0 for value in (*size, *strides)
+    ):
+        raise NotImplementedError(
+            "as_strided requires nonnegative static sizes and strides"
+        )
 
-    This operation implements the `as_strided` functionality, allowing
-    a tensor to be viewed with a different shape, stride, or offset.
-
-    This also handles the resize_ semantics when input and output sizes differ:
-    - If shrinking: slice the input (preserving first N elements in row-major order)
-    - If enlarging: pad with zeros
-    - If same size: simple reshape
-
-    Parameters:
-        node (AsStridedOp): The Buddy AsStridedOp node containing the tensor and metadata.
-        symbol_table (dict): A dictionary mapping tensor names to their corresponding MLIR operations.
-
-    Returns:
-        op: An MLIR operation representing the transformed tensor.
-    """
-    input_tensor = symbol_table.get((str(node.args[0]), 0))
     input_type = ir.RankedTensorType(input_tensor.type)
-    element_type = input_type.element_type
     input_shape = list(input_type.shape)
-    output_shape = list(node.tensor_meta["shape"])
-
-    input_size = 1
-    output_size = 1
-    for i in input_shape:
-        input_size *= i
-    for i in output_shape:
-        output_size *= i
-
-    if input_size == output_size:
-        # Same size: simple reshape
-        shape_ty = ir.Type.parse(f"!tosa.shape<{len(output_shape)}>")
-        index_ty = ir.IndexType.get()
-        shape_val = tosa.ConstShapeOp(
-            shape_ty,
-            ir.DenseElementsAttr.get(
-                array.array("q", output_shape),
-                type=index_ty,
-                shape=[len(output_shape)],
-            ),
-        ).result
-        op = tosa.ReshapeOp(input_tensor, shape_val)
-    elif output_size < input_size:
-        # Shrinking: flatten, slice, reshape
-        # Step 1: Flatten to 1D
-        flat_shape_ty = ir.Type.parse("!tosa.shape<1>")
-        index_ty = ir.IndexType.get()
-        flat_shape_val = tosa.ConstShapeOp(
-            flat_shape_ty,
-            ir.DenseElementsAttr.get(
-                array.array("q", [input_size]),
-                type=index_ty,
-                shape=[1],
-            ),
-        ).result
-        flattened = tosa.ReshapeOp(input_tensor, flat_shape_val)
-
-        # Step 2: Slice to get first output_size elements
-        slice_type = ir.RankedTensorType.get([output_size], element_type)
-        # Create start and size operands using ConstShapeOp (similar to _create_shape_operand in tosa.py)
-        start_shape_ty = ir.Type.parse("!tosa.shape<1>")
-        start_shape_val = tosa.ConstShapeOp(
-            start_shape_ty,
-            ir.DenseElementsAttr.get(
-                array.array("q", [0]),
-                type=index_ty,
-                shape=[1],
-            ),
-        ).result
-        size_shape_ty = ir.Type.parse("!tosa.shape<1>")
-        size_shape_val = tosa.ConstShapeOp(
-            size_shape_ty,
-            ir.DenseElementsAttr.get(
-                array.array("q", [output_size]),
-                type=index_ty,
-                shape=[1],
-            ),
-        ).result
-        sliced = tosa.SliceOp(
-            slice_type, flattened.result, start_shape_val, size_shape_val
+    source_layout = node.tensor_meta.get("source_layout")
+    if source_layout is None:
+        raise NotImplementedError(
+            "as_strided requires a known input storage layout"
+        )
+    input_strides, input_offset = source_layout
+    if (
+        len(input_strides) != len(input_shape)
+        or any(
+            not isinstance(value, int) or value < 0 for value in input_strides
+        )
+        or any(dim < 0 for dim in input_shape)
+        or not isinstance(input_offset, int)
+        or input_offset < 0
+        or (offset is not None and (not isinstance(offset, int) or offset < 0))
+    ):
+        raise NotImplementedError(
+            "as_strided requires a static input layout and offset"
         )
 
-        # Step 3: Reshape to output shape
-        output_shape_ty = ir.Type.parse(f"!tosa.shape<{len(output_shape)}>")
-        output_shape_val = tosa.ConstShapeOp(
-            output_shape_ty,
-            ir.DenseElementsAttr.get(
-                array.array("q", output_shape),
-                type=index_ty,
-                shape=[len(output_shape)],
-            ),
-        ).result
-        op = tosa.ReshapeOp(sliced.result, output_shape_val)
-    else:
-        # Enlarging: flatten, pad with zeros, reshape
-        padding_size = output_size - input_size
+    result_type = ir.RankedTensorType.get(size, input_type.element_type)
+    if 0 in size:
+        return tensor.EmptyOp(size, input_type.element_type)
 
-        # Step 1: Flatten input to 1D
-        flat_type = ir.RankedTensorType.get([input_size], element_type)
-        flat_shape = ir._denseI64ArrayAttr(
-            numpy.array([input_size], dtype=numpy.int64), None
-        )
-        flattened = tosa.ReshapeOp(input_tensor, flat_shape)
+    # Non-unit dimensions in a dense layout cover one consecutive storage interval.
+    # A permutation such as a transpose is dense, while a stepped slice has holes.
+    input_numel = 1
+    for stride, dim in sorted(zip(input_strides, input_shape)):
+        if dim > 1:
+            if stride != input_numel:
+                raise NotImplementedError(
+                    "as_strided input storage is not dense"
+                )
+            input_numel *= dim
 
-        # Step 2: Create zero padding tensor
-        if isinstance(element_type, ir.IntegerType):
-            zero_attr = ir.IntegerAttr.get(element_type, 0)
-        else:
-            zero_attr = ir.FloatAttr.get(element_type, 0.0)
-
-        padding_type = ir.RankedTensorType.get([padding_size], element_type)
-        padding_attr = ir.DenseElementsAttr.get_splat(padding_type, zero_attr)
-        padding_tensor = tosa.ConstOp(padding_attr)
-
-        # Step 3: Concatenate input with padding
-        concat_type = ir.RankedTensorType.get([output_size], element_type)
-        padded = tosa.ConcatOp(
-            concat_type, [flattened.result, padding_tensor.result], axis=0
+    relative_offset = 0 if offset is None else offset - input_offset
+    last_index = relative_offset + sum(
+        (dim - 1) * stride for dim, stride in zip(size, strides)
+    )
+    if 0 in input_shape or relative_offset < 0 or last_index >= input_numel:
+        raise NotImplementedError(
+            "as_strided reaches outside the represented input storage"
         )
 
-        # Step 4: Reshape to output shape
-        output_shape_attr = ir._denseI64ArrayAttr(
-            numpy.array(output_shape, dtype=numpy.int64), None
-        )
-        op = tosa.ReshapeOp(padded.result, output_shape_attr)
+    index_type = ir.IndexType.get()
+    op = tensor.GenerateOp(result_type, [])
+    block = op.regions[0].blocks.append(*([index_type] * len(size)))
+    with ir.InsertionPoint(block):
 
+        def constant(value):
+            return arith.ConstantOp(index_type, value).result
+
+        storage_index = constant(relative_offset)
+        for index, stride in zip(block.arguments, strides):
+            if stride == 0:
+                continue
+            if stride != 1:
+                index = arith.MulIOp(index, constant(stride)).result
+            storage_index = arith.AddIOp(storage_index, index).result
+
+        input_indices = []
+        for dim, stride in zip(input_shape, input_strides):
+            if dim == 1:
+                input_indices.append(constant(0))
+                continue
+            index = storage_index
+            if stride != 1:
+                index = arith.DivUIOp(index, constant(stride)).result
+            input_indices.append(arith.RemUIOp(index, constant(dim)).result)
+
+        value = tensor.ExtractOp(input_tensor, input_indices).result
+        tensor.YieldOp(value)
     return op
 
 
