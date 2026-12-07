@@ -282,14 +282,6 @@ endfunction()
 # <libs> in its DT_NEEDED (mlir_c_runner_utils needs mlir_float16_utils and,
 # since LLVM 22, mlir_apfloat_wrappers), otherwise in the order given.
 function(_buddy_order_runtime_deps out_var)
-  if(NOT CMAKE_READELF)
-    find_program(CMAKE_READELF NAMES readelf llvm-readelf)
-  endif()
-  if(NOT CMAKE_READELF)
-    message(FATAL_ERROR
-      "Packing the runtime libraries of a model needs readelf "
-      "(CMAKE_READELF) to order them by their DT_NEEDED entries.")
-  endif()
   set(_libs)
   set(_names)
   foreach(_lib ${ARGN})
@@ -304,22 +296,63 @@ function(_buddy_order_runtime_deps out_var)
   set(_todo)
   set(_i 0)
   foreach(_lib ${_libs})
-    execute_process(
-      COMMAND "${CMAKE_READELF}" -d "${_lib}"
-      OUTPUT_VARIABLE _dynamic
-      RESULT_VARIABLE _result)
-    if(NOT _result EQUAL 0)
-      message(FATAL_ERROR "readelf -d failed on ${_lib}")
-    endif()
-    string(REGEX MATCHALL "Shared library: \\[[A-Za-z0-9_.+-]+\\]"
-      _needed "${_dynamic}")
+    list(GET _names ${_i} _lib_name)
+    get_filename_component(_lib_dir "${_lib}" DIRECTORY)
     set(_needs_${_i})
-    foreach(_need ${_needed})
-      string(REGEX REPLACE "^.*\\[(.*)\\]$" "\\1" _need "${_need}")
-      if(_need IN_LIST _names)
-        list(APPEND _needs_${_i} "${_need}")
+    if(_lib_name MATCHES "\\.dylib(\\.[0-9]+)*$")
+      if(NOT CMAKE_OTOOL)
+        find_program(CMAKE_OTOOL NAMES otool llvm-otool)
       endif()
-    endforeach()
+      if(NOT CMAKE_OTOOL)
+        message(FATAL_ERROR
+          "Packing the runtime libraries of a model on Darwin needs otool "
+          "(CMAKE_OTOOL) to order them by their LC_LOAD_DYLIB entries.")
+      endif()
+      execute_process(
+        COMMAND "${CMAKE_OTOOL}" -L "${_lib}"
+        OUTPUT_VARIABLE _dynamic
+        RESULT_VARIABLE _result)
+      if(NOT _result EQUAL 0)
+        message(FATAL_ERROR "otool -L failed on ${_lib}")
+      endif()
+      string(REGEX MATCHALL "\n[ \t]+[^\n(]+ \\(" _needed "${_dynamic}")
+      foreach(_need ${_needed})
+        string(REGEX REPLACE "^\n[ \t]+(.*) \\($" "\\1" _need "${_need}")
+        get_filename_component(_need "${_need}" NAME)
+        if(NOT _need IN_LIST _names AND EXISTS "${_lib_dir}/${_need}")
+          get_filename_component(_need_real "${_lib_dir}/${_need}" REALPATH)
+          get_filename_component(_need "${_need_real}" NAME)
+        endif()
+        if(NOT _need STREQUAL _lib_name AND _need IN_LIST _names
+           AND NOT _need IN_LIST _needs_${_i})
+          list(APPEND _needs_${_i} "${_need}")
+        endif()
+      endforeach()
+    else()
+      if(NOT CMAKE_READELF)
+        find_program(CMAKE_READELF NAMES readelf llvm-readelf)
+      endif()
+      if(NOT CMAKE_READELF)
+        message(FATAL_ERROR
+          "Packing the runtime libraries of a model needs readelf "
+          "(CMAKE_READELF) to order them by their DT_NEEDED entries.")
+      endif()
+      execute_process(
+        COMMAND "${CMAKE_READELF}" -d "${_lib}"
+        OUTPUT_VARIABLE _dynamic
+        RESULT_VARIABLE _result)
+      if(NOT _result EQUAL 0)
+        message(FATAL_ERROR "readelf -d failed on ${_lib}")
+      endif()
+      string(REGEX MATCHALL "Shared library: \\[[A-Za-z0-9_.+-]+\\]"
+        _needed "${_dynamic}")
+      foreach(_need ${_needed})
+        string(REGEX REPLACE "^.*\\[(.*)\\]$" "\\1" _need "${_need}")
+        if(_need IN_LIST _names)
+          list(APPEND _needs_${_i} "${_need}")
+        endif()
+      endforeach()
+    endif()
     list(APPEND _todo ${_i})
     math(EXPR _i "${_i} + 1")
   endforeach()

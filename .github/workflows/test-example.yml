@@ -6,6 +6,23 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      fallback_task:
+        type: string
+        required: false
+        default: ''
+      fallback_sha:
+        type: string
+        required: false
+        default: ''
+      pool:
+        type: choice
+        options: [hosted, self-hosted]
+        default: self-hosted
+      source_key:
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -25,15 +42,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, arm64, riscv64]
+        arch: [x64, riscv64]
         python: ["3.12"]
         include:
           - arch: x64
             os: linux
-            llvm_src: "$HOME/actions-runner/workspace/llvm-project"
-            llvm_build_root: "$HOME/actions-runner/workspace/llvm-cache"
-          - arch: arm64
-            os: macos
             llvm_src: "$HOME/actions-runner/workspace/llvm-project"
             llvm_build_root: "$HOME/actions-runner/workspace/llvm-cache"
           - arch: riscv64
@@ -45,7 +58,8 @@ jobs:
       - self-hosted
       - ${{ matrix.arch }}
 
-    steps:
+    if: ${{ !inputs.fallback_task }}
+    steps: &example-steps
       - name: Print target
         run: |
           echo "Building on ${{ matrix.arch }}"
@@ -58,6 +72,11 @@ jobs:
         with:
           submodules: 'false'
           fetch-depth: 300
+          ref: ${{ inputs.fallback_sha || github.sha }}
+
+      - name: Prepare native macOS build environment
+        if: ${{ matrix.arch == 'arm64' }}
+        run: bash .github/scripts/prepare_macos_build.sh
 
       - name: Checkout LLVM submodule
         uses: ./.github/actions/checkout_llvm
@@ -74,6 +93,7 @@ jobs:
           cache-dependency-glob: requirements.txt
 
       - name: Build buddy-mlir
+        id: build
         continue-on-error: ${{ matrix.arch == 'arm64' }}
         uses: ./.github/actions/ci-common
         with:
@@ -82,6 +102,103 @@ jobs:
           llvm-build-root: ${{ matrix.llvm_build_root }}
 
       - name: Run example tests
+        if: ${{ matrix.arch != 'arm64' || steps.build.outcome == 'success' }}
         continue-on-error: ${{ matrix.arch == 'arm64' }}
         run: |
           bash .github/scripts/test_examples.sh "${{ matrix.arch }}"
+
+  macos-hosted:
+    # External fork PRs run directly on GitHub's Mac; trusted runs dispatch pool=hosted.
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name != github.repository) ||
+      (github.event_name == 'workflow_dispatch' &&
+       inputs.fallback_task == 'examples' && inputs.fallback_sha != '' &&
+       inputs.pool == 'hosted')
+    name: Example Test (macos-arm64-py${{ matrix.python }}, GitHub hosted)
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    concurrency:
+      group: macos-hosted-examples-${{ inputs.source_key || github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    env:
+      HF_ENDPOINT: https://hf-mirror.com
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            os: macos
+            python: "3.12"
+            llvm_src: "$RUNNER_TEMP/buddy-llvm-src"
+            llvm_build_root: "$RUNNER_TEMP/buddy-llvm-build"
+    runs-on: macos-26
+    steps: *example-steps
+
+  macos-fallback:
+    # External fork PRs cannot enter this Actions-write controller.
+    if: >-
+      ${{ !inputs.fallback_task &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) }}
+    uses: ./.github/workflows/macos-attempts.yml
+    permissions:
+      actions: write
+      contents: read
+    with:
+      task: examples
+
+  macos-worker:
+    name: Self-hosted macOS ARM64 fallback
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' &&
+          inputs.fallback_task == 'examples' && inputs.fallback_sha && inputs.pool == 'self-hosted' }}
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    concurrency:
+      group: macos-worker-examples-${{ inputs.source_key || github.ref }}
+      cancel-in-progress: true
+    env:
+      HF_ENDPOINT: https://hf-mirror.com
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            os: macos
+            python: "3.12"
+            llvm_src: "$HOME/actions-runner/workspace/llvm-project"
+            llvm_build_root: "$HOME/actions-runner/workspace/llvm-cache"
+    runs-on: [self-hosted, arm64]
+    steps: *example-steps
+
+  build-worker:
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' &&
+          inputs.fallback_task == 'build' && inputs.fallback_sha }}
+    # Nested workflow_call validation checks static permissions across the called
+    # workflow; both Mac jobs inside TestBuild.yml restrict themselves to read-only.
+    permissions:
+      actions: write
+      contents: read
+    uses: ./.github/workflows/TestBuild.yml
+    with:
+      fallback_sha: ${{ inputs.fallback_sha }}
+      pool: ${{ inputs.pool }}
+      source_key: ${{ inputs.source_key }}
+
+  native-worker:
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' &&
+          inputs.fallback_task == 'native' && inputs.fallback_sha }}
+    # Same static nested workflow_call ceiling; both Mac jobs run read-only.
+    permissions:
+      actions: write
+      contents: read
+    uses: ./.github/workflows/verify-macos-arm64.yml
+    with:
+      fallback_sha: ${{ inputs.fallback_sha }}
+      pool: ${{ inputs.pool }}
+      source_key: ${{ inputs.source_key }}

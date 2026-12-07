@@ -177,52 +177,76 @@ static void profReport(void) {
   }
 }
 
+// Outlined OpenMP microtasks are defined with fixed (non-variadic) pointer
+// parameters. Cast away microtask_t's ellipsis before calling so platforms
+// whose variadic ABI differs from fixed parameters (e.g. Darwin arm64) pass
+// arguments in registers rather than on the stack.
+typedef void (*microtask24_t)(int32_t *, int32_t *, void *, void *, void *,
+                              void *, void *, void *, void *, void *, void *,
+                              void *, void *, void *, void *, void *, void *,
+                              void *, void *, void *, void *, void *, void *,
+                              void *, void *, void *);
+
 static void invoke(microtask_t fn, int argc, void **a) {
   int32_t gtid = threadNum, btid = threadNum;
   switch (argc) {
   case 0:
-    fn(&gtid, &btid);
+    ((void (*)(int32_t *, int32_t *))fn)(&gtid, &btid);
     break;
   case 1:
-    fn(&gtid, &btid, a[0]);
+    ((void (*)(int32_t *, int32_t *, void *))fn)(&gtid, &btid, a[0]);
     break;
   case 2:
-    fn(&gtid, &btid, a[0], a[1]);
+    ((void (*)(int32_t *, int32_t *, void *, void *))fn)(&gtid, &btid, a[0],
+                                                         a[1]);
     break;
   case 3:
-    fn(&gtid, &btid, a[0], a[1], a[2]);
+    ((void (*)(int32_t *, int32_t *, void *, void *, void *))fn)(
+        &gtid, &btid, a[0], a[1], a[2]);
     break;
   case 4:
-    fn(&gtid, &btid, a[0], a[1], a[2], a[3]);
+    ((void (*)(int32_t *, int32_t *, void *, void *, void *, void *))fn)(
+        &gtid, &btid, a[0], a[1], a[2], a[3]);
     break;
   case 5:
-    fn(&gtid, &btid, a[0], a[1], a[2], a[3], a[4]);
+    ((void (*)(int32_t *, int32_t *, void *, void *, void *, void *,
+               void *))fn)(&gtid, &btid, a[0], a[1], a[2], a[3], a[4]);
     break;
   case 6:
-    fn(&gtid, &btid, a[0], a[1], a[2], a[3], a[4], a[5]);
+    ((void (*)(int32_t *, int32_t *, void *, void *, void *, void *, void *,
+               void *))fn)(&gtid, &btid, a[0], a[1], a[2], a[3], a[4], a[5]);
     break;
   case 7:
-    fn(&gtid, &btid, a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+    ((void (*)(int32_t *, int32_t *, void *, void *, void *, void *, void *,
+               void *, void *))fn)(&gtid, &btid, a[0], a[1], a[2], a[3], a[4],
+                                   a[5], a[6]);
     break;
   case 8:
-    fn(&gtid, &btid, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+    ((void (*)(int32_t *, int32_t *, void *, void *, void *, void *, void *,
+               void *, void *, void *))fn)(&gtid, &btid, a[0], a[1], a[2], a[3],
+                                           a[4], a[5], a[6], a[7]);
     break;
   default: {
     // Up to MAX_ARGS pointers: pass them all, the microtask reads argc.
     void *x[MAX_ARGS] = {0};
     memcpy(x, a, sizeof(void *) * argc);
-    fn(&gtid, &btid, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9],
-       x[10], x[11], x[12], x[13], x[14], x[15], x[16], x[17], x[18], x[19],
-       x[20], x[21], x[22], x[23]);
+    ((microtask24_t)fn)(&gtid, &btid, x[0], x[1], x[2], x[3], x[4], x[5], x[6],
+                        x[7], x[8], x[9], x[10], x[11], x[12], x[13], x[14],
+                        x[15], x[16], x[17], x[18], x[19], x[20], x[21], x[22],
+                        x[23]);
   }
   }
 }
 
 static void pin(int cpu) {
+#ifdef __linux__
   cpu_set_t set;
   CPU_ZERO(&set);
   CPU_SET(cpu, &set);
   sched_setaffinity(0, sizeof set, &set);
+#else
+  (void)cpu;
+#endif
 }
 
 static void *worker(void *arg) {
@@ -251,10 +275,11 @@ static void *worker(void *arg) {
 }
 
 static void initPool(void) {
+  const char *env = getenv("BUDDY_THREAD_POOL_THREADS");
+#ifdef __linux__
   cpu_set_t allowed;
   sched_getaffinity(0, sizeof allowed, &allowed);
   int limit = CPU_SETSIZE;
-  const char *env = getenv("BUDDY_THREAD_POOL_THREADS");
   if (env && atoi(env) > 0)
     limit = atoi(env);
   poolCpus = malloc(sizeof(int) * CPU_SETSIZE);
@@ -263,6 +288,15 @@ static void initPool(void) {
       poolCpus[poolLimit++] = c;
   if (poolLimit == 0)
     poolCpus[poolLimit++] = sched_getcpu();
+#else
+  long online = sysconf(_SC_NPROCESSORS_ONLN);
+  int limit = online > 0 ? (int)online : 1;
+  if (env && atoi(env) > 0 && atoi(env) < limit)
+    limit = atoi(env);
+  poolCpus = malloc(sizeof(int) * limit);
+  for (int c = 0; c < limit; c++)
+    poolCpus[poolLimit++] = c;
+#endif
   poolThreads = malloc(sizeof(pthread_t) * poolLimit);
   poolStart = malloc(sizeof(unsigned) * poolLimit);
   pin(poolCpus[0]);
@@ -349,11 +383,12 @@ API void __kmpc_fork_call(ident_t *loc, int32_t argc, microtask_t fn, ...) {
     threadNum = savedNum, teamSize = savedSize;
     return;
   }
-  int n = pushedThreads > 0 ? pushedThreads : CPU_SETSIZE;
+  int pushed = pushedThreads;
   pushedThreads = 0;
   pthread_mutex_lock(&forkLock);
   if (!poolSize)
     initPool();
+  int n = pushed > 0 ? pushed : poolLimit;
   growPool(n);
   if (n > poolSize)
     n = poolSize;

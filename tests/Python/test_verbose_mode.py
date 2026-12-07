@@ -1,7 +1,10 @@
-# RUN: %PYTHON %s 2>&1 | FileCheck %s
-import torch
+# RUN: %PYTHON -W ignore %s 2>&1 | FileCheck %s
+import warnings
 
+import torch
 from buddy.compiler.frontend import DynamoCompiler
+
+warnings.filterwarnings("ignore")
 
 
 # Define the target function or model.

@@ -1,0 +1,105 @@
+name: macOS ARM64 compatibility
+
+on:
+  workflow_call:
+    inputs:
+      fallback_sha:
+        type: string
+        required: true
+      pool:
+        type: string
+        default: self-hosted
+      source_key:
+        type: string
+        required: false
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hosted:
+    # External fork PRs run directly on GitHub's Mac and never dispatch a retry.
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name != github.repository) ||
+      (github.event_name == 'workflow_dispatch' && inputs.fallback_sha &&
+       inputs.pool == 'hosted')
+    name: Native check on GitHub macOS ARM64
+    permissions:
+      contents: read
+    concurrency:
+      group: macos-hosted-native-${{ inputs.source_key || github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps: &native_steps
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.fallback_sha || github.sha }}
+
+      - name: Check the native runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -sm
+          version="$(sw_vers -productVersion)"
+          if [[ "$(uname -sm)" != "Darwin arm64" || "${version%%.*}" -lt 14 ]]; then
+            echo "::error::A native macOS 14+ ARM64 runner is required."
+            exit 1
+          fi
+
+      - uses: astral-sh/setup-uv@f98e06938123ccabd21905ea5d0069192241f9f1
+        with:
+          python-version: '3.12'
+          no-project: 'true'
+          enable-cache: 'true'
+          cache-dependency-glob: requirements.txt
+
+      - name: Install and test PyTorch on the native runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          results="$(mktemp -d "$RUNNER_TEMP/buddy-results.XXXXXX")"
+          echo "NATIVE_RESULTS=$results" >> "$GITHUB_ENV"
+
+          bash .github/scripts/smoke_macos.sh "$results"
+
+      - name: Upload native test results
+        if: ${{ !cancelled() && env.NATIVE_RESULTS != '' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: macos-arm64-${{ github.job }}-${{ github.run_attempt }}
+          path: ${{ env.NATIVE_RESULTS }}
+          retention-days: 14
+
+  fallback:
+    # External fork PRs cannot enter this Actions-write controller.
+    if: >-
+      ${{ !inputs.fallback_sha &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) }}
+    uses: ./.github/workflows/macos-attempts.yml
+    permissions:
+      actions: write
+      contents: read
+    with:
+      task: native
+
+  macos-worker:
+    name: Self-hosted macOS ARM64 fallback
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.fallback_sha && inputs.pool == 'self-hosted' }}
+    runs-on: [self-hosted, arm64]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    concurrency:
+      group: macos-worker-native-${{ inputs.source_key || github.ref }}
+      cancel-in-progress: true
+    steps: *native_steps

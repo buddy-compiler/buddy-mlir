@@ -251,6 +251,7 @@ endif()
 
 if(_buddy_require_png)
   find_package(PNG REQUIRED)
+  include_directories(${PNG_INCLUDE_DIRS})
 endif()
 
 if(BUDDY_ENABLE_OPENCV)

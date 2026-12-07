@@ -22,14 +22,22 @@ runs:
         LLVM_COMMIT="$(git -C "$GITHUB_WORKSPACE" ls-tree HEAD llvm | awk '{print $3}')"
         LLVM_URL="$(git config -f "$GITHUB_WORKSPACE/.gitmodules" submodule.llvm.url)"
 
-        if [ ! -d "$LLVM_SRC" ]; then
+        mkdir -p "$(dirname "$LLVM_SRC")"
+        set -- origin "$LLVM_COMMIT"
+        if [[ "${RUNNER_OS:-}" == macOS && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+          # Fresh hosted Macs need only the pinned commit, saving disk and clone time.
+          if [ ! -d "$LLVM_SRC/.git" ]; then
+            git init --quiet "$LLVM_SRC"
+            git -C "$LLVM_SRC" remote add origin "$LLVM_URL"
+          fi
+          set -- --no-tags --depth=1 "$@"
+        elif [ ! -d "$LLVM_SRC" ]; then
           git -c http.extraheader="${GIT_AUTH_HEADER}" clone "$LLVM_URL" "$LLVM_SRC"
-        else
-          git -C "$LLVM_SRC" remote set-url origin "$LLVM_URL"
         fi
+        git -C "$LLVM_SRC" remote set-url origin "$LLVM_URL"
 
         git submodule sync --recursive
-        git -C "$LLVM_SRC" -c http.extraheader="${GIT_AUTH_HEADER}" fetch origin "$LLVM_COMMIT"
+        git -C "$LLVM_SRC" -c http.extraheader="${GIT_AUTH_HEADER}" fetch "$@"
         git -C "$LLVM_SRC" checkout -f "$LLVM_COMMIT"
         git -C "$LLVM_SRC" reset --hard HEAD
         git -C "$LLVM_SRC" clean -fdx

@@ -1,4 +1,7 @@
 get_filename_component(BUDDY_LLVM_BUILD_DIR "${LLVM_LIBRARY_DIR}" DIRECTORY)
+if(BUDDY_OPENMP_RUNTIME_DIR)
+  link_directories("${BUDDY_OPENMP_RUNTIME_DIR}")
+endif()
 link_directories(
   "${LLVM_BINARY_DIR}/runtimes/runtimes-bins/openmp/runtime/src"
   "${BUDDY_LLVM_BUILD_DIR}/runtimes/runtimes-bins/openmp/runtime/src"

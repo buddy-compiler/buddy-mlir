@@ -174,7 +174,11 @@ subprocess.run(
 print("linked without libomp")
 # CHECK: linked without libomp
 
-cpus = len(os.sched_getaffinity(0))
+cpus = (
+    len(os.sched_getaffinity(0))
+    if hasattr(os, "sched_getaffinity")
+    else (os.cpu_count() or 1)
+)
 for limit in (None, 2, 1):
     env = dict(os.environ)
     env.pop("BUDDY_THREAD_POOL_THREADS", None)

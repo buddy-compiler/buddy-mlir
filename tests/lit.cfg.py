@@ -3,6 +3,7 @@
 import os
 import platform
 import re
+import subprocess
 
 import lit.formats
 import lit.util
@@ -65,7 +66,21 @@ if platform.machine() == "riscv64":
     except OSError:
         pass
 
-llvm_config.with_system_environment(["HOME", "INCLUDE", "LIB", "TMP", "TEMP"])
+llvm_config.with_system_environment(
+    ["HOME", "INCLUDE", "LIB", "TMP", "TEMP", "SDKROOT"]
+)
+if platform.system() == "Darwin" and not config.environment.get("SDKROOT"):
+    try:
+        sdkroot = subprocess.run(
+            ["xcrun", "--show-sdk-path"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        if sdkroot:
+            llvm_config.with_environment("SDKROOT", sdkroot)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 llvm_config.use_default_substitutions()
 
