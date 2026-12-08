@@ -21,6 +21,7 @@
 import contextlib
 import ctypes
 import functools
+import math
 from enum import Enum, auto
 from pathlib import Path
 from types import FunctionType
@@ -193,6 +194,135 @@ def _analyze_readonly_inputs(module_op, func_name: str):
                     _is_readonly_memref_arg(arg) for arg in entry.arguments
                 )
     return None
+
+
+def _static_tensor_numel(tensor_type):
+    if not isinstance(tensor_type, ir.RankedTensorType):
+        return None
+    shape = list(tensor_type.shape)
+    if any(dim < 0 for dim in shape):
+        return None
+    return math.prod(shape)
+
+
+def _has_reduction_iterator(op) -> bool:
+    if "iterator_types" not in op.attributes:
+        return False
+    return "reduction" in str(op.attributes["iterator_types"])
+
+
+def _run_elementwise_fusion(module_op) -> None:
+    """Fuse elementwise Linalg ops without generalizing contractions or
+    duplicating smaller producers across broadcast consumers."""
+    protected_ops = []
+    expanding_edges = []
+
+    def visit(op):
+        if (
+            op.name.startswith("linalg.")
+            and op.name
+            not in (
+                "linalg.fill",
+                "linalg.generic",
+                "linalg.yield",
+            )
+        ) or (op.name == "linalg.generic" and _has_reduction_iterator(op)):
+            protected_ops.append(op)
+        elif op.name == "linalg.generic":
+            out_numels = [
+                numel
+                for res in op.results
+                if (numel := _static_tensor_numel(res.type)) is not None
+            ]
+            cons_numel = max(out_numels, default=None)
+            if cons_numel is not None:
+                for idx, val in enumerate(op.operands):
+                    downcast = val.maybe_downcast()
+                    if not isinstance(downcast, ir.OpResult):
+                        continue
+                    cur = getattr(downcast.owner, "operation", downcast.owner)
+                    while cur.name in (
+                        "tensor.collapse_shape",
+                        "tensor.expand_shape",
+                    ):
+                        src = cur.operands[0].maybe_downcast()
+                        if not isinstance(src, ir.OpResult):
+                            break
+                        cur = getattr(src.owner, "operation", src.owner)
+                    if (
+                        cur.name == "linalg.generic"
+                        and not _has_reduction_iterator(cur)
+                    ):
+                        prod_numels = [
+                            numel
+                            for res in cur.results
+                            if (numel := _static_tensor_numel(res.type))
+                            is not None
+                        ]
+                        prod_numel = max(prod_numels, default=None)
+                        if prod_numel is not None and prod_numel < cons_numel:
+                            expanding_edges.append((op, idx, val))
+        for region in op.regions:
+            for block in region.blocks:
+                for child in block.operations:
+                    visit(child.operation)
+
+    visit(module_op)
+    ctx = module_op.context
+    previous_allow = ctx.allow_unregistered_dialects
+    ctx.allow_unregistered_dialects = True
+    barriers = []
+    try:
+        for op in protected_ops:
+            with ir.InsertionPoint(op):
+                for idx, val in enumerate(op.operands):
+                    if isinstance(val.type, ir.RankedTensorType):
+                        barrier = ir.Operation.create(
+                            "buddy_internal.fusion_barrier",
+                            results=[val.type],
+                            operands=[val],
+                        )
+                        op.operands[idx] = barrier.results[0]
+                        barriers.append(barrier)
+            block = op.block
+            ops_in_block = list(block.operations)
+            pos = next(
+                i for i, item in enumerate(ops_in_block) if item.operation == op
+            )
+            insertion_point = (
+                ir.InsertionPoint(ops_in_block[pos + 1].operation)
+                if pos + 1 < len(ops_in_block)
+                else ir.InsertionPoint(block)
+            )
+            with insertion_point:
+                for res in op.results:
+                    if isinstance(res.type, ir.RankedTensorType):
+                        barrier = ir.Operation.create(
+                            "buddy_internal.fusion_barrier",
+                            results=[res.type],
+                            operands=[res],
+                        )
+                        res.replace_all_uses_except(barrier.results[0], barrier)
+                        barriers.append(barrier)
+
+        for cons_op, idx, val in expanding_edges:
+            with ir.InsertionPoint(cons_op):
+                barrier = ir.Operation.create(
+                    "buddy_internal.fusion_barrier",
+                    results=[val.type],
+                    operands=[val],
+                )
+                cons_op.operands[idx] = barrier.results[0]
+                barriers.append(barrier)
+
+        pm = PassManager("builtin.module")
+        pm.add("func.func(linalg-fuse-elementwise-ops)")
+        pm.run(module_op)
+    finally:
+        for barrier in barriers:
+            barrier.results[0].replace_all_uses_with(barrier.operands[0])
+            barrier.erase()
+        ctx.allow_unregistered_dialects = previous_allow
 
 
 class NodeType(Enum):
@@ -856,6 +986,10 @@ class Graph:
             pm.add("eliminate-empty-tensors")
             pm.add("empty-tensor-to-alloc-tensor")
             pm.add("convert-elementwise-to-linalg")
+            pm.run(self._imported_module.operation)
+            _run_elementwise_fusion(self._imported_module.operation)
+            pm = PassManager("builtin.module")
+            pm.add("canonicalize")
             pm.add("one-shot-bufferize{bufferize-function-boundaries}")
             pm.add("expand-strided-metadata")
             pm.add("ownership-based-buffer-deallocation")
