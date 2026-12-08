@@ -1147,6 +1147,15 @@ class DynamoCompiler:
                             node_kwargs=gm_node.kwargs,
                         )
                         buddy_node._torch_op = str(gm_node.target.__name__)
+                        if isinstance(buddy_node, AsStridedOp):
+                            source = gm_node.args[0].meta.get("val")
+                            if isinstance(source, torch.Tensor):
+                                buddy_node.tensor_meta["input_stride"] = tuple(
+                                    source.stride()
+                                )
+                                buddy_node.tensor_meta["input_offset"] = (
+                                    source.storage_offset()
+                                )
                         buddy_node._torch_out_kwarg_names = (
                             self._extract_tensor_out_kwarg_names(gm_node.target)
                         )

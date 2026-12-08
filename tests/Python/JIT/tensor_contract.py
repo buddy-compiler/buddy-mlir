@@ -42,6 +42,7 @@ def test_layouts_and_dtypes():
     for x in (
         torch.randn(4, 8).t(),
         torch.randn(2, 3, 4, 5).contiguous(memory_format=torch.channels_last),
+        torch.empty(0, 8),
         torch.randn(8).bfloat16(),
     ):
         before = calls
@@ -132,6 +133,21 @@ def test_dynamic_shapes():
         assert compile_fx.call_count == 1
 
 
+def test_lazy_input_flags():
+    for x in (
+        torch._neg_view(torch.randn(8)),
+        torch.randn(8, dtype=torch.complex64),
+        torch.randn(8, dtype=torch.complex64).conj(),
+        torch.randn(8, dtype=torch.complex128).conj(),
+    ):
+        torch._dynamo.reset()
+        before = calls
+        torch.testing.assert_close(
+            compile_model(Add())(x), x + 1, check_stride=True
+        )
+        assert calls > before
+
+
 def test_expanded_output():
     def expand(x):
         return (x + 1).expand(4, 8)
@@ -143,11 +159,79 @@ def test_expanded_output():
     torch.testing.assert_close(result[0], result[3])
 
 
+def test_complex_add():
+    def add(x, y):
+        return torch.add(x, y, alpha=2 + 3j)
+
+    x = torch.randn(2, 1, dtype=torch.complex64)
+    y = torch.randn(1, 3, dtype=torch.complex64)
+    before = calls
+    torch.testing.assert_close(
+        compile_model(add)(x, y), add(x, y), check_stride=True
+    )
+    assert calls > before
+
+
+def test_split_output():
+    def split(x):
+        return (x + 1).split(3)
+
+    x = torch.randn(8)
+    result = compile_model(split)(x)
+    torch.testing.assert_close(result, split(x), check_stride=True)
+    assert all(torch._C._is_alias_of(result[0], y) for y in result[1:])
+
+
+def test_dtype_view():
+    def reinterpret(x):
+        y = x + 1
+        return y, y.view(torch.int32)
+
+    def reinterpret_tail(x):
+        y = (x + 1)[992:]
+        return y, y.view(torch.int32)
+
+    for fn, x in (
+        (reinterpret, torch.randn(8)),
+        (reinterpret_tail, torch.randn(1000)),
+    ):
+        result = compile_model(fn)(x)
+        torch.testing.assert_close(result, fn(x), check_stride=True)
+        assert torch._C._is_alias_of(*result)
+        assert (
+            result[0].untyped_storage().nbytes()
+            == result[0].numel() * result[0].element_size()
+        )
+        result[1].zero_()
+        torch.testing.assert_close(result[0], torch.zeros_like(result[0]))
+
+
+def test_empty_sum():
+    for dtype in (
+        torch.float32,
+        torch.int32,
+        torch.complex64,
+        torch.complex128,
+    ):
+        for dim in (0, 1):
+
+            def reduce(x, dim=dim):
+                return x.sum(dim=dim)
+
+            x = torch.empty(0, 8, dtype=dtype)
+            torch.testing.assert_close(compile_model(reduce)(x), reduce(x))
+
+
 if __name__ == "__main__":
     with patch.object(_runtime._TorchExecution, "__call__", tracked):
         test_layouts_and_dtypes()
         test_constant_isolation()
         test_gradients()
         test_dynamic_shapes()
+        test_lazy_input_flags()
+        test_complex_add()
         test_expanded_output()
+        test_split_output()
+        test_dtype_view()
+        test_empty_sum()
     print("Tensor contracts PASS")
