@@ -34,6 +34,9 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/CallInterfaces.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -82,6 +85,84 @@ static bool areAllUsesDominatedBy(Value value, Operation *dominator,
   return true;
 }
 
+// Whether the memory of `value` may be written by an operation other than
+// `ignored`: through a write effect on it or on a view of it, by an operation
+// whose effects are unknown, or after it leaves the function (returned, or
+// passed to a call).
+static bool mayBeWritten(Value value, Operation *ignored) {
+  for (OpOperand &use : value.getUses()) {
+    Operation *user = use.getOwner();
+    if (user == ignored || isa<memref::DeallocOp>(user))
+      continue;
+    if (user->hasTrait<OpTrait::ReturnLike>() || isa<CallOpInterface>(user))
+      return true;
+    if (isa<ViewLikeOpInterface, memref::CastOp,
+            memref::ExtractStridedMetadataOp>(user)) {
+      for (Value result : user->getResults())
+        if (isa<BaseMemRefType>(result.getType()) &&
+            mayBeWritten(result, ignored))
+          return true;
+      continue;
+    }
+    auto effects = dyn_cast<MemoryEffectOpInterface>(user);
+    if (!effects)
+      return true;
+    SmallVector<MemoryEffects::EffectInstance> instances;
+    effects.getEffectsOnValue(value, instances);
+    if (llvm::any_of(instances, [](const MemoryEffects::EffectInstance &e) {
+          return isa<MemoryEffects::Write>(e.getEffect());
+        }))
+      return true;
+  }
+  return false;
+}
+
+// A copy of an argument into an allocation that is only copied on, once, by
+// a later copy of the same block, with nothing between the two that may
+// write memory:
+//   memref.copy %arg, %a
+//   %b = memref.alloc()
+//   memref.copy %a, %b
+//   memref.dealloc %a
+// (bufferization's snapshot of a KV cache before its update). The second
+// copy reads the argument instead, and %a and the first copy go: the second
+// copy is then an argument-to-allocation copy the pattern eliminates when
+// %b is written. Exact for any layout of the argument.
+static LogicalResult forwardReadOnlyCopy(memref::CopyOp copyOp,
+                                         memref::AllocOp allocOp,
+                                         PatternRewriter &rewriter) {
+  memref::CopyOp next;
+  SmallVector<memref::DeallocOp> deallocs;
+  for (OpOperand &use : allocOp->getUses()) {
+    Operation *user = use.getOwner();
+    if (user == copyOp.getOperation())
+      continue;
+    if (auto dealloc = dyn_cast<memref::DeallocOp>(user)) {
+      deallocs.push_back(dealloc);
+      continue;
+    }
+    auto copy = dyn_cast<memref::CopyOp>(user);
+    if (!copy || copy.getSource() != allocOp.getResult() || next)
+      return failure();
+    next = copy;
+  }
+  if (!next || next->getBlock() != copyOp->getBlock() ||
+      !copyOp->isBeforeInBlock(next))
+    return failure();
+  for (Operation *op = copyOp->getNextNode(); op != next.getOperation();
+       op = op->getNextNode())
+    if (!isa<memref::AllocOp>(op) && !isMemoryEffectFree(op))
+      return failure();
+
+  rewriter.modifyOpInPlace(
+      next, [&] { next.getSourceMutable().assign(copyOp.getSource()); });
+  for (memref::DeallocOp dealloc : deallocs)
+    rewriter.eraseOp(dealloc);
+  rewriter.eraseOp(copyOp);
+  rewriter.eraseOp(allocOp);
+  return success();
+}
+
 // Pattern to eliminate memref.copy from function arguments to allocations
 struct EliminateMemRefCopyPattern : public OpRewritePattern<memref::CopyOp> {
   using OpRewritePattern<memref::CopyOp>::OpRewritePattern;
@@ -128,6 +209,16 @@ struct EliminateMemRefCopyPattern : public OpRewritePattern<memref::CopyOp> {
     memref::AllocOp allocOp = dest.getDefiningOp<memref::AllocOp>();
     if (!allocOp)
       return failure();
+
+    // The replacement below casts the argument to the allocation's identity
+    // layout, which holds only if the argument's offset is 0. That is so for
+    // the buffers a graph updates in place (KV caches), which this pattern is
+    // for, but not for every argument: a parameter is a view into a packed
+    // parameter buffer at its own offset. A copy only read afterwards is
+    // kept: it reads the argument at its true offset, unless it only feeds
+    // another copy (forwardReadOnlyCopy).
+    if (!mayBeWritten(allocOp.getResult(), copyOp.getOperation()))
+      return forwardReadOnlyCopy(copyOp, allocOp, rewriter);
 
     // Verify that the types are compatible (same shape and element type)
     auto sourceType = dyn_cast<MemRefType>(source.getType());

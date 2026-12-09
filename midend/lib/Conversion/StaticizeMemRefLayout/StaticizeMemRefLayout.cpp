@@ -80,9 +80,9 @@ public:
       if (!sourceType || !hasDynamicLayout(sourceType))
         return;
 
-      // Check if source comes from a reinterpret_cast
-      Operation *defOp = source.getDefiningOp();
-      auto reinterpretOp = dyn_cast<memref::ReinterpretCastOp>(defOp);
+      // Check if source comes from a reinterpret_cast (not, e.g., a function
+      // argument, which has no defining operation)
+      auto reinterpretOp = source.getDefiningOp<memref::ReinterpretCastOp>();
       if (!reinterpretOp)
         return;
 

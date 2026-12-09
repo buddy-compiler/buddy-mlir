@@ -84,6 +84,34 @@ module {
     return %val : f32
   }
 
+  // A copy that is only read is kept: replacing it would cast the argument
+  // to the allocation's identity layout, which drops a nonzero offset (a
+  // parameter is a view at its offset in the packed parameter buffer).
+  func.func @test_read_only_copy_kept(%arg0: memref<4x1x2xf32, strided<[?, ?, ?], offset: ?>>) -> f32 {
+    %alloc = memref.alloc() : memref<4x1x2xf32>
+    memref.copy %arg0, %alloc : memref<4x1x2xf32, strided<[?, ?, ?], offset: ?>> to memref<4x1x2xf32>
+    %rc = memref.reinterpret_cast %alloc to offset: [0], sizes: [4, 1], strides: [2, 1] : memref<4x1x2xf32> to memref<4x1xf32, strided<[2, 1]>>
+    %c0 = arith.constant 0 : index
+    %val = memref.load %rc[%c0, %c0] : memref<4x1xf32, strided<[2, 1]>>
+    memref.dealloc %alloc : memref<4x1x2xf32>
+    return %val : f32
+  }
+
+  // A snapshot of the argument that is only copied on into the buffer the
+  // function updates (bufferization's snapshot of a KV cache): the second
+  // copy reads the argument, and then the updated buffer is the argument.
+  func.func @test_snapshot_chain_forwarded(%arg0: memref<4xf32, strided<[?], offset: ?>>) -> memref<4xf32> {
+    %c0 = arith.constant 0 : index
+    %cst = arith.constant 1.0 : f32
+    %snapshot = memref.alloc() : memref<4xf32>
+    memref.copy %arg0, %snapshot : memref<4xf32, strided<[?], offset: ?>> to memref<4xf32>
+    %updated = memref.alloc() : memref<4xf32>
+    memref.copy %snapshot, %updated : memref<4xf32> to memref<4xf32>
+    memref.dealloc %snapshot : memref<4xf32>
+    memref.store %cst, %updated[%c0] : memref<4xf32>
+    return %updated : memref<4xf32>
+  }
+
   // Both allocations are snapshots. Replacing them with the function
   // arguments would turn the second write into a read of the already modified
   // first argument and break swap semantics.
@@ -174,6 +202,19 @@ module {
 // CHECK: memref.alloc
 // CHECK: memref.load
 // CHECK: memref.copy
+// CHECK: return
+
+// CHECK-LABEL: func.func @test_read_only_copy_kept
+// CHECK: memref.alloc
+// CHECK: memref.copy
+// CHECK: memref.reinterpret_cast %{{.*}} to offset: [0]
+// CHECK: memref.load
+// CHECK: return
+
+// CHECK-LABEL: func.func @test_snapshot_chain_forwarded
+// CHECK-NOT: memref.alloc
+// CHECK-NOT: memref.copy
+// CHECK: memref.store
 // CHECK: return
 
 // CHECK-LABEL: func.func @test_swap_preserves_snapshots
