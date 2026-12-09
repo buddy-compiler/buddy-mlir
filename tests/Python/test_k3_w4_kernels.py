@@ -201,6 +201,29 @@ w = k3_w4.pack_q4((rng.standard_normal((128, 256)) * 0.1).astype(numpy.float32))
 print("plain residual: bit-identical", numpy.array_equal(yr, h + y))
 # CHECK: plain residual: bit-identical True
 
+# One row with fewer tiles than threads: K split into parts over the
+# threads (_tiles_ksplit), with the bias and the fused residual.
+plain = k3_w4.kernel_spec("plain", 1, 1024, [256], False, 8)
+biased = k3_w4.kernel_spec("plain", 1, 1024, [256], True, 8)
+res = dict(plain, name=plain["name"] + "_res", residual=True)
+print("ksplit parts:", k3_w4._ksplit(plain))
+ee = jit([plain, biased, res])
+x = rng.standard_normal((1, 1024)).astype(numpy.float32)
+h = rng.standard_normal((1, 256)).astype(numpy.float32)
+b = rng.standard_normal(256).astype(numpy.float32)
+wf = (rng.standard_normal((1024, 256)) * 0.1).astype(numpy.float32)
+w = k3_w4.pack_q4(wf)
+(y,) = call(ee, plain["name"], 1, [2], x, w)
+report("ksplit plain", y, ref_matmul(x, wf), 1e-5)
+(y,) = call(ee, biased["name"], 1, [2], x, w, b)
+report("ksplit bias", y, ref_matmul(x, wf) + b, 1e-5)
+(y,) = call(ee, res["name"], 1, [2], x, w, h)
+report("ksplit residual", y, ref_matmul(x, wf) + h, 1e-5)
+# CHECK: ksplit parts: 4
+# CHECK-NEXT: ksplit plain: (1, 256) error ok
+# CHECK-NEXT: ksplit bias: (1, 256) error ok
+# CHECK-NEXT: ksplit residual: (1, 256) error ok
+
 # The lm_head of a prefill chunk ("prefill_logits") computes nothing after
 # buddy_set_prefill_logits(0), and its logits again after (1).
 lm = k3_w4.kernel_spec("plain", 1, 64, [256], False, THREADS)

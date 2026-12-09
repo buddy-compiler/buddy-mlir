@@ -186,6 +186,7 @@ class A210Rewriter(k3_w4._Rewriter):
     one for those of one; A210Rewriter.cores)."""
 
     PREFIX = "a210"
+    NARROW_KERNELS = False  # no _narrow_fn among the A210 kernels
     weights = {"prefill": None, "decode": None}
     cores = None
 

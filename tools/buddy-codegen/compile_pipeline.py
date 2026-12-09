@@ -580,6 +580,8 @@ def build_stages(
             "-lower-linalg-to-vir=exp-only=true",
             "-lower-vir-to-vector=vector-width=32",
             "-approximate-vector-exp",
+            # the views of the VIR loops, as -one-shot-bufferize's above
+            "-expand-strided-metadata",
         ]
 
     opts.extend(lower_to_llvm(arena))
