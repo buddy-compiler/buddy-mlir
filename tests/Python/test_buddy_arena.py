@@ -59,6 +59,9 @@ static Buf call(intptr_t n) {
   return b;
 }
 
+void *_mlir_memref_to_llvm_alloc(size_t size);
+void _mlir_memref_to_llvm_free(void *ptr);
+
 int main(void) {
   Buf a = call(1000);
   Buf b = call(10);  // same call: after a
@@ -67,6 +70,17 @@ int main(void) {
   buddy_arena_reset();
   Buf c = call(1000);  // next call: reuses a's memory
   printf("after reset, same address: %d\n", c.aligned == a.aligned);
+  // a free gives back the last buffer allocated (a kernel's scratch freed
+  // in reverse order), not an earlier one
+  buddy_arena_reset();
+  void *x = _mlir_memref_to_llvm_alloc(100);
+  void *y = _mlir_memref_to_llvm_alloc(100);
+  _mlir_memref_to_llvm_free(y);
+  void *z = _mlir_memref_to_llvm_alloc(100);
+  printf("last buffer freed, reused: %d\n", z == y);
+  _mlir_memref_to_llvm_free(x);
+  void *w = _mlir_memref_to_llvm_alloc(100);
+  printf("earlier buffer freed, kept: %d\n", (char *)w > (char *)z);
   return 0;
 }
 """
@@ -148,6 +162,8 @@ print(run.stdout + run.stderr)
 # CHECK-NEXT: second buffer after the first: 1
 # CHECK-NEXT: n=1000 sum=1000 aligned64=1
 # CHECK-NEXT: after reset, same address: 1
+# CHECK-NEXT: last buffer freed, reused: 1
+# CHECK-NEXT: earlier buffer freed, kept: 1
 # CHECK-NEXT: [BuddyArena] largest call: 0 MiB of 64 MiB reserved
 
 # A call that needs more than the reserved range stops with a message.

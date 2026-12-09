@@ -18,13 +18,15 @@
 // "arena": true (docs/ModelMemoryOptions.md). The model is then lowered with
 // -finalize-memref-to-llvm=use-generic-functions=true and without the buffer
 // deallocation passes, so every buffer it allocates comes from the functions
-// below: allocations bump a pointer in one reserved address range, frees do
-// nothing, and the generated ModelSession calls buddy_arena_reset() before
-// each forward call, after it has copied out the results of the previous one.
-//
-// The arena holds all the buffers of one call at once: its size is the sum of
-// the allocations of a call, not their peak. Only the pages that are touched
-// take memory; they stay mapped and are reused by the next calls.
+// below: allocations bump a pointer in one reserved address range, and the
+// generated ModelSession calls buddy_arena_reset() before each forward call,
+// after it has copied out the results of the previous one. A free gives its
+// buffer back only when it is the last one allocated (the scratch buffers a
+// kernel frees in the reverse order of their allocations); the others are
+// freed with the whole call. The arena holds the call's other buffers at
+// once: its size is the sum of those allocations, not their peak. Only the
+// pages that are touched take memory; they stay mapped and are reused by the
+// next calls.
 //
 // Environment:
 //   BUDDY_ARENA_RESERVE_MB   address range reserved (default 16384)
@@ -110,12 +112,18 @@ void buddy_arena_reset(void) {
     arenaHigh = u;
 }
 
+// Each buffer is preceded by its range [start, end) of offsets in the arena
+// (the 16 bytes before it), which a free reads.
+typedef struct {
+  size_t start, end;
+} ArenaHeader;
+
 HIDDEN void *_mlir_memref_to_llvm_aligned_alloc(size_t alignment, size_t size) {
   if (alignment < 64)
     alignment = 64;
-  // Room for the alignment, in multiples of 64 bytes so that the next
-  // allocation starts 64-byte aligned.
-  size_t need = (size + alignment + 63) & ~(size_t)63;
+  // Room for the header and the alignment, in multiples of 64 bytes so that
+  // the next allocation starts 64-byte aligned.
+  size_t need = (size + alignment + 64 + 63) & ~(size_t)63;
   size_t offset = atomic_fetch_add(&arenaUsed, need);
   if (offset + need > arenaSize) {
     fprintf(stderr,
@@ -124,12 +132,26 @@ HIDDEN void *_mlir_memref_to_llvm_aligned_alloc(size_t alignment, size_t size) {
             arenaSize >> 20);
     abort();
   }
-  uintptr_t p = (uintptr_t)(arenaBase + offset);
-  return (void *)((p + alignment - 1) & ~(uintptr_t)(alignment - 1));
+  if (offset + need > arenaHigh) // statistics only: races are harmless
+    arenaHigh = offset + need;
+  uintptr_t p = (uintptr_t)(arenaBase + offset) + 64;
+  p = (p + alignment - 1) & ~(uintptr_t)(alignment - 1);
+  ArenaHeader *h = (ArenaHeader *)p - 1;
+  h->start = offset;
+  h->end = offset + need;
+  return (void *)p;
 }
 
 HIDDEN void *_mlir_memref_to_llvm_alloc(size_t size) {
   return _mlir_memref_to_llvm_aligned_alloc(64, size);
 }
 
-HIDDEN void _mlir_memref_to_llvm_free(void *ptr) { (void)ptr; }
+// Gives the buffer back if it is the last one allocated (nothing allocated
+// after it, even by another thread: the compare-and-swap then fails).
+HIDDEN void _mlir_memref_to_llvm_free(void *ptr) {
+  if (!ptr)
+    return;
+  ArenaHeader *h = (ArenaHeader *)ptr - 1;
+  size_t end = h->end;
+  atomic_compare_exchange_strong(&arenaUsed, &end, h->start);
+}
