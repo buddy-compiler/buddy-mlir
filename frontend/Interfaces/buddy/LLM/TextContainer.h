@@ -24,6 +24,7 @@
 #define FRONTEND_INTERFACES_BUDDY_LLM_TEXTCONTAINER
 
 #include "buddy/Core/Container.h"
+#include <algorithm>
 #include <cctype>
 #include <fstream>
 #include <iostream>
@@ -92,6 +93,15 @@ public:
   // <|image_pad|>}<|vision_end|>{prompt}<|im_end|>\n<|im_start|>assistant\n
   void tokenizeQwen3VL(const std::string &vocab, size_t length,
                        size_t numImageTokens);
+  // Qwen4 Tokenizer
+  // Tokenizes the prompt with the byte-level BPE encoder of tokenizeQwen3()
+  // and the Qwen4 vocabulary (that of Qwen3.5), and wraps it in the Qwen4
+  // chat scaffold: <|im_start|>system\nReasoning effort is set to
+  // {effort}.<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n
+  // <|im_start|>assistant\n<think>, followed by </think> when the effort is
+  // "off" (no reasoning). `reasoningEffort`: "off", "low", "high", "xhigh".
+  void tokenizeQwen4(const std::string &vocab, size_t length,
+                     const std::string &reasoningEffort = "off");
   // Gemma4 Tokenizer
   // This function is designed for tokenizing input text for Gemma4 models.
   // Uses SentencePiece-style BPE with '▁' as the space replacement character.
@@ -105,6 +115,9 @@ public:
   std::string revertWhisper();
   std::string revertDeepSeekR1();
   std::string revertQwen3();
+  // The byte-level BPE decoding of revertQwen3(), up to Qwen4's
+  // <|endoftext|> (248044).
+  std::string revertQwen4();
   std::string revertGemma4();
 
   // Get sequence length
@@ -177,6 +190,14 @@ private:
   // Converts the input raw string into a BPE-encoded string (handles spaces,
   // newlines, and multi-byte characters)
   std::string bytes_to_bpe_string(const std::string &input);
+
+  // The token ids of `text` (raw UTF-8) by the DP longest-match search over
+  // its byte-level BPE string that tokenizeQwen3() uses; the vocabulary must
+  // be loaded.
+  std::vector<size_t> encodeBpeDP(const std::string &text);
+  // Decodes token ids to UTF-8 by the byte-level BPE mapping, stopping at
+  // the id `stopId`.
+  std::string decodeBpe(int stopId);
 
   // Process a token and store its corresponding value in the container.
   // This function takes a token as input and find its corresponding value in
@@ -896,6 +917,141 @@ template <typename T, size_t N> std::string Text<T, N>::revertQwen3() {
     dst.erase(0, 1);
   }
   return dst;
+}
+
+template <typename T, size_t N>
+std::vector<size_t> Text<T, N>::encodeBpeDP(const std::string &text) {
+  const std::string bpe = this->bytes_to_bpe_string(text);
+  const int n = bpe.length();
+  std::vector<float> score(n + 1, -1e10);
+  std::vector<size_t> prevTokenId(n + 1, 0);
+  std::vector<int> prevPos(n + 1, 0);
+  score[0] = 0;
+  for (int i = 0; i < n; i++) {
+    if (score[i] < -1e9)
+      continue;
+    for (int subLen = 1; subLen <= std::min(64, n - i); subLen++) {
+      auto it = tokenToIdMap.find(bpe.substr(i, subLen));
+      if (it == tokenToIdMap.end())
+        continue;
+      const float current = score[i] + (float)subLen * subLen;
+      if (current > score[i + subLen]) {
+        score[i + subLen] = current;
+        prevTokenId[i + subLen] = it->second;
+        prevPos[i + subLen] = i;
+      }
+    }
+  }
+  std::vector<size_t> res;
+  for (int curr = n; curr > 0;) {
+    if (score[curr] < -1e9) {
+      curr--;
+      continue;
+    }
+    res.push_back(prevTokenId[curr]);
+    curr = prevPos[curr];
+  }
+  return std::vector<size_t>(res.rbegin(), res.rend());
+}
+
+template <typename T, size_t N>
+void Text<T, N>::tokenizeQwen4(const std::string &vocab, size_t length,
+                               const std::string &reasoningEffort) {
+  this->offset = 0;
+  this->sizes[0] = 1;
+  this->sizes[1] = length;
+  this->setStrides();
+  this->allocated = (T *)malloc(sizeof(T) * this->product(this->sizes));
+  this->aligned = this->allocated;
+
+  const size_t imStart = 248045, imEnd = 248046, newline = 198;
+  const size_t thinkOpen = 248068, thinkClose = 248069;
+  this->bos = imStart;
+  this->eos = imEnd;
+  this->pad = 248044; // <|endoftext|>
+  if (reasoningEffort != "off" && reasoningEffort != "low" &&
+      reasoningEffort != "high" && reasoningEffort != "xhigh")
+    throw std::invalid_argument("Qwen4 reasoning effort must be off, low, "
+                                "high or xhigh, not " +
+                                reasoningEffort);
+  loadVocab(vocab);
+
+  std::vector<size_t> ids;
+  auto text = [&](const std::string &s) {
+    for (size_t id : encodeBpeDP(s))
+      ids.push_back(id);
+  };
+  ids.push_back(imStart);
+  text("system\nReasoning effort is set to " + reasoningEffort + ".");
+  ids.push_back(imEnd);
+  ids.push_back(newline);
+  ids.push_back(imStart);
+  text("user\n" + this->str);
+  ids.push_back(imEnd);
+  ids.push_back(newline);
+  ids.push_back(imStart);
+  text("assistant\n");
+  ids.push_back(thinkOpen);
+  if (reasoningEffort == "off")
+    ids.push_back(thinkClose);
+  if (ids.size() > length)
+    throw std::length_error("Qwen4 prompt of " + std::to_string(ids.size()) +
+                            " tokens exceeds " + std::to_string(length));
+  tokenCnt = 0;
+  for (size_t id : ids)
+    this->aligned[tokenCnt++] = id;
+  for (size_t i = tokenCnt; i < length; i++)
+    this->aligned[i] = this->pad;
+}
+
+template <typename T, size_t N> std::string Text<T, N>::revertQwen4() {
+  return decodeBpe(248044);
+}
+
+template <typename T, size_t N> std::string Text<T, N>::decodeBpe(int stopId) {
+  constexpr unsigned int kMaxBpeCodePoint = 323;
+  std::vector<unsigned char> bytes;
+  for (size_t i = 0; i < this->tokenCnt; i++) {
+    const int id = this->aligned[i];
+    if (id == stopId)
+      break;
+    if (id < 0 || (size_t)id >= this->idToTokenVec.size())
+      continue;
+    const std::string &token = this->idToTokenVec[id];
+    for (size_t j = 0; j < token.length();) {
+      const unsigned char c = (unsigned char)token[j];
+      unsigned int code = 0;
+      size_t len = 0;
+      if (c < 0x80) {
+        code = c;
+        len = 1;
+      } else if ((c & 0xE0) == 0xC0) {
+        len = 2;
+        code = (c & 0x1F) << 6;
+      } else if ((c & 0xF0) == 0xE0) {
+        len = 3;
+        code = (c & 0x0F) << 12;
+      } else if ((c & 0xF8) == 0xF0) {
+        len = 4;
+        code = (c & 0x07) << 18;
+      } else {
+        j++;
+        continue;
+      }
+      if (j + len > token.length())
+        break;
+      for (size_t k = 1; k < len; ++k)
+        code |= (unsigned int)(token[j + k] & 0x3F) << (6 * (len - 1 - k));
+      if (code <= kMaxBpeCodePoint) {
+        bytes.push_back(this->revert_single_bpe_char(code));
+      } else {
+        for (size_t k = 0; k < len; ++k)
+          bytes.push_back((unsigned char)token[j + k]);
+      }
+      j += len;
+    }
+  }
+  return std::string(bytes.begin(), bytes.end());
 }
 
 template <typename T, size_t N>

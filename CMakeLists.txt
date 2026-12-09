@@ -225,6 +225,11 @@ option(BUDDY_BUILD_QWEN3_VL_MOE_MODEL
   "Build models/qwen3_vl_moe (qwen3_vl_moe_model.so, .rax, runner)"
   OFF)
 
+# Qwen4-MoE text decoder (buddy-codegen, w4g32 on the K3). Off by default.
+option(BUDDY_BUILD_QWEN4_MOE_MODEL
+  "Build models/qwen4_moe (qwen4_moe_model.so, .rax, runner)"
+  OFF)
+
 set(_buddy_require_jpeg OFF)
 set(_buddy_require_png OFF)
 

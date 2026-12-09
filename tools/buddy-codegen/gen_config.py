@@ -27,6 +27,7 @@
 import argparse
 import glob
 import json
+import math
 import os
 import sys
 
@@ -104,11 +105,19 @@ def text_decoder_config(hf: dict) -> dict:
     """The HF config of the model buddy-codegen builds: for a Qwen3-VL-MoE
     model (Qwen3VLMoeForConditionalGeneration), its text decoder as a
     Qwen3MoeForCausalLM, which it is for text-only input (the interleaved
-    MRoPE of three equal positions is the RoPE of that position); any other
+    MRoPE of three equal positions is the RoPE of that position); for a
+    Qwen4-MoE model (Qwen4MoeForConditionalGeneration), its text decoder as
+    a Qwen4MoeForCausalLM (tools/buddy-codegen/qwen4_moe.py); any other
     config unchanged."""
-    if (hf.get("architectures") or [None])[0] != (
-        "Qwen3VLMoeForConditionalGeneration"
-    ):
+    arch = (hf.get("architectures") or [None])[0]
+    if arch == "Qwen4MoeForConditionalGeneration":
+        text = dict(hf["text_config"])
+        text.update(
+            architectures=["Qwen4MoeForCausalLM"],
+            tie_word_embeddings=hf.get("tie_word_embeddings", False),
+        )
+        return text
+    if arch != "Qwen3VLMoeForConditionalGeneration":
         return hf
     text = dict(hf["text_config"])
     text.pop("rope_scaling", None)
@@ -134,6 +143,7 @@ def resolve_model_path(config: dict) -> str:
         "deepseek_r1": "DEEPSEEKR1_MODEL_PATH",
         "qwen3": "QWEN3_MODEL_PATH",
         "qwen3_vl_moe": "QWEN3_VL_MOE_MODEL_PATH",
+        "qwen4_moe": "QWEN4_MOE_MODEL_PATH",
     }.get(config.get("model_family"))
     return (os.environ.get(model_env) if model_env else None) or config[
         "hf_model_path"
@@ -325,16 +335,17 @@ W4G32_IME_ROWS = 64
 def derive_prefill_ime(spec: dict, variant: str, prefill_chunk: int) -> bool:
     """Opt-in "prefill_ime" (docs/K3DeepSeekR1.md): the prefill tiles of
     w4g32 run on the matrix engine of the SpacemiT K3 A100 cores, on a second
-    copy of the weights in the IME layout."""
+    copy of the weights in the IME layout, W4G32_IME_ROWS rows per call
+    (a chunk of more rows in blocks of that many)."""
     raw = spec.get("prefill_ime", False)
     if not isinstance(raw, bool):
         raise ValueError(f"prefill_ime must be true or false, got {raw!r}")
     if raw and variant != "w4g32":
         raise ValueError("prefill_ime needs the variant w4g32")
-    if raw and prefill_chunk != W4G32_IME_ROWS:
+    if raw and prefill_chunk % W4G32_IME_ROWS:
         raise ValueError(
-            f"prefill_ime needs prefill_chunk {W4G32_IME_ROWS}, "
-            f"got {prefill_chunk}"
+            f"prefill_ime needs prefill_chunk to be a multiple of "
+            f"{W4G32_IME_ROWS}, got {prefill_chunk}"
         )
     return raw
 
@@ -433,10 +444,12 @@ def w4g32_param_counts(hf: dict, prefill_chunk: int, ime: bool) -> dict:
     models and the prefill_chunk (derive_prefill_chunk) the kernels do not
     support."""
     arch = (hf.get("architectures") or ["?"])[0]
+    if arch == "Qwen4MoeForCausalLM":
+        return qwen4_w4g32_param_counts(hf, prefill_chunk, ime)
     if arch not in ("Qwen2ForCausalLM", "Qwen3MoeForCausalLM"):
         raise ValueError(
-            f"w4g32 supports Qwen2ForCausalLM and Qwen3MoeForCausalLM "
-            f"models, not {arch}"
+            f"w4g32 supports Qwen2ForCausalLM, Qwen3MoeForCausalLM and "
+            f"Qwen4MoeForCausalLM models, not {arch}"
         )
     moe = arch == "Qwen3MoeForCausalLM"
     if hf.get("tie_word_embeddings"):
@@ -503,6 +516,146 @@ def w4g32_param_counts(hf: dict, prefill_chunk: int, ime: bool) -> dict:
         f32_layer += heads * d + 2 * kv  # the q / k / v biases
     f32 = vocab * h + layers * f32_layer + h + d // 2
     return {"f32_elements": f32, "i8_elements": i8}
+
+
+def qwen4_w4g32_param_counts(hf: dict, prefill_chunk: int, ime: bool) -> dict:
+    """w4g32 buffer sizes of a Qwen4-MoE text decoder traced through
+    qwen4_moe.Qwen4Step (graph/transform/k3_w4.py): the Linear weights
+    [K, N] with N % 128 == 0 become int4 tiles (K * N * 9 / 16 bytes), with
+    `ime` a second copy in the IME layout for those whose prefill kernel
+    computes prefill_chunk rows (not the LM head and the final mixer, which
+    see the last row, nor the experts); the experts are packed per MoE
+    block, the shared expert as one more; the narrower Linears (the
+    linear-attention decay and gate, padded to 32 columns each, the
+    hyper-connection injection weights, the shared-expert gate), the
+    routers, the norms, the convolutions and the embedding stay f32. The
+    n-gram table is not a parameter (the runtime looks it up)."""
+    if hf.get("tie_word_embeddings"):
+        raise ValueError("w4g32 does not support tie_word_embeddings")
+    if not prefill_chunk or prefill_chunk % W4G32_CHUNK_MULTIPLE:
+        raise ValueError(
+            f"w4g32 needs prefill_chunk to be a multiple of "
+            f"{W4G32_CHUNK_MULTIPLE}, got {prefill_chunk}"
+        )
+    if not hf.get("norm_topk_prob", True):
+        raise ValueError("w4g32 needs norm_topk_prob")
+    h = hf["hidden_size"]
+    vocab = hf["vocab_size"]
+    hc = hf["hc_count"] * h
+    lowrank = hf["hc_lowrank"]
+    d = hf["head_dim"]
+    hq, hkv = hf["num_attention_heads"], hf["num_key_value_heads"]
+    kd = hf["linear_num_key_heads"] * hf["linear_key_head_dim"]
+    vd = hf["linear_num_value_heads"] * hf["linear_value_head_dim"]
+    hv = hf["linear_num_value_heads"]
+    conv = 2 * kd + vd
+    experts = hf["num_experts"]
+    inter = hf["moe_intermediate_size"]
+    if hf["shared_expert_intermediate_size"] != inter:
+        raise ValueError(
+            "w4g32 packs the shared expert with the experts: it needs "
+            "shared_expert_intermediate_size == moe_intermediate_size"
+        )
+    ple_dim = hf["ple_embed_dim"]
+    rotary = int(d * hf["rope_parameters"].get("partial_rotary_factor", 1.0))
+
+    dense, single, f32 = [], [], 0  # (K, N): prefill m rows / one row
+
+    def tiled(k, n):
+        if k % 32 or n % 128:
+            raise ValueError(
+                f"w4g32 needs Linear weights [K, N] with K % 32 == 0 and "
+                f"N % 128 == 0, got [{k}, {n}]"
+            )
+
+    for i, kind in enumerate(hf["layer_types"]):
+        # the two hyper connections: norm, down, up (int4), injection (f32)
+        dense += [(hc, lowrank), (lowrank, hc)] * 2
+        f32 += 2 * (hc + hc * hf["hc_count"])
+        if kind == "linear_attention":
+            dense += [(h, conv), (h, vd), (vd, h)]  # qkv, z, out
+            # a, b (one f32 kernel, each padded to whole vectors of 32
+            # columns: k3_w4 rewrite_narrow); the conv; dt_bias, A_log; the
+            # gated norm
+            f32 += 2 * h * (hv + -hv % 32) + conv * hf["linear_conv_kernel_dim"]
+            f32 += 2 * hv + hf["linear_value_head_dim"]
+        else:
+            dense += [(h, 2 * hq * d + 2 * hkv * d), (hq * d, h)]  # qkv, o
+            f32 += 2 * d  # q_norm, k_norm
+        # the MoE block: the router as bf16 bytes (k3_w4 rewrite_moe: its
+        # values are bf16 in a bf16 checkpoint) and the shared expert's
+        # gate f32; the shared expert is packed with the experts (one more)
+        f32 += h
+        if i + 1 in hf["ple_layer_ids"]:
+            dense += [(ple_dim, hc), (ple_dim, h)]  # key, value
+            f32 += 3 * hc + hc * hf["ple_conv_kernel_size"]
+    single += [(hc, lowrank), (lowrank, hc), (h, vocab)]  # mixer, LM head
+    # mixer norm, embedding, inv_freq, the zero RoPE of the attention kernel
+    f32 += hc + vocab * h + rotary // 2
+    if any(kind != "linear_attention" for kind in hf["layer_types"]):
+        f32 += d // 2
+    for k, n in dense + single:
+        tiled(k, n)
+    tiled(h, inter)
+    tiled(inter, h)
+    i8 = sum(k * n for k, n in dense) * (2 if ime else 1)
+    i8 += sum(k * n for k, n in single)
+    i8 += len(hf["layer_types"]) * (experts + 1) * 3 * h * inter
+    routers = len(hf["layer_types"]) * 2 * h * experts  # bf16 bytes
+    return {"f32_elements": f32, "i8_elements": i8 * 9 // 16 + routers}
+
+
+def _is_prime(value: int) -> bool:
+    if value < 2:
+        return False
+    if value % 2 == 0:
+        return value == 2
+    return all(value % d for d in range(3, math.isqrt(value) + 1, 2))
+
+
+def qwen4_ngram_rows(hf: dict) -> int:
+    """The rows of the n-gram table of the (single) PLE layer of a Qwen4-MoE
+    model, as transformers' Qwen4MoeTextNGramEmbedding sizes it: head h has
+    the (h + 1)-th prime after ngram_vocab_size_base - 1 rows, the total
+    padded to make_ngram_vocab_size_divisible_by."""
+    if len(hf["ple_layer_ids"]) != 1:
+        raise ValueError("qwen4: one PLE layer expected")
+    heads = (hf["ngram_size"] - 1) * hf["heads_per_ngram"]
+    total, prime = 0, hf["ngram_vocab_size_base"] - 1
+    for _ in range(heads):
+        prime += 1
+        while not _is_prime(prime):
+            prime += 1
+        total += prime
+    div = hf.get("make_ngram_vocab_size_divisible_by", 1)
+    return -(-total // div) * div
+
+
+def qwen4_extras(hf: dict) -> dict:
+    """The config fields of a Qwen4-MoE model besides the weights: the
+    n-gram table the session maps (written by import_model.py, a constant
+    of the manifest after the weights), the routers stored as bf16
+    ("router_bf16", k3_w4 rewrite_moe: the values of the bf16 checkpoint)
+    and two Linears of one input as one kernel ("merge_pairs")."""
+    heads = (hf["ngram_size"] - 1) * hf["heads_per_ngram"]
+    dim = hf["ple_embed_dim"] // heads
+    rows = qwen4_ngram_rows(hf)
+    ngram_file = "ngram-q8.data"
+    return {
+        "qwen4": {"ngram_file": ngram_file, "ngram_rows": rows},
+        "router_bf16": True,
+        # its linear-attention qkv and z as one kernel (k3_w4 rewrite_qkv)
+        "merge_pairs": True,
+        # int8 rows, then one f32 scale per row
+        "extra_constants": [
+            {
+                "tag": "ngram_table",
+                "file": ngram_file,
+                "mlir_type": "i8",
+                "num_elements": rows * (dim + 4),
+            }
+        ],
+    }
 
 
 def derive_tiered_kv_cache(spec: dict) -> dict:
@@ -958,7 +1111,13 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
     if prefill_chunk:
         model_id = f"{model_id}_prefill_chunk{prefill_chunk}"
 
+    extras = (
+        qwen4_extras(hf)
+        if (hf.get("architectures") or [None])[0] == "Qwen4MoeForCausalLM"
+        else {}
+    )
     return {
+        **extras,
         "model_family": model_family,
         "variant": variant,
         "model_id": model_id,

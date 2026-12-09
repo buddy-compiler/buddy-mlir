@@ -152,7 +152,7 @@ print({k: (len(v), str(v.dtype)) for k, v in buckets.items()})
 # "prefill_ime": the prefill kernels of 64 rows run on the matrix engine, on
 # a second, IME-layout copy of their weights, and so does the prefill
 # attention; the LM head (one row in prefill) and decode keep the tile layout.
-# CHECK: ime chunk 32: ValueError: prefill_ime needs prefill_chunk 64, got 32
+# CHECK: ime chunk 32: ValueError: prefill_ime needs prefill_chunk to be a multiple of 64, got 32
 print("ime chunk 32:", error(prefill_ime=True))
 # CHECK-NEXT: ime f32: ValueError: prefill_ime needs the variant w4g32
 print(
