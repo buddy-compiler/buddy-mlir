@@ -84,6 +84,19 @@ module {
     return %val : f32
   }
 
+  // A copy that is only read is kept: replacing it would cast the argument
+  // to the allocation's identity layout, which drops a nonzero offset (a
+  // parameter is a view at its offset in the packed parameter buffer).
+  func.func @test_read_only_copy_kept(%arg0: memref<4x1x2xf32, strided<[?, ?, ?], offset: ?>>) -> f32 {
+    %alloc = memref.alloc() : memref<4x1x2xf32>
+    memref.copy %arg0, %alloc : memref<4x1x2xf32, strided<[?, ?, ?], offset: ?>> to memref<4x1x2xf32>
+    %rc = memref.reinterpret_cast %alloc to offset: [0], sizes: [4, 1], strides: [2, 1] : memref<4x1x2xf32> to memref<4x1xf32, strided<[2, 1]>>
+    %c0 = arith.constant 0 : index
+    %val = memref.load %rc[%c0, %c0] : memref<4x1xf32, strided<[2, 1]>>
+    memref.dealloc %alloc : memref<4x1x2xf32>
+    return %val : f32
+  }
+
   // Both allocations are snapshots. Replacing them with the function
   // arguments would turn the second write into a read of the already modified
   // first argument and break swap semantics.
@@ -174,6 +187,13 @@ module {
 // CHECK: memref.alloc
 // CHECK: memref.load
 // CHECK: memref.copy
+// CHECK: return
+
+// CHECK-LABEL: func.func @test_read_only_copy_kept
+// CHECK: memref.alloc
+// CHECK: memref.copy
+// CHECK: memref.reinterpret_cast %{{.*}} to offset: [0]
+// CHECK: memref.load
 // CHECK: return
 
 // CHECK-LABEL: func.func @test_swap_preserves_snapshots

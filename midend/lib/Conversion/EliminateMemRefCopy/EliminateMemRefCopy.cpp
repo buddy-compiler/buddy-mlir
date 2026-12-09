@@ -34,6 +34,9 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/CallInterfaces.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -82,6 +85,38 @@ static bool areAllUsesDominatedBy(Value value, Operation *dominator,
   return true;
 }
 
+// Whether the memory of `value` may be written by an operation other than
+// `ignored`: through a write effect on it or on a view of it, by an operation
+// whose effects are unknown, or after it leaves the function (returned, or
+// passed to a call).
+static bool mayBeWritten(Value value, Operation *ignored) {
+  for (OpOperand &use : value.getUses()) {
+    Operation *user = use.getOwner();
+    if (user == ignored || isa<memref::DeallocOp>(user))
+      continue;
+    if (user->hasTrait<OpTrait::ReturnLike>() || isa<CallOpInterface>(user))
+      return true;
+    if (isa<ViewLikeOpInterface, memref::CastOp,
+            memref::ExtractStridedMetadataOp>(user)) {
+      for (Value result : user->getResults())
+        if (isa<BaseMemRefType>(result.getType()) &&
+            mayBeWritten(result, ignored))
+          return true;
+      continue;
+    }
+    auto effects = dyn_cast<MemoryEffectOpInterface>(user);
+    if (!effects)
+      return true;
+    SmallVector<MemoryEffects::EffectInstance> instances;
+    effects.getEffectsOnValue(value, instances);
+    if (llvm::any_of(instances, [](const MemoryEffects::EffectInstance &e) {
+          return isa<MemoryEffects::Write>(e.getEffect());
+        }))
+      return true;
+  }
+  return false;
+}
+
 // Pattern to eliminate memref.copy from function arguments to allocations
 struct EliminateMemRefCopyPattern : public OpRewritePattern<memref::CopyOp> {
   using OpRewritePattern<memref::CopyOp>::OpRewritePattern;
@@ -127,6 +162,15 @@ struct EliminateMemRefCopyPattern : public OpRewritePattern<memref::CopyOp> {
     // Check if destination is an allocation
     memref::AllocOp allocOp = dest.getDefiningOp<memref::AllocOp>();
     if (!allocOp)
+      return failure();
+
+    // The replacement below casts the argument to the allocation's identity
+    // layout, which holds only if the argument's offset is 0. That is so for
+    // the buffers a graph updates in place (KV caches), which this pattern is
+    // for, but not for every argument: a parameter is a view into a packed
+    // parameter buffer at its own offset. A copy only read afterwards is
+    // kept: it reads the argument at its true offset.
+    if (!mayBeWritten(allocOp.getResult(), copyOp.getOperation()))
       return failure();
 
     // Verify that the types are compatible (same shape and element type)
