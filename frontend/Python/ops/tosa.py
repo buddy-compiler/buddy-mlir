@@ -3928,10 +3928,14 @@ def mean_op(node: MeanOp, symbol_table):
         return tosa.MulOp(result_type, input1, input2, shift)
 
     input_tensor = symbol_table.get((str(node.args[0]), 0))
-    keepdim = node.args[2]
-    dims = [x for x in node.args[1]]
-    if isinstance(dims, int):
-        dims = [dims]
+    # aten.mean.dim(x, dim, keepdim=False)
+    keepdim = (
+        node.args[2]
+        if len(node.args) > 2
+        else node.kwargs.get("keepdim", False)
+    )
+    dims = node.args[1]
+    dims = [dims] if isinstance(dims, int) else list(dims)
 
     for dim_item_idx, _ in enumerate(dims):
         if dims[dim_item_idx] < 0:
@@ -3964,8 +3968,8 @@ def mean_op(node: MeanOp, symbol_table):
     )
 
     if not keepdim:
-        result_shp = ir.RankedTensorType(ret.results[0].type).shape
-        result_shp = [siz for siz in result_shp if siz != 1]
+        # the reduced dimensions dropped (only those: others may be 1 too)
+        result_shp = list(node.tensor_meta["shape"])
         reshape_operand = _create_shape_operand(result_shp)
         ret = tosa.ReshapeOp(ret.results[0], reshape_operand)
 
