@@ -59,6 +59,38 @@ def _(x, idx, w, gate_up, down):
     return torch.empty_like(x)
 
 
+# A MoE block with a gated shared expert (Qwen3-Next, Qwen4-MoE): the routed
+# experts as above plus
+#
+#   sigmoid(x[t] . shared_gate) * shared_down (silu(g) * u),
+#   [g; u] = shared_gate_up x[t]
+#
+# with shared_gate_up [2I, H] (the gate rows first), shared_down [H, I] and
+# shared_gate [1, H]. A backend can then compute the shared expert as one
+# more expert of the block (k3_w4.py: the same intermediate size I).
+@torch.library.custom_op("buddy::moe_experts_shared", mutates_args=())
+def moe_experts_shared(
+    x: torch.Tensor,
+    idx: torch.Tensor,
+    w: torch.Tensor,
+    gate_up: torch.Tensor,
+    down: torch.Tensor,
+    shared_gate_up: torch.Tensor,
+    shared_down: torch.Tensor,
+    shared_gate: torch.Tensor,
+) -> torch.Tensor:
+    inter = shared_down.shape[1]
+    gu = x @ shared_gate_up.t()
+    h = torch.nn.functional.silu(gu[:, :inter]) * gu[:, inter:]
+    shared = torch.sigmoid(x @ shared_gate.t()) * (h @ shared_down.t())
+    return moe_experts(x, idx, w, gate_up, down) + shared.to(x.dtype)
+
+
+@moe_experts_shared.register_fake
+def _(x, idx, w, gate_up, down, shared_gate_up, shared_down, shared_gate):
+    return torch.empty_like(x)
+
+
 def _experts_forward(self, hidden_states, top_k_index, top_k_weights):
     return torch.ops.buddy.moe_experts(
         hidden_states,

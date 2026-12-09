@@ -1274,7 +1274,105 @@ class MoEExpertsOp(Op):
     """
     The experts of a mixture-of-experts block, buddy::moe_experts
     (frontend/Python/moe.py): args (x, idx, w, gate_up, down), result
-    [T, H]. A backend replaces it with a kernel (graph/transform/k3_w4.py).
+    [T, H]; or buddy::moe_experts_shared, with a gated shared expert: args
+    (..., shared_gate_up, shared_down, shared_gate). A backend replaces it
+    with a kernel (graph/transform/k3_w4.py).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class GatedDeltaRuleOp(Op):
+    """
+    The gated delta rule of a linear-attention layer,
+    buddy::gated_delta_rule (frontend/Python/linear_attention.py): args
+    (q, k, v, g, beta, state), results (o, state'). A backend replaces it
+    with a kernel (graph/transform/k3_w4.py).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class CacheAttentionOp(Op):
+    """
+    Causal attention of new rows against a KV cache,
+    buddy::cache_attention (frontend/Python/cache_attention.py): args
+    (q, k, v, k_cache, v_cache, pos, scale), results (o, k_cache',
+    v_cache'). A backend replaces it with a kernel (graph/transform/k3_w4.py).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class QKNormRopeOp(Op):
+    """
+    The per-head RMSNorm and partial RoPE of q / k of a gated attention,
+    buddy::qk_norm_rope (frontend/Python/cache_attention.py): args (qg, k,
+    qn_w, kn_w, cos, sin, eps), results (q, sigmoid(gate), k). A backend
+    replaces it with a kernel (graph/transform/k3_w4.py).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class GroupRMSNormOp(Op):
+    """
+    buddy::group_rms_norm (frontend/Python/hyper_connection.py): args
+    (x, w, eps, groups). A backend replaces it with a kernel.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class HCMixOp(Op):
+    """
+    buddy::hc_mix (frontend/Python/hyper_connection.py): args (up, normed,
+    groups). A backend replaces it with a kernel.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class HCMixInjectOp(Op):
+    """
+    buddy::hc_mix_inject (frontend/Python/hyper_connection.py): args (up,
+    normed, winj, groups), results (mixed, inject). A backend replaces it
+    with a kernel.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class HCPostOp(Op):
+    """
+    buddy::hc_post (frontend/Python/hyper_connection.py): args (hyper, y,
+    inject). A backend replaces it with a kernel.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class CausalConv1dOp(Op):
+    """
+    buddy::causal_conv1d (frontend/Python/hyper_connection.py): args (x,
+    state, w, n_valid, dilation), results (out, state'). A backend replaces
+    it with a kernel.
     """
 
     def __init__(self) -> None:

@@ -133,6 +133,7 @@ class DynamoCompiler:
         self._imported_graphs = []
         self._ops_registry = {}
         self._imported_params = {}
+        self._imported_input_sources = {}
         self._trace = trace
         self._model_config = type("Config", (), {"decode_with_cache": False})
         self._ops_registry.update(math_ops_registry)
@@ -428,6 +429,15 @@ class DynamoCompiler:
             "bernoulli.p": BernoulliOp,
             "topk.default": TopkOp,
             "moe_experts.default": MoEExpertsOp,
+            "moe_experts_shared.default": MoEExpertsOp,
+            "gated_delta_rule.default": GatedDeltaRuleOp,
+            "cache_attention.default": CacheAttentionOp,
+            "qk_norm_rope.default": QKNormRopeOp,
+            "group_rms_norm.default": GroupRMSNormOp,
+            "hc_mix.default": HCMixOp,
+            "hc_mix_inject.default": HCMixInjectOp,
+            "hc_post.default": HCPostOp,
+            "causal_conv1d.default": CausalConv1dOp,
             "unbind.int": UnbindOp,
             # Batched matrix operations
             "baddbmm.default": BaddbmmOp,
@@ -698,6 +708,14 @@ class DynamoCompiler:
         """Returns the imported model params after compilation."""
         return self._imported_params
 
+    @property
+    def imported_input_sources(self):
+        """For each imported graph, the names of the Dynamo placeholders of
+        its runtime inputs, in the order of the graph's inputs (Dynamo
+        orders them by first use, not by the signature of the model; the
+        names tell which argument each is, e.g. l_args_3_)."""
+        return self._imported_input_sources
+
     def _torch_dtype_translate(self, dtype):
         match dtype:
             case "torch.int64":
@@ -948,6 +966,8 @@ class DynamoCompiler:
 
         params_flat = [inputs[i] for i in params_pos + buffers_pos]
         runtime_inputs_flat = [inputs[i] for i in inputs_pos]
+        placeholders = list(gm.graph.nodes)
+        runtime_input_sources = [str(placeholders[i]) for i in inputs_pos]
 
         if self._verbose:
             if self._verbose_path is None:
@@ -1182,6 +1202,7 @@ class DynamoCompiler:
             graph.perform(transform_list)
             self._imported_graphs.append(graph)
             self._imported_params[graph] = params_flat
+            self._imported_input_sources[graph] = runtime_input_sources
             if return_type == "eager":
                 return _gm.forward
             if return_type == "buddy":
