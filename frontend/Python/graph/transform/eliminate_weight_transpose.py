@@ -20,9 +20,10 @@
 #
 # ===---------------------------------------------------------------------------
 
+import torch
+
 from .. import Graph
 from ..operation import *
-import torch
 
 
 def eliminate_transpose(graph: Graph):
@@ -129,15 +130,14 @@ def eliminate_transpose(graph: Graph):
         transpose_info = None
         node_dtype = input_node.tensor_meta.get("dtype")
 
-        for idx, tensor_meta in enumerate(graph.params_shapes):
-            if (
-                list(tensor_meta.shape) == current_shape
-                and tensor_meta.dtype == node_dtype
-                and idx not in param_changed
-                and idx > 0
-            ):
-                param_idx = idx
-                param_changed.add(idx)
+        # The parameter of the transposed placeholder itself: others may have
+        # its shape (two [N, K] projections of one layer), and transposing the
+        # data of another would leave this weight's data untransposed.
+        for idx, param in enumerate(graph.params):
+            if param is input_node:
+                if idx not in param_changed:
+                    param_idx = idx
+                    param_changed.add(idx)
                 break
 
         if param_idx is None:
