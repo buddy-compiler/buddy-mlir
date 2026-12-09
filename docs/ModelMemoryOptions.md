@@ -30,7 +30,7 @@ weights already get huge pages) or `never` mode.
 ## `arena`
 
 Every buffer the model allocates during a forward call comes from a bump
-arena in the model library, and nothing is freed during the call:
+arena in the model library:
 
 - `compile_pipeline.py` lowers the allocations to the generic MLIR allocation
   functions (`-finalize-memref-to-llvm=use-generic-functions=true`) and leaves
@@ -38,16 +38,18 @@ arena in the model library, and nothing is freed during the call:
   and the passes that simplify and lower its result);
 - `runtime/arena/BuddyArena.c`, linked into the model library, implements
   those functions: an allocation bumps a pointer in one reserved address
-  range, a free does nothing;
+  range; a free moves the pointer back if the buffer is the last one
+  allocated (the scratch buffers a kernel frees in the reverse order of their
+  allocations) and does nothing otherwise;
 - the session calls `buddy_arena_reset()` (exported by the model library)
   before each forward call: by then it has copied the results of the previous
   call into its own buffers. It releases the results instead of freeing them.
 
 This removes `malloc` / `free` from the forward calls, and the runtime
-ownership checks of the deallocation passes. The price is memory: the arena
-holds all the buffers of a call at once, so it needs as much as the call
-allocates in total, not its peak. The touched pages stay mapped and the
-following calls reuse them.
+ownership checks of the deallocation passes. The price is memory: apart from
+the kernels' scratch buffers, the arena holds all the buffers of a call at
+once, so it needs about as much as the call allocates in total, not its peak.
+The touched pages stay mapped and the following calls reuse them.
 
 Requirements:
 
