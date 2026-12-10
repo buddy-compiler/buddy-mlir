@@ -2,11 +2,9 @@
 
 import torch
 import torch.nn.functional as F
-import torch._dynamo as dynamo
-from torch._inductor.decomposition import decompositions as inductor_decomp
-
-from buddy.compiler.frontend import DynamoCompiler
+from buddy.compiler.frontend import DynamoCompiler, TorchCompileBackend
 from buddy.compiler.ops import tosa
+from torch._inductor.decomposition import decompositions as inductor_decomp
 
 dynamo_compiler = DynamoCompiler(
     primary_registry=tosa.ops_registry,
@@ -19,8 +17,10 @@ def softshrink_func(x):
     return F.softshrink(x, lambd=0.5)
 
 
-# Generate input data
-input_data = torch.randn(3, 4, dtype=torch.float32)
+# Include both sides of each threshold, the inclusive boundaries, and NaN.
+input_data = torch.tensor(
+    [[-1.0, -0.5, -0.25, 0.0], [0.25, 0.5, 1.0, float("nan")]]
+)
 
 # Compile the function
 graphs = dynamo_compiler.importer(softshrink_func, input_data)
@@ -30,10 +30,18 @@ assert len(graphs) == 1
 graphs[0].lower_to_top_level_ir()
 print(graphs[0]._imported_module)
 
+native = torch.compile(
+    softshrink_func,
+    backend=TorchCompileBackend(dynamo_compiler),
+    fullgraph=True,
+)
+torch.testing.assert_close(
+    native(input_data), softshrink_func(input_data), equal_nan=True
+)
+
 # CHECK: module {
 # CHECK: func.func @forward
-# CHECK: tosa.abs
 # CHECK: tosa.greater
-# CHECK: tosa.select
+# CHECK: {{(tosa|arith)\.select}}
 # CHECK: return
 # CHECK: }

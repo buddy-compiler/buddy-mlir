@@ -50,6 +50,8 @@ class TensorDType(Enum):
 
     Int8 = "int8"
     Int32 = "int32"
+    UInt8 = "uint8"
+    UInt64 = "uint64"
     Int64 = "int64"
     Float16 = "float16"
     BFloat16 = "bfloat16"
