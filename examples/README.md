@@ -68,7 +68,7 @@ $ ninja edge-detection
 
 Of course, you can also use your own configuration assigning values `-DBUDDY_CONV_OPT_STRIP_MINING` (e.g. 64) and `-DBUDDY_OPT_ATTR` (e.g. avx2).
 
-We provide an image at `buddy-mlir/examples/ConvOpt/images/YuTu.png`, which is the robotic lunar rover that formed part of the Chinese Chang'e 3 mission.
+We provide an image at `buddy-mlir/examples/images/YuTu.png`, which is the robotic lunar rover that formed part of the Chinese Chang'e 3 mission.
 
 You can detect the edge of the image with `edge-detection`.
 
@@ -92,7 +92,7 @@ $ buddy-opt <input> -lower-dip="DIP-strip-mining=${BUDDY_DIP_OPT_STRIP_MINING}"
 
 ```
 $ cd buddy-mlir/build/bin
-$ ./buddy-opt ../../frontend/Interfaces/DIP.mlir --lower-dip="DIP-strip-mining=${BUDDY_DIP_OPT_STRIP_MINING}"
+$ ./buddy-opt ../../frontend/Interfaces/lib/DIP.mlir --lower-dip="DIP-strip-mining=${BUDDY_DIP_OPT_STRIP_MINING}"
 ```
 
 - Edge detection example:
