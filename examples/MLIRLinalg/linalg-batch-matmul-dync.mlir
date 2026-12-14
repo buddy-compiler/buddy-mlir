@@ -29,21 +29,21 @@ module {
       %cf2 = arith.constant 2.0 : f32
       %c0 = arith.constant 0.0 : f32
 
-      %A = memref.alloc(%cBatch,%cM, %cK) : memref<?x?x?xf32>
-      %B = memref.alloc(%cBatch,%cK, %cN) : memref<?x?x?xf32>
-      %C = memref.alloc(%cBatch,%cM, %cN) : memref<?x?x?xf32>
+      %A = memref.alloc(%cBatch, %cM, %cK) : memref<?x?x?xf32>
+      %B = memref.alloc(%cBatch, %cK, %cN) : memref<?x?x?xf32>
+      %C = memref.alloc(%cBatch, %cM, %cN) : memref<?x?x?xf32>
 
       linalg.fill
       ins(%cf1 : f32)
-      outs(%A:memref<?x?x?xf32>)
+      outs(%A : memref<?x?x?xf32>)
 
       linalg.fill
       ins(%cf2 : f32)
-      outs(%B:memref<?x?x?xf32>)
+      outs(%B : memref<?x?x?xf32>)
 
       linalg.fill
       ins(%c0 : f32)
-      outs(%C:memref<?x?x?xf32>)
+      outs(%C : memref<?x?x?xf32>)
 
       call @buddy_batchmatmul_f32(%A, %B, %C) : (memref<?x?x?xf32>, memref<?x?x?xf32>, memref<?x?x?xf32>) -> ()
 
