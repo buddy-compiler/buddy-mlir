@@ -56,6 +56,8 @@ void registerLowerLinalgToGemminiPass();
 void registerLowerLinalgToIMEPass();
 void registerLowerIMEPass();
 void registerLowerXSAIAMEPass();
+void registerLinalgToXSAIAMEPass();
+void registerLinalgTensorMatmulPadTilePass();
 void registerLowerRVVPass();
 void registerLowerVectorExpPass();
 void registerLinalgToVIRPass();
@@ -142,6 +144,8 @@ void mlir::buddy::registerAllPasses() {
   mlir::buddy::registerLowerLinalgToIMEPass();
   mlir::buddy::registerLowerIMEPass();
   mlir::buddy::registerLowerXSAIAMEPass();
+  mlir::buddy::registerLinalgToXSAIAMEPass();
+  mlir::buddy::registerLinalgTensorMatmulPadTilePass();
   mlir::buddy::registerLowerRVVPass();
   mlir::buddy::registerLowerVectorExpPass();
   mlir::buddy::registerLinalgToVIRPass();
