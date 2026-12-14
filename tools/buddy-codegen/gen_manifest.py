@@ -77,16 +77,22 @@ def gen_manifest(
     if stage is not None:
         stage_attrs["pp_stage_version"] = "1"
         for field in (
-            "start_layer", "end_layer", "total_layers",
-            "activation_type", "activation_width",
+            "start_layer",
+            "end_layer",
+            "total_layers",
+            "activation_type",
+            "activation_width",
         ):
             if field not in stage:
                 raise ValueError(f"missing pipeline_stage.{field}")
             stage_attrs[f"pp_{field}"] = str(stage[field])
         first_stage = stage["start_layer"] == 0
         last_stage = stage["end_layer"] == stage["total_layers"]
-        if (len(weights) != 1 or weights[0]["mlir_type"] != "f16"
-                or weights[0].get("decode_file")):
+        if (
+            len(weights) != 1
+            or weights[0]["mlir_type"] != "f16"
+            or weights[0].get("decode_file")
+        ):
             raise ValueError("pipeline_stage requires one external f16 weight")
         if int(config.get("prefill_chunk", 0)):
             raise ValueError("pipeline_stage requires prefill_chunk = 0")
@@ -171,7 +177,9 @@ def gen_manifest(
         width = stage["activation_width"]
         prefill_type = f"tensor<1x{prefill_len}x{width}xf16>"
         decode_type = f"tensor<1x1x{width}xf16>"
-    p(f'  rhal.buffer @{prefill_input} {{space = "host", type = {prefill_type}}}')
+    p(
+        f'  rhal.buffer @{prefill_input} {{space = "host", type = {prefill_type}}}'
+    )
     p(f'  rhal.buffer @{decode_input} {{space = "host", type = {decode_type}}}')
     p('  rhal.buffer @cache_position {space = "host", type = tensor<1xi64>}')
     p()
@@ -179,10 +187,14 @@ def gen_manifest(
     # Stage implementations own their KV buffers behind the Stage interface.
     kv_names = []
     if stage is None:
-        kv_tensor = f"tensor<1x{head_num}x{max_token_len}x{hidden_size}x{kv_mlir}>"
+        kv_tensor = (
+            f"tensor<1x{head_num}x{max_token_len}x{hidden_size}x{kv_mlir}>"
+        )
         for i in range(kv_layers):
             pad = " " * (1 if i < 10 else 0)
-            p(f'  rhal.buffer @kv{i}{pad} {{space = "dram", type = {kv_tensor}}}')
+            p(
+                f'  rhal.buffer @kv{i}{pad} {{space = "dram", type = {kv_tensor}}}'
+            )
             kv_names.append(f'"kv{i}"')
         p()
 
@@ -191,15 +203,22 @@ def gen_manifest(
         output_width = vocab_size
         output_type = logits_mlir if stage is None else "f16"
     else:
-        prefill_output, decode_output = "hidden_prefill_out", "hidden_decode_out"
+        prefill_output, decode_output = (
+            "hidden_prefill_out",
+            "hidden_decode_out",
+        )
         output_width = stage["activation_width"]
         output_type = "f16"
     # Chunked prefill returns the logits of the last row only.
     output_rows = 1 if chunk else max_token_len
     prefill_result = f"tensor<1x{output_rows}x{output_width}x{output_type}>"
     decode_result = f"tensor<1x1x{output_width}x{output_type}>"
-    p(f'  rhal.buffer @{prefill_output} {{space = "host", type = {prefill_result}}}')
-    p(f'  rhal.buffer @{decode_output} {{space = "host", type = {decode_result}}}')
+    p(
+        f'  rhal.buffer @{prefill_output} {{space = "host", type = {prefill_result}}}'
+    )
+    p(
+        f'  rhal.buffer @{decode_output} {{space = "host", type = {decode_result}}}'
+    )
     p()
 
     # -- Helper: build argument list -------------------------------------------
