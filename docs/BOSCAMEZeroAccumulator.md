@@ -25,9 +25,9 @@ different destinations, other widths, and general accumulator subtraction
 remain rejected. The assembly restriction pass and linked-ELF audit require
 an adjacent `fence rw,rw` on both sides of every AME instruction.
 
-The hardware evidence is the standalone
-[clear_acc probe](../reference/examples/clear_acc/README.md), including its
-[board validation](../reference/examples/clear_acc/VALIDATION.md). That probe
+The hardware evidence is the standalone `clear_acc` probe
+(`reference/examples/clear_acc/README.md`), including its board validation
+(`reference/examples/clear_acc/VALIDATION.md`). That probe
 validated both forms for Acc0–Acc7 and 1×1, 2×3, and 8×8, including polluted
 seeds, repeated clears, clearing after MMA, subsequent MMA, inactive elements,
 padding, and guards. Its separate no-clear image fails as expected. This
