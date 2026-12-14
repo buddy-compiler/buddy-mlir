@@ -221,7 +221,7 @@ For the full source code, please check [batchmatmul-f32.mlir](../examples/BuddyM
    }
    ```
 
-2. Implement the rest of the target mlir file(batchmatmul-vectorization.mlir) as described in [Implement and test the kernel function file](#Implement and test the kernel function file) and add the build rules for the target mlir file.
+2. Implement the rest of the target mlir file(batchmatmul-vectorization.mlir) as described in [Implement and test the kernel function file](#implement-and-test-the-kernel-function-file) and add the build rules for the target mlir file.
 
 3. Verify the correctness of the manually optimized mlir file.
 
@@ -231,7 +231,7 @@ For the full source code, please check [batchmatmul-vectorization.mlir](../examp
 
 ### Implement Pass
 
-1. According to the optimized mlir file implemented in [Implementing optimized handwritten mlir files](#Implementing optimized handwritten mlir files), use the C interface provided by MLIR to complete the lowering pass from the source Op to the target Op.
+1. According to the optimized mlir file implemented in [Implementing optimized handwritten mlir files](#implementing-optimized-handwritten-mlir-files), use the C interface provided by MLIR to complete the lowering pass from the source Op to the target Op.
 
    ```Cpp
    // BatchMatMulOptimize.cpp
