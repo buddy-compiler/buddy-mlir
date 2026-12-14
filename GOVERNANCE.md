@@ -1,91 +1,66 @@
 # Buddy-MLIR Governance
 
-## 1. Project Mission
+## 1. Overview
 
-Buddy-MLIR develops an open compiler framework connecting PyTorch, MLIR and diverse hardware for compiler research, co-design and reproducible model execution. This charter governs buddy-compiler/buddy-mlir.
+Buddy-MLIR is an open compiler framework connecting PyTorch, MLIR, and diverse hardware for compiler research, hardware-software co-design, and reproducible model execution. This document explains how the `buddy-compiler/buddy-mlir` project is organized and how decisions are made.
 
 ## 2. Roles
 
-1. **Chair:** makes final technical decisions after consultation, delegates duties and arranges succession.
+- **Chair:** Coordinates the project, delegates tasks, plans succession, and makes final technical decisions after community discussion. A **Vice Chair** may also be appointed to share these duties.
+- **Maintainer:** Maintains assigned areas of the codebase and helps with code review, testing, documentation, compatibility, and releases.
+- **Contributor:** Anyone who contributes code, docs, tests, reviews, bug reports, or ideas. Everyone is welcome to propose and discuss changes.
 
-2. **Maintainer:** maintains assigned code, reviews, tests, documentation, compatibility and releases.
+### Current Team
 
-3. **Contributor:** contributes code, documentation, tests, reviews or reports; anyone may propose and discuss changes.
+**@zhanghb97** serves as Chair. Code ownership follows [CODEOWNERS](CODEOWNERS):
 
-### Current assignments
-
-This draft designates **@zhanghb97 as Chair**. Maintenance responsibilities follow the paths listed in repository CODEOWNERS:
-
-| Account | Responsibility |
+| GitHub ID | Role & Scope |
 | --- | --- |
-| @zhanghb97 | Chair, project coordination and default ownership; frontend, midend and backend maintenance |
-| @R-Tars | frontend and midend maintenance/review |
-| @WuXintong123 | midend and backend maintenance/review |
+| @zhanghb97 | Chair; overall coordination and default owner; frontend, midend, and backend |
+| @R-Tars | Maintainer; frontend and midend |
+| @WuXintong123 | Maintainer; midend and backend |
 
-## 3. Decision-Making
+## 3. How Decisions Are Made
 
-1. Routine public PRs need to run CI.
-
-2. Major architecture, membership and support-policy changes receive at least seven days of public Issue/RFC discussion, followed by an explicit Chair or Vice Chair decision with reasons. Silence is not approval.
-
-3. Stable releases require clean installation of actual artifacts, import/CLI/minimal-model verification, and published dependencies, support matrix and results.
+- **Routine PRs:** Must pass CI checks.
+- **Major changes:** Big changes to architecture, team membership, or support policies require at least **7 days** of public discussion in an Issue or RFC, followed by a clear decision (with reasons) from the Chair or Vice Chair. Silence does not count as approval.
+- **Stable releases:** Release packages must pass a clean install test plus basic import, CLI, and model checks. Each release publishes its dependencies, supported platforms, and test results.
 
 ## 4. Becoming a Maintainer
 
-Maintainers may nominate sustained contributors with technical judgment and collaborative conduct; non-code work counts equally. Or appoint directly by the Chair. After candidate acceptance and seven days of public consultation, Chair and Vice Chair confirms appointment. Update the roster, CODEOWNERS and permissions together.
+Consistent contributors who show sound technical judgment and good teamwork can be nominated by a Maintainer or directly by the Chair. Non-code work—such as documentation, reviews, and testing—counts just as much as code.
+
+Once the candidate accepts, the nomination stays open for **7 days** of public feedback. The Chair and Vice Chair then confirm the appointment and update this document, [CODEOWNERS](CODEOWNERS), and repository permissions.
 
 ## 5. Stepping Down
 
-1. Maintainers may resign at any time and become emeritus.
+- **Stepping down voluntarily:** Maintainers can step down anytime and remain credited for their work.
+- **Inactivity:** If a maintainer has been inactive for **6 months** (reviews, docs, and mentoring all count as active; planned leave pauses the clock), we will reach out and give them at least **30 days** to reply, with a reminder 7 days before the deadline.
+- **Handover:** Within **7 days** of stepping down, ongoing work is handed over, this file and [CODEOWNERS](CODEOWNERS) are updated, and write access is removed (with shared credentials rotated if needed).
 
-2. After six months without meaningful maintenance, contact the person, allow at least 30 days to respond and remind them seven days before the deadline. Reviews, documentation and mentoring count; approved leave pauses inactivity.
+## 6. Resolving Disagreements
 
-3. Hand over work, update the roster/CODEOWNERS and revoke role-derived access within seven days; rotate credentials where needed. Preserve attribution.
+- **Technical disagreements:** Discuss them openly in public channels. Unresolved issues are settled by the Chair, Vice Chair, and Maintainers—or by a simple majority vote among maintainers if consensus cannot be reached. Decisions can be revisited if new evidence comes up.
+- **Serious violations:** Removing someone for severe misconduct or long-term unavailability requires an independent review and at least **14 days** for the person to respond.
 
-## 6. Conflict Resolution
+## 7. Project Independence
 
-1. Discuss technical differences publicly; the Chair, Vice Chair and Maintainers resolves unresolved issues. Anyone may request reconsideration with new evidence. If consensus cannot be reached, a simple majority vote among maintainers decides the outcome.
+Project roles belong to individuals, not their employers or sponsors. Employment, sponsorship, or donations do not grant special control. This document does not transfer any assets or place Buddy-MLIR under a foundation.
 
-2. Exceptional removal for serious abuse or persistent incapacity requires independent review, at least 14 days to respond.
+## 8. Code of Conduct & Security
 
-## 7. Organizational Context
+- **Code of Conduct:** Everyone participating in Buddy-MLIR is expected to follow our [Code of Conduct](CODE_OF_CONDUCT.md) (Contributor Covenant 2.0) and [Contributing Guide](CONTRIBUTING.md). Report conduct issues privately to **hongbin2019@iscas.ac.cn**; project leaders will review reports fairly and protect your privacy.
+- **Security:** Report security vulnerabilities privately to **hongbin2019@iscas.ac.cn** as described in [SECURITY.md](SECURITY.md), separate from conduct reports or technical discussions.
 
-Technical responsibility rests with individuals; employment, sponsorship and donations grant no privilege. This charter transfers no assets and establishes no foundation hosting.
+## 9. Updating This Document
 
-## 8. Code of Conduct
+Adopting this document requires **7 days** of public review and agreement from current repository owners, the Chair, and at least two maintainers. Future updates require a pull request with at least **14 days** for public discussion, followed by updating related docs and permissions.
 
-1. The project follows **Contributor Covenant 2.0** in the repository's [CODE_OF_CONDUCT.md](https://github.com/buddy-compiler/buddy-mlir/blob/main/CODE_OF_CONDUCT.md), consistent with CONTRIBUTING.md. It applies in community spaces and when officially representing the community. Respectful, inclusive and constructive participation is expected; harassment, discrimination, insults and unauthorized disclosure of private information are prohibited.
+## 10. Using AI Tools
 
-2. Report conduct incidents privately to **hongbin2019@iscas.ac.cn** under the current policy. Community leaders investigate promptly and fairly and protect reporter privacy.
+AI tools are welcome for coding, testing, reviews, docs, and summaries, under a few practical rules:
 
-3. Depending on community impact, measures include correction, warning, temporary ban or permanent ban. CODE_OF_CONDUCT.md governs the procedure and severity.
-
-4. Report vulnerabilities separately under [SECURITY.md](https://github.com/buddy-compiler/buddy-mlir/blob/main/SECURITY.md) to the same email. Keep vulnerability disclosure, conduct reports and technical disagreements distinct.
-
-5. If application requirements call for changes, update the code of conduct and contribution guide together through a separate PR.
-
-## 9. Changes to Governance
-
-1. Initial adoption requires seven days of public review, approval by existing authorized repository owners, and acceptance by the Chair and at least two maintainers.
-
-2. Later amendments require a PR, 14 days of discussion.
-
-3. Publish the effective date and synchronize the roster, related documents and permissions.
-
-## 10. AI-Assisted Governance
-
-1. AI may assist code, tests, review, triage, discussion summaries and RFCs. A named human must understand, verify and take responsibility.
-
-2. Disclose material assistance, tool, scope and actual checks in the PR/report; trivial spelling corrections need no individual disclosure.
-
-3. AI holds no maintainer status and cannot replace independent human approval, community consensus or Chair decisions. It cannot autonomously appoint/retire people, adjudicate appeals, change permissions or approve releases.
-
-4. Compiler transformations need regression tests and trusted-reference comparisons. Never fabricate tests, performance or citations; identify unexecuted checks.
-
-5. Protect credentials, private code, vulnerabilities, models and personal data; do not send them to external AI services without authorization.
-
-6. Check provenance, licenses and attribution.
-
-7. Project agents need a human owner, least privilege, data/cost limits, audit and disable controls. Privileged or non-public-data access requires RFC review, keeping sensitive details private.
-
-8. Review quarterly, allow human correction of automated recommendations and never sanction solely on an AI-detector score.
+- **Humans stay accountable:** A real person must understand, verify, and take responsibility for everything they submit. Note major AI assistance (tool and scope) in your PR; minor spelling or wording fixes don't need disclosure.
+- **Real tests and clean licenses:** Compiler changes still require regression tests and trusted reference checks. Never fake test runs, benchmarks, or citations—clearly note any checks you did not run—and make sure AI-assisted output respects open-source licenses.
+- **People decide, not AI:** AI holds no maintainer role or vote. It cannot approve releases, change permissions, or make team decisions, and contributors are never penalized based solely on "AI detector" scores.
+- **Protect private data and bots:** Do not send secrets, private code, unpatched vulnerabilities, or personal data to external AI services without permission. Any automated bot running in the project needs a human owner, minimal permissions, usage limits, and an off switch (privileged access requires an RFC).
