@@ -230,7 +230,9 @@ def gen_header(config: dict) -> str:
     p("  };")
     p()
     if xsai:
-        p("  /// Loads model/pool symbols, then allocates KV cache. Throws on failure.")
+        p(
+            "  /// Loads model/pool symbols, then allocates KV cache. Throws on failure."
+        )
     else:
         p("  /// Allocates KV cache, then dlopen + dlsym. Throws on failure.")
     p("  static std::unique_ptr<ModelSession> create(const Config &cfg);")
@@ -291,7 +293,9 @@ def gen_header(config: dict) -> str:
     p()
 
     if xsai:
-        p("  // These members precede Impl destruction, keeping the pool loaded.")
+        p(
+            "  // These members precede Impl destruction, keeping the pool loaded."
+        )
         p("  template <typename T> struct XsaiWeightDeleter {")
         p("    void (*free)(void *) = nullptr;")
         p("    void operator()(MemRef<T, 1> *ref) const {")
@@ -836,8 +840,14 @@ def gen_impl_tiered(config: dict) -> str:
 
 
 def _emit_chunked_prefill(
-    p, chunk, weights, dummy_groups, kv_sizeof, logits_sizeof, arena=False,
-    xsai=False
+    p,
+    chunk,
+    weights,
+    dummy_groups,
+    kv_sizeof,
+    logits_sizeof,
+    arena=False,
+    xsai=False,
 ):
     """ModelSession::prefill() for chunked prefill (docs/ChunkedPrefill.md)."""
     p("void ModelSession::prefill(Text<size_t, 2> &tokens) {")
@@ -931,7 +941,9 @@ def _emit_chunked_prefill(
     )
     p("    // after the last, right-aligned chunk (unused after the others).")
     if xsai:
-        p("    if (needLogits && result.logits().getData() != state.logits().getData())")
+        p(
+            "    if (needLogits && result.logits().getData() != state.logits().getData())"
+        )
     else:
         p("    if (needLogits)")
     p("      std::memcpy(state.logits().getData(), result.logits().getData(),")
@@ -958,7 +970,9 @@ def _emit_chunked_prefill(
     p("    intptr_t logitsShape[3] = {1, 1, cfg_.vocabSize};")
     p("    intptr_t pshape[1] = {1};")
     free_arg = ", impl_->xsaiFree" if xsai else ""
-    p(f"    resetDecodeResultABI(result, kvShape, logitsShape, pshape{free_arg});")
+    p(
+        f"    resetDecodeResultABI(result, kvShape, logitsShape, pshape{free_arg});"
+    )
     p()
     p("    if (start + C >= n)")
     p("      break;")
@@ -1211,8 +1225,12 @@ def gen_impl(config: dict) -> str:
     if xsai:
         p("using XsaiFreeFn = void (*)(void *);")
         p()
-        p("// Results can share an allocated pointer: release every descriptor,")
-        p("// then return each distinct allocation to the model pool only once.")
+        p(
+            "// Results can share an allocated pointer: release every descriptor,"
+        )
+        p(
+            "// then return each distinct allocation to the model pool only once."
+        )
         p("template <size_t N>")
         p("void freeXsaiPointers(void *(&ptrs)[N], XsaiFreeFn xsaiFree) {")
         p("  for (size_t i = 0; i < N; ++i) {")
@@ -1252,9 +1270,13 @@ def gen_impl(config: dict) -> str:
         p("  size_t count = 1;")
         p("  for (size_t i = 0; i < N; ++i)")
         p("    count *= shape[i];")
-        p("  // All descriptors are initialized empty before any pool allocation.")
+        p(
+            "  // All descriptors are initialized empty before any pool allocation."
+        )
         p("  ref.~MemRef<T, N>();")
-        p("  std::unique_ptr<T> data(static_cast<T *>(xsaiAlloc(sizeof(T) * count)));")
+        p(
+            "  std::unique_ptr<T> data(static_cast<T *>(xsaiAlloc(sizeof(T) * count)));"
+        )
         p("  new (&ref) MemRef<T, N>(data, shape);")
         p("}")
         p()
@@ -1318,7 +1340,9 @@ def gen_impl(config: dict) -> str:
         p()
     p("void resetDecodeResultABI(DecodeABI &abi, intptr_t kvShape[4],")
     free_param = ", XsaiFreeFn xsaiFree" if xsai else ""
-    p(f"                          intptr_t logitsShape[3], intptr_t pshape[1]{free_param}) {{")
+    p(
+        f"                          intptr_t logitsShape[3], intptr_t pshape[1]{free_param}) {{"
+    )
     if xsai:
         p("  freeXsaiDecodeABI(abi, xsaiFree);")
     if arena:
@@ -1452,7 +1476,9 @@ def gen_impl(config: dict) -> str:
         p('        dlsym(soHandle, "buddy_xsai_alloc"));')
         p("    if (!xsaiAlloc)")
         p("      throw std::runtime_error(")
-        p('          "[BuddyRuntime] symbol not found: buddy_xsai_alloc\\n  " +')
+        p(
+            '          "[BuddyRuntime] symbol not found: buddy_xsai_alloc\\n  " +'
+        )
         p("          std::string(dlerror()));")
         p("    xsaiFree = reinterpret_cast<XsaiFreeFn>(")
         p('        dlsym(soHandle, "buddy_xsai_free"));')
@@ -1658,18 +1684,26 @@ def gen_impl(config: dict) -> str:
     p(f"        {logits_memref}(lshape, false, 0);")
     if not xsai:
         p("    pool_.registerExternal(desc.name, desc.role, desc.lifetime,")
-        p("                           impl_->decodeStateAbi.logits().getData(),")
+        p(
+            "                           impl_->decodeStateAbi.logits().getData(),"
+        )
         p("                           desc.bytes, desc.id);")
     p("  }")
     p()
     p("  impl_->abiInitialized = true;")
     p()
     if xsai:
-        p("  // Now every descriptor is live: exceptions during registration or")
+        p(
+            "  // Now every descriptor is live: exceptions during registration or"
+        )
         p("  // input construction are cleaned up by Impl before dlclose.")
         p("  for (int i = 0; i < cfg_.kvLayers; ++i) {")
-        p("    initializeXsaiMemRef(impl_->decodeStateAbi.kv(i), kvShape, impl_->xsaiAlloc);")
-        p('    pool_.registerExternal("kv" + std::to_string(i), BufferRole::State,')
+        p(
+            "    initializeXsaiMemRef(impl_->decodeStateAbi.kv(i), kvShape, impl_->xsaiAlloc);"
+        )
+        p(
+            '    pool_.registerExternal("kv" + std::to_string(i), BufferRole::State,'
+        )
         p("                           BufferLifetime::Session,")
         p("                           impl_->decodeStateAbi.kv(i).getData(),")
         p("                           bytesPerLayer, (uint32_t)(100 + i));")
@@ -1677,19 +1711,31 @@ def gen_impl(config: dict) -> str:
         if not chunk:
             p("  {")
             p("    intptr_t lshape[3] = {1, cfg_.maxTokenLen, cfg_.vocabSize};")
-            p("    initializeXsaiMemRef(impl_->prefillStateAbi.logits(), lshape, impl_->xsaiAlloc);")
-            p('    pool_.registerExternal("prefill_logits", BufferRole::Output,')
+            p(
+                "    initializeXsaiMemRef(impl_->prefillStateAbi.logits(), lshape, impl_->xsaiAlloc);"
+            )
+            p(
+                '    pool_.registerExternal("prefill_logits", BufferRole::Output,'
+            )
             p("                           BufferLifetime::Session,")
-            p("                           impl_->prefillStateAbi.logits().getData(),")
+            p(
+                "                           impl_->prefillStateAbi.logits().getData(),"
+            )
             p("                           prefillLogitsBytes, 200);")
             p("  }")
         p("  {")
         p("    intptr_t lshape[3] = {1, 1, cfg_.vocabSize};")
-        p("    initializeXsaiMemRef(impl_->decodeStateAbi.logits(), lshape, impl_->xsaiAlloc);")
+        p(
+            "    initializeXsaiMemRef(impl_->decodeStateAbi.logits(), lshape, impl_->xsaiAlloc);"
+        )
         p('    pool_.registerExternal("decode_logits", BufferRole::Output,')
         p("                           BufferLifetime::Session,")
-        p("                           impl_->decodeStateAbi.logits().getData(),")
-        p(f"                           (uint64_t)cfg_.vocabSize * {logits_sizeof}, 201);")
+        p(
+            "                           impl_->decodeStateAbi.logits().getData(),"
+        )
+        p(
+            f"                           (uint64_t)cfg_.vocabSize * {logits_sizeof}, 201);"
+        )
         p("  }")
         p()
     p("  // --- Decode step inputs (small, reused every call) ---")
@@ -1743,11 +1789,19 @@ def gen_impl(config: dict) -> str:
         p(f"    intptr_t shape[1] = {{{mp}_{macro_suffix}}};")
         if xsai:
             p(f"    using WeightRef = MemRef<{cpp_type}, 1>;")
-            p(f"    std::unique_ptr<WeightRef, XsaiWeightDeleter<{cpp_type}>> loaded(")
+            p(
+                f"    std::unique_ptr<WeightRef, XsaiWeightDeleter<{cpp_type}>> loaded("
+            )
             p("        new WeightRef(shape, false, 0), {impl_->xsaiFree});")
-            p("    // Allocate the descriptor before acquiring pool storage. The")
-            p("    // takeover constructor only releases the pointer and sets shape.")
-            p(f"    std::unique_ptr<{cpp_type}> data(static_cast<{cpp_type} *>(")
+            p(
+                "    // Allocate the descriptor before acquiring pool storage. The"
+            )
+            p(
+                "    // takeover constructor only releases the pointer and sets shape."
+            )
+            p(
+                f"    std::unique_ptr<{cpp_type}> data(static_cast<{cpp_type} *>("
+            )
             p(f"        impl_->xsaiAlloc(sizeof({cpp_type}) * shape[0])));")
             p("    loaded->~WeightRef();")
             p("    new (loaded.get()) WeightRef(data, shape);")
@@ -1789,7 +1843,14 @@ def gen_impl(config: dict) -> str:
 
     if chunk:
         _emit_chunked_prefill(
-            p, chunk, weights, dummy_groups, kv_sizeof, logits_sizeof, arena, xsai
+            p,
+            chunk,
+            weights,
+            dummy_groups,
+            kv_sizeof,
+            logits_sizeof,
+            arena,
+            xsai,
         )
     else:
         p("void ModelSession::prefill(Text<size_t, 2> &tokens) {")
@@ -1818,13 +1879,17 @@ def gen_impl(config: dict) -> str:
             p("  releaseIfAliased(impl_->prefillResultAbi.logits(),")
             p("                   impl_->prefillStateAbi.logits());")
             p("  for (int i = 0; i < cfg_.kvLayers; ++i)")
-            p("    releaseIfAliased(impl_->prefillResultAbi.kv(i), impl_->decodeStateAbi.kv(i));")
+            p(
+                "    releaseIfAliased(impl_->prefillResultAbi.kv(i), impl_->decodeStateAbi.kv(i));"
+            )
         p(
             "  intptr_t kvShape[4] = {1, cfg_.headNum, cfg_.maxTokenLen, cfg_.hiddenSize};"
         )
         p("  intptr_t logitsShape[3] = {1, cfg_.maxTokenLen, cfg_.vocabSize};")
         free_arg = ", impl_->xsaiFree" if xsai else ""
-        p(f"  resetPrefillResultABI(impl_->prefillResultAbi, kvShape, logitsShape{free_arg});")
+        p(
+            f"  resetPrefillResultABI(impl_->prefillResultAbi, kvShape, logitsShape{free_arg});"
+        )
         p("  impl_->lastLogitsAreDecode = false;")
         p("  int tokenCount = (int)tokens.getTokenCnt();")
         p("  position_ = tokenCount;")
@@ -1910,7 +1975,9 @@ def gen_impl(config: dict) -> str:
     p("  intptr_t logitsShape[3] = {1, 1, cfg_.vocabSize};")
     p("  intptr_t pshape[1] = {1};")
     free_arg = ", impl_->xsaiFree" if xsai else ""
-    p(f"  resetDecodeResultABI(result, kvShape, logitsShape, pshape{free_arg});")
+    p(
+        f"  resetDecodeResultABI(result, kvShape, logitsShape, pshape{free_arg});"
+    )
     p()
     p("  impl_->lastLogitsAreDecode = true;")
     p("  position_ += 1;")

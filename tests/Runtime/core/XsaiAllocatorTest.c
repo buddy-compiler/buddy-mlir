@@ -1,5 +1,8 @@
-// RUN: clang -std=c11 -O2 -Wall -Wextra -Werror %s %S/../../../runtime/xsai/BuddyXsaiAllocator.c -pthread -o %t
+// clang-format off
+// RUN: clang -std=c11 -O2 -Wall -Wextra -Werror %s \
+// RUN:   %S/../../../runtime/xsai/BuddyXsaiAllocator.c -pthread -o %t
 // RUN: env BUDDY_XSAI_ALLOC_MODE=anon BUDDY_XSAI_POOL_MB=1 %t
+// clang-format on
 //
 // Exercise the allocator itself: over-aligned requests, reuse after adjacent
 // frees, and independent concurrent allocations must preserve live data.
@@ -40,8 +43,7 @@ int main(void) {
   const size_t alignments[] = {1, 16, 64, 256, 4096, 65536};
   for (size_t i = 0; i < sizeof(alignments) / sizeof(alignments[0]); ++i) {
     size_t alignment = alignments[i];
-    unsigned char *data =
-        _mlir_memref_to_llvm_aligned_alloc(alignment, 10003);
+    unsigned char *data = _mlir_memref_to_llvm_aligned_alloc(alignment, 10003);
     assert((uintptr_t)data % (alignment < 64 ? 64 : alignment) == 0);
     memset(data, 0x5a, 10003);
     _mlir_memref_to_llvm_free(data);

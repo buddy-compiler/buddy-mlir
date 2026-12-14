@@ -1,4 +1,5 @@
-//===- BuddyXsaiAllocator.c - Model-local XSAI physical memory pool --------===//
+//===- BuddyXsaiAllocator.c - Model-local XSAI physical memory pool
+//--------===//
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,7 +19,8 @@
 // MLIR allocation hooks share this pool; libc malloc/free are not interposed.
 // BUDDY_XSAI_PHYS_BASE must match a reserved-memory region of the guest DTB.
 // BUDDY_XSAI_POOL_MB is its size in MiB (default 3000). The explicit test mode
-// BUDDY_XSAI_ALLOC_MODE=anon uses anonymous pages, NOT physically contiguous RAM.
+// BUDDY_XSAI_ALLOC_MODE=anon uses anonymous pages, NOT physically contiguous
+// RAM.
 //
 //===----------------------------------------------------------------------===//
 
@@ -63,7 +65,8 @@ static uint64_t parse(const char *name, const char *text) {
   char *end;
   errno = 0;
   if (!text || !*text || *text == '-') {
-    fprintf(stderr, "[BuddyXsaiAllocator] %s must be an unsigned integer\n", name);
+    fprintf(stderr, "[BuddyXsaiAllocator] %s must be an unsigned integer\n",
+            name);
     abort();
   }
   unsigned long long value = strtoull(text, &end, 0);
@@ -111,9 +114,9 @@ static void initialize(void) {
     }
   }
 
-  void *mapped = mmap(NULL, poolBytes, PROT_READ | PROT_WRITE,
-                      anonymous ? MAP_PRIVATE | MAP_ANONYMOUS : MAP_SHARED,
-                      fd, offset);
+  void *mapped =
+      mmap(NULL, poolBytes, PROT_READ | PROT_WRITE,
+           anonymous ? MAP_PRIVATE | MAP_ANONYMOUS : MAP_SHARED, fd, offset);
   int savedErrno = errno;
   if (fd >= 0)
     close(fd);
@@ -127,12 +130,14 @@ static void initialize(void) {
   freeList->bytes = poolBytes;
   freeList->next = NULL;
   if (anonymous)
-    fprintf(stderr, "[BuddyXsaiAllocator] mode=anon bytes=%zu "
-                    "(test only; physical contiguity NOT guaranteed)\n",
+    fprintf(stderr,
+            "[BuddyXsaiAllocator] mode=anon bytes=%zu "
+            "(test only; physical contiguity NOT guaranteed)\n",
             poolBytes);
   else
-    fprintf(stderr, "[BuddyXsaiAllocator] mode=phys base=%#" PRIx64
-                    " bytes=%zu\n", physicalBase, poolBytes);
+    fprintf(stderr,
+            "[BuddyXsaiAllocator] mode=phys base=%#" PRIx64 " bytes=%zu\n",
+            physicalBase, poolBytes);
 }
 
 static void *allocate(size_t alignment, size_t bytes) {
@@ -180,8 +185,9 @@ static void *allocate(size_t alignment, size_t bytes) {
     return (void *)payload;
   }
 
-  fprintf(stderr, "[BuddyXsaiAllocator] out of memory: requested %zu bytes "
-                  "aligned to %zu in a %zu-byte pool\n",
+  fprintf(stderr,
+          "[BuddyXsaiAllocator] out of memory: requested %zu bytes "
+          "aligned to %zu in a %zu-byte pool\n",
           bytes, alignment, poolBytes);
   abort();
 }
@@ -200,9 +206,8 @@ static void deallocate(void *pointer) {
   FreeBlock *block = header->block;
   size_t bytes = header->bytes;
   uintptr_t start = (uintptr_t)block;
-  if (start < base || start - base >= poolBytes ||
-      (start - base) % ALIGNMENT || !bytes || bytes % ALIGNMENT ||
-      bytes > poolBytes - (start - base))
+  if (start < base || start - base >= poolBytes || (start - base) % ALIGNMENT ||
+      !bytes || bytes % ALIGNMENT || bytes > poolBytes - (start - base))
     fail("invalid allocation header");
 
   FreeBlock *previous = NULL;
@@ -234,7 +239,8 @@ void buddy_xsai_free(void *pointer) { deallocate(pointer); }
 HIDDEN void *_mlir_memref_to_llvm_alloc(size_t bytes) {
   return allocate(ALIGNMENT, bytes);
 }
-HIDDEN void *_mlir_memref_to_llvm_aligned_alloc(size_t alignment, size_t bytes) {
+HIDDEN void *_mlir_memref_to_llvm_aligned_alloc(size_t alignment,
+                                                size_t bytes) {
   return allocate(alignment, bytes);
 }
 HIDDEN void _mlir_memref_to_llvm_free(void *pointer) { deallocate(pointer); }
