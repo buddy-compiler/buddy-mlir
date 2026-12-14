@@ -1,0 +1,7 @@
+add_mlir_dialect(RVUK rvuk)
+set(LLVM_TARGET_DEFINITIONS RVUK.td)
+mlir_tablegen(RVUKEnums.h.inc -gen-enum-decls)
+mlir_tablegen(RVUKEnums.cpp.inc -gen-enum-defs)
+mlir_tablegen(RVUKAttrs.h.inc -gen-attrdef-decls -attrdefs-dialect=rvuk)
+mlir_tablegen(RVUKAttrs.cpp.inc -gen-attrdef-defs -attrdefs-dialect=rvuk)
+add_public_tablegen_target(BuddyRVUKAttributesIncGen)

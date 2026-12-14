@@ -27,6 +27,7 @@ set(BUDDY_TEST_DEPENDS
   buddy-perplexity-test
   buddy-text-generation-test
   buddy-legacy-generation-test
+  buddy-deepseek-resident-model-test
   buddy-serving-generation-test
   mlir-runner
   )
@@ -42,9 +43,6 @@ if(BUDDY_MLIR_ENABLE_DIP_LIB)
   endif()
 endif()
 
-if(MLIR_ENABLE_BINDINGS_PYTHON)
-  list(APPEND BUDDY_TEST_DEPENDS python-package-buddy)
-endif()
 if(BUDDY_MLIR_ENABLE_PYTHON_PACKAGES)
   list(APPEND BUDDY_TEST_DEPENDS python-package-buddy-mlir python-package-buddy)
 endif()

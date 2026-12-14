@@ -15,6 +15,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "buddy-mlir-c/InitAll.h"
+#include "Conversion/LowerLinalgToAME/LowerLinalgToAME.h"
 
 #include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -37,6 +38,7 @@
 #include "Dialect/RVV/RVVDialect.h"
 #include "Dialect/VIR/VIRDialect.h"
 #include "Dialect/VectorExp/VectorExpDialect.h"
+#include "Dialect/XSAIAME/XSAIAMEDialect.h"
 #include "Dialect/XTAME/XTAMEDialect.h"
 
 namespace mlir {
@@ -53,9 +55,13 @@ void registerLowerLinalgToBOSCAMEPass();
 void registerLowerLinalgToGemminiPass();
 void registerLowerLinalgToIMEPass();
 void registerLowerIMEPass();
+void registerLowerXSAIAMEPass();
+void registerLinalgToXSAIAMEPass();
+void registerLinalgTensorMatmulPadTilePass();
 void registerLowerRVVPass();
 void registerLowerVectorExpPass();
 void registerLinalgToVIRPass();
+void registerPolynomialApproximateMathPass();
 void registerVIRToVectorPass();
 void registerLowerLinalgToTilePass();
 #ifdef BUDDY_EXTERNAL_DIALECTS
@@ -77,10 +83,16 @@ void registerInt4DequantMatMulVectorizationDecodePass();
 void registerBatchMatMulVectorizationDecodePass();
 void registerTransposeOptimizationPass();
 void registerSiLUFusionPass();
+void registerVectorExpApproximationPass();
+void registerPrefillElementwiseFusionPass();
 void registerAssumeTightMemRefLayoutPass();
 void registerStaticizeMemRefLayoutPass();
 void registerSimplifyTosaReshapePass();
 void registerSimplifyTosaMatmulScalarPass();
+void registerElideMaskedTileCopiesPass();
+void registerForwardMaskedLoadsPass();
+void registerOptimizeMaskedTileMemoryPasses();
+void registerOptimizeLinalgReductionPasses();
 void registerEliminateMemRefCopyPass();
 void registerEliminateLargeZeroConstantsPass();
 void registerConvertTraceToLLVMPass();
@@ -91,6 +103,7 @@ void mlir::buddy::registerAllDialects(mlir::DialectRegistry &registry) {
   registry.insert<::buddy::boscame::BOSCAMEDialect>();
   registry.insert<::buddy::xtame::XTAMEDialect>();
   registry.insert<::buddy::ame::AMEDialect>();
+  registry.insert<::buddy::xsaiame::XSAIAMEDialect>();
   registry.insert<::buddy::bud::BudDialect>();
   registry.insert<::buddy::dap::DAPDialect>();
   registry.insert<::buddy::dip::DIPDialect>();
@@ -126,12 +139,17 @@ void mlir::buddy::registerAllPasses() {
 #endif
   mlir::buddy::registerLowerGemminiPass();
   mlir::buddy::registerLowerLinalgToBOSCAMEPass();
+  mlir::buddy::registerLowerLinalgToAMEPass();
   mlir::buddy::registerLowerLinalgToGemminiPass();
   mlir::buddy::registerLowerLinalgToIMEPass();
   mlir::buddy::registerLowerIMEPass();
+  mlir::buddy::registerLowerXSAIAMEPass();
+  mlir::buddy::registerLinalgToXSAIAMEPass();
+  mlir::buddy::registerLinalgTensorMatmulPadTilePass();
   mlir::buddy::registerLowerRVVPass();
   mlir::buddy::registerLowerVectorExpPass();
   mlir::buddy::registerLinalgToVIRPass();
+  mlir::buddy::registerPolynomialApproximateMathPass();
   mlir::buddy::registerVIRToVectorPass();
   mlir::buddy::registerBatchMatMulOptimizePass();
   mlir::buddy::registerMatMulOptimizePass();
@@ -144,10 +162,16 @@ void mlir::buddy::registerAllPasses() {
   mlir::buddy::registerBatchMatMulVectorizationDecodePass();
   mlir::buddy::registerTransposeOptimizationPass();
   mlir::buddy::registerSiLUFusionPass();
+  mlir::buddy::registerVectorExpApproximationPass();
+  mlir::buddy::registerPrefillElementwiseFusionPass();
   mlir::buddy::registerAssumeTightMemRefLayoutPass();
   mlir::buddy::registerStaticizeMemRefLayoutPass();
   mlir::buddy::registerSimplifyTosaReshapePass();
   mlir::buddy::registerSimplifyTosaMatmulScalarPass();
+  mlir::buddy::registerElideMaskedTileCopiesPass();
+  mlir::buddy::registerForwardMaskedLoadsPass();
+  mlir::buddy::registerOptimizeMaskedTileMemoryPasses();
+  mlir::buddy::registerOptimizeLinalgReductionPasses();
   mlir::buddy::registerEliminateMemRefCopyPass();
   mlir::buddy::registerEliminateLargeZeroConstantsPass();
   mlir::buddy::registerConvertTraceToLLVMPass();
