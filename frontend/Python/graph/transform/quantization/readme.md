@@ -106,7 +106,7 @@ class ExampleMethod(QuantizationMethod):
     ...
 ```
 
-Note that the the decorator syntax only allows to return the quantization states `Quantizable` and `Unqantized`. Thus, for any consumer operation, a custom implementation of `check_eligibility` is needed. The decorators above are actually just adding some information to the class, that allows the default implementation of the method to carry out the simples possible eligibility check.
+Each `@requires_parents` decorator registers a set of patterns on the class. By default, `check_eligibility` returns `Quantizable` if no patterns are registered or if the parent states match all the patterns in any one set. Otherwise, it returns `Unquantized`. To return `Consumer`, provide a custom eligibility check.
 
 ```python
 class PlaceholderQuantizationMethod(QuantizationMethod):
