@@ -133,6 +133,22 @@ def quantize_q4(w: numpy.ndarray):
     rounded like llama.cpp Q4_0 (scale = signed max / -8, q in [-8, 7])."""
     k, n = w.shape
     assert k % G == 0 and n % NB == 0, (k, n)
+    # Groups are independent across columns. Aim for 1 MiB of f32 input
+    # per block, keeping whole tiles and avoiding splits for small weights.
+    block_size = 256 * 1024
+    if w.size <= 2 * block_size or n == NB:
+        return _quantize_block(w)
+    width = max(1, block_size // (k * NB)) * NB
+    q = numpy.empty((k // G, G, n), dtype=numpy.int8)
+    scale = numpy.empty((k // G, n), dtype=numpy.float16)
+    for start in range(0, n, width):
+        cols = slice(start, start + width)
+        q[:, :, cols], scale[:, cols] = _quantize_block(w[:, cols])
+    return q, scale
+
+
+def _quantize_block(w):
+    k, n = w.shape
     w = w.astype(numpy.float32).reshape(k // G, G, n)
     idx = numpy.abs(w).argmax(axis=1)[:, None, :]
     signed_max = numpy.take_along_axis(w, idx, axis=1)[:, 0, :]
