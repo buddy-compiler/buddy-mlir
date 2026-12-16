@@ -324,13 +324,16 @@ struct IMEGemmF16Lowering : public ConvertOpToLLVMPattern<GemmF16Op> {
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
     int64_t k = op.getKAttr().getInt(), n = op.getNAttr().getInt();
+    int64_t tileM = op.getTileM();
+    if (tileM != 8 && tileM != 16)
+      return op.emitError("A100 GEMM requires tile_m=8 or 16");
     if (k <= 0 || k % 8 || n <= 0 || n % 32)
       return op.emitError("A100 GEMM requires K%8=0 and N%32=0");
     auto outputType = cast<MemRefType>(op.getVd().getType());
     SmallVector<int64_t> strides;
     int64_t offset;
     if (!outputType.hasStaticShape() || outputType.getDimSize(0) <= 0 ||
-        outputType.getDimSize(0) % 8 || outputType.getDimSize(1) != n ||
+        outputType.getDimSize(0) % tileM || outputType.getDimSize(1) != n ||
         failed(outputType.getStridesAndOffset(strides, offset)) ||
         strides != SmallVector<int64_t>{n, 1} ||
         !contiguousBuffer(op.getVs1(), outputType.getDimSize(0) * k) ||
@@ -349,42 +352,120 @@ struct IMEGemmF16Lowering : public ConvertOpToLLVMPattern<GemmF16Op> {
         getF16Pointer(rewriter, loc, op.getVd(), cOffset),
         arith::ConstantIntOp::create(rewriter, loc, k / 8, 64),
         arith::ConstantIntOp::create(rewriter, loc, n * 2, 64)};
+    // On a freshly allocated output, store four contiguous FP16 values
+    // per index. Each 8x8 panel then needs two 64-bit stores per row.
+    // Keep element-wise addressing for accumulating or offset outputs.
+    bool wideStore = op.getZeroInit() && offset == 0 &&
+                     op.getVd().getDefiningOp<memref::AllocOp>();
     std::string assembly =
-        "mv t1, $0\n\tmv t2, $1\n\tmv t3, $2\n\tmv t4, $3\n\t"
-        "vsetvli t0, zero, e32, m2, ta, ma\n\t"
-        "vid.v v4\n\tvsrl.vi v4, v4, 3\n\tvmul.vx v4, v4, $4\n\t"
-        "vid.v v6\n\tvand.vi v6, v6, 7\n\tvsll.vi v6, v6, 1\n\t"
-        "vadd.vv v4, v4, v6\n\t"
-        "vsetvli t0, zero, e16, m1, ta, ma\n\t";
-    for (int panel = 0; panel < 4; ++panel) {
-      assembly += "addi t0, t3, " + std::to_string(panel * 16) +
-                  "\n\tvluxei32.v v6, (t0), v4\n\tvfwcvt.f.f.v v" +
-                  std::to_string(16 + panel * 2) + ", v6\n\t";
+        "mv t1, $0\n\tmv t2, $1\n\tmv t3, $2\n\tmv t4, $3\n\t";
+    if (wideStore)
+      assembly += "vsetvli t0, zero, e32, mf2, ta, ma\n\t"
+                  "vid.v v4\n\tvsrl.vi v4, v4, 1\n\tvmul.vx v4, v4, $4\n\t"
+                  "vid.v v6\n\tvand.vi v6, v6, 1\n\tvsll.vi v6, v6, 3\n\t"
+                  "vadd.vv v4, v4, v6\n\t";
+    else
+      assembly += "vsetvli t0, zero, e32, m2, ta, ma\n\t"
+                  "vid.v v4\n\tvsrl.vi v4, v4, 3\n\tvmul.vx v4, v4, $4\n\t"
+                  "vid.v v6\n\tvand.vi v6, v6, 7\n\tvsll.vi v6, v6, 1\n\t"
+                  "vadd.vv v4, v4, v6\n\t"
+                  "vsetvli t0, zero, e16, m1, ta, ma\n\t";
+    // v16-v23 hold the first eight rows, v24-v31 the next eight.
+    // Only the packed A and row-major C pointers differ between blocks.
+    auto transfer = [&](bool load) {
+      for (int block = 0; block < tileM / 8; ++block) {
+        if (block)
+          assembly += "slli t6, $4, 3\n\tadd t6, t3, t6\n\t";
+        for (int panel = 0; panel < 4; ++panel) {
+          assembly += std::string("addi t0, ") + (block ? "t6" : "t3") + ", " +
+                      std::to_string(panel * 16) + "\n\t";
+          std::string acc = "v" + std::to_string(16 + block * 8 + panel * 2);
+          if (wideStore)
+            assembly += "vsuxei32.v v" + std::to_string(8 + block * 4 + panel) +
+                        ", (t0), v4\n\t";
+          else if (load)
+            assembly +=
+                "vluxei32.v v6, (t0), v4\n\tvfwcvt.f.f.v " + acc + ", v6\n\t";
+          else
+            assembly +=
+                "vfncvt.f.f.w v6, " + acc + "\n\tvsuxei32.v v6, (t0), v4\n\t";
+        }
+      }
+    };
+    if (op.getZeroInit()) {
+      assembly += "vsetvli t0, zero, e32, m8, ta, ma\n\tvmv.v.i v16, 0\n\t";
+      if (tileM == 16)
+        assembly += "vmv.v.i v24, 0\n\t";
+      assembly += "vsetvli t0, zero, e16, m1, ta, ma\n\t";
+    } else {
+      transfer(true);
     }
-    assembly += "1:\n\tvle16.v v2, (t1)\n\tmv t6, t2\n\t";
-    for (int panel = 0; panel < 4; ++panel) {
-      assembly += "vle16.v v" + std::to_string(8 + panel * 2) +
-                  ", (t6)\n\taddi t6, t6, 128\n\t";
+    // Each packed eight-row block occupies (K / 8) * 128 bytes.
+    if (tileM == 16)
+      assembly += "slli t5, t4, 7\n\tadd t5, t1, t5\n\t";
+
+    // Each K step loads a whole 32-column panel (four registers). Two
+    // disjoint operand sets let the A100 load the next step before using
+    // the current one without changing the order of the FP32 reductions.
+    auto load = [&](unsigned b, unsigned a0, unsigned a1) {
+      assembly += "vl4re16.v v" + std::to_string(b) + ", (t2)\n\t";
+      assembly += "vle16.v v" + std::to_string(a0) + ", (t1)\n\t";
+      if (tileM == 16)
+        assembly += "vle16.v v" + std::to_string(a1) + ", (t5)\n\t";
+      assembly += "addi t2, t2, 512\n\taddi t1, t1, 128\n\t";
+      if (tileM == 16)
+        assembly += "addi t5, t5, 128\n\t";
+    };
+    auto compute = [&](unsigned b, unsigned a0, unsigned a1) {
+      for (int block = 0; block < tileM / 8; ++block) {
+        unsigned a = block ? a1 : a0;
+        for (unsigned i = 0; i < 4; ++i) {
+          unsigned acc = 16 + block * 8 + 2 * i;
+          // smt.vfwmadot acc, a, b+i
+          uint32_t opcode =
+              0x9e00402b | ((b + i) << 20) | (a << 15) | (acc << 7);
+          assembly += ".word 0x" + llvm::utohexstr(opcode, true) + "\n\t";
+        }
+      }
+    };
+    bool pipeline = tileM == 16 && k % 16 == 0;
+    if (pipeline) {
+      load(8, 2, 6);
+      assembly += "1:\n\t";
+      load(12, 1, 3);
+      compute(8, 2, 6);
+      assembly += "addi t4, t4, -2\n\tbeqz t4, 2f\n\t";
+      load(8, 2, 6);
+      compute(12, 1, 3);
+      assembly += "j 1b\n\t2:\n\t";
+      compute(12, 1, 3);
+    } else {
+      assembly += "1:\n\t";
+      load(8, 2, 6);
+      compute(8, 2, 6);
+      assembly += "addi t4, t4, -1\n\tbnez t4, 1b\n\t";
     }
-    assembly += ".word 0x9e81482b # smt.vfwmadot v16, v2, v8\n\t"
-                ".word 0x9ea1492b # smt.vfwmadot v18, v2, v10\n\t"
-                ".word 0x9ec14a2b # smt.vfwmadot v20, v2, v12\n\t"
-                ".word 0x9ee14b2b # smt.vfwmadot v22, v2, v14\n\t"
-                "addi t1, t1, 128\n\taddi t2, t2, 512\n\t"
-                "addi t4, t4, -1\n\tbnez t4, 1b\n\t";
-    for (int panel = 0; panel < 4; ++panel) {
-      assembly += "addi t0, t3, " + std::to_string(panel * 16) +
-                  "\n\tvfncvt.f.f.w v6, v" + std::to_string(16 + panel * 2) +
-                  "\n\tvsuxei32.v v6, (t0), v4\n\t";
+    if (wideStore) {
+      // Reuse the input registers for the narrowed panels before changing SEW.
+      for (int i = 0; i < tileM / 2; ++i)
+        assembly += "vfncvt.f.f.w v" + std::to_string(8 + i) + ", v" +
+                    std::to_string(16 + 2 * i) + "\n\t";
+      assembly += "vsetvli t0, zero, e64, m1, ta, ma\n\t";
     }
-    LLVM::InlineAsmOp::create(
-        rewriter, loc, Type{}, operands, assembly,
+    transfer(false);
+    std::string clobbers =
         "r,r,r,r,r,~{t0},~{t1},~{t2},~{t3},~{t4},~{t6},"
-        "~{v2},~{v4},~{v5},~{v6},~{v7},~{v8},~{v10},~{v12},~{v14},"
+        "~{v2},~{v4},~{v5},~{v6},~{v8},~{v9},~{v10},~{v11},"
         "~{v16},~{v17},~{v18},~{v19},~{v20},~{v21},~{v22},~{v23},"
-        "~{vl},~{vtype},~{memory}",
-        true, false, LLVM::TailCallKind::None, false, LLVM::AsmDialectAttr{},
-        ArrayAttr{});
+        "~{vl},~{vtype},~{memory}";
+    if (pipeline || (wideStore && tileM == 16))
+      clobbers += ",~{v1},~{v3},~{v12},~{v13},~{v14},~{v15}";
+    if (tileM == 16)
+      clobbers +=
+          ",~{t5},~{v24},~{v25},~{v26},~{v27},~{v28},~{v29},~{v30},~{v31}";
+    LLVM::InlineAsmOp::create(rewriter, loc, Type{}, operands, assembly,
+                              clobbers, true, false, LLVM::TailCallKind::None,
+                              false, LLVM::AsmDialectAttr{}, ArrayAttr{});
     rewriter.eraseOp(op);
     return success();
   }

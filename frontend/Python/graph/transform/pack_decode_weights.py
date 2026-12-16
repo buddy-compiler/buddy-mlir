@@ -29,6 +29,62 @@ from ..operation import AddMMOp, MatmulOp, PlaceholderOp
 _WEIGHT_OPERAND = {MatmulOp: 1, AddMMOp: 2}
 
 
+def _pack_ime_panel(weight, width):
+    """Store [N/width, K/8, width/8, N8, K8] with the original logical shape."""
+    k, n = weight.shape
+    return (
+        weight.detach()
+        .reshape(k // 8, 8, n // width, width // 8, 8)
+        .permute(2, 0, 3, 4, 1)
+        .contiguous()
+        .reshape(k, n)
+    )
+
+
+def pack_prefill_matmul_weights(graph: Graph, ime_widths: dict) -> list[int]:
+    """Pack single-use FP16 projections selected by the GEMM lowering.
+
+    Do not touch M=1 consumers even when their weights match a GEMM shape.
+    Validate all bindings before replacing any parameter.
+    """
+    from ..type import TensorDType
+
+    params = graph._params_ref
+    if params is None:
+        raise ValueError("IME packing requires bound parameters")
+    indices = {param.name: i for i, param in enumerate(graph.params)}
+    selected = {}
+    for op in graph.body:
+        rhs = _WEIGHT_OPERAND.get(type(op))
+        if rhs is None:
+            continue
+        weight = graph.node_table[op.args[rhs]]
+        dims = tuple(weight.tensor_meta["shape"])
+        if len(dims) != 2 or len(op.tensor_meta["shape"]) != 2:
+            continue
+        k, n = dims
+        rows = op.tensor_meta["shape"][0]
+        width = ime_widths.get(f"{k}x{n}")
+        if not width or rows < 8 or rows % 8:
+            continue
+        idx = indices.get(weight.name)
+        if (
+            idx is None
+            or idx in selected
+            or len(weight._children) != 1
+            or weight.tensor_meta["dtype"] != TensorDType.Float16
+            or width != 32
+            or k % 8
+            or n % width
+            or tuple(params[idx].shape) != dims
+        ):
+            raise ValueError(f"Invalid or shared IME GEMM weight {weight.name}")
+        selected[idx] = width
+    for idx, width in selected.items():
+        params[idx] = _pack_ime_panel(params[idx], width)
+    return list(selected)
+
+
 def pack_decode_matmul_weights(
     graph: Graph, vecsize: int = 32, ime_shapes=None, ime_widths=None
 ):
@@ -116,13 +172,7 @@ def pack_decode_matmul_weights(
                     f"Invalid A100 GEMV width {width} for {k}x{n}"
                 )
             # Store [N/width, K/8, width/8, N8, K8] in the weight blob.
-            graph._params_ref[index] = (
-                weight.detach()
-                .reshape(k // 8, 8, n // width, width // 8, 8)
-                .permute(2, 0, 3, 4, 1)
-                .contiguous()
-                .reshape(k, n)
-            )
+            graph._params_ref[index] = _pack_ime_panel(weight, width)
         else:
             graph._params_ref[index] = (
                 weight.detach()

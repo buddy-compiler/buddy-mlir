@@ -24,8 +24,11 @@ import tempfile
 import torch
 from buddy.compiler.frontend import DynamoCompiler
 from buddy.compiler.graph import GraphDriver
-from buddy.compiler.graph.transform import eliminate_transpose
-from buddy.compiler.graph.transform.fuse_ops import simply_fuse
+from buddy.compiler.graph.transform import (
+    eliminate_transpose,
+    pack_prefill_matmul_weights,
+    simply_fuse,
+)
 from buddy.compiler.ops import tosa
 from torch._inductor.decomposition import decompositions as inductor_decomp
 from transformers import AutoModelForSequenceClassification
@@ -35,19 +38,27 @@ class Reranker(torch.nn.Module):
     def __init__(self, model):
         super().__init__()
         self.model = model
+        self.fp16 = model.dtype == torch.float16
 
     def forward(self, input_ids, attention_mask):
         # Supply the additive mask directly so tracing does not depend on
         # Transformers' dynamic mask factory.
-        bias = (1.0 - attention_mask[:, None, None, :].float()) * torch.finfo(
-            torch.float32
-        ).min
+        # Querying model.dtype while tracing reads a parameter and changes
+        # the order of the flat weight file. Preserve the FP32 export ABI.
+        if self.fp16:
+            bias = (
+                1.0 - attention_mask[:, None, None, :].to(self.model.dtype)
+            ) * torch.finfo(self.model.dtype).min
+        else:
+            bias = (
+                1.0 - attention_mask[:, None, None, :].float()
+            ) * torch.finfo(torch.float32).min
         out = self.model(
             input_ids=input_ids,
             attention_mask=bias,
             token_type_ids=torch.zeros_like(input_ids),
         )
-        return out.logits
+        return out.logits.float()
 
 
 def import_bge_reranker(spec: dict, output_dir: str) -> None:
@@ -68,7 +79,8 @@ def import_bge_reranker(spec: dict, output_dir: str) -> None:
     model = AutoModelForSequenceClassification.from_pretrained(
         model_path, attn_implementation="eager"
     )
-    model.eval()
+    dtype = torch.float16 if spec["variant"] == "f16" else torch.float32
+    model.to(dtype=dtype).eval()
     model.config.use_cache = False
     if (
         max_seq_len
@@ -100,6 +112,19 @@ def import_bge_reranker(spec: dict, output_dir: str) -> None:
     if spec.get("pretranspose_weights", False):
         eliminate_transpose(graph)
         print(f"Pretransposed {len(graph._transposed_params)} weights")
+    if spec.get("prepack_ime_weights"):
+        from gen_config import derive_encoder_optimizations
+
+        prefill = derive_encoder_optimizations(spec)
+        packed = pack_prefill_matmul_weights(graph, prefill["ime_widths"])
+        if (
+            len(packed) != 6 * model.config.num_hidden_layers
+            or model.config.num_hidden_layers != spec["num_hidden_layers"]
+        ):
+            raise ValueError(
+                "Expected six packed projections per encoder layer"
+            )
+        params = graph._params_ref
     graph.fuse_ops([simply_fuse])
     driver = GraphDriver(graph)
     driver.subgraphs[0].lower_to_top_level_ir()
@@ -115,9 +140,10 @@ def import_bge_reranker(spec: dict, output_dir: str) -> None:
         staged_weights = os.path.join(staging, "arg0.data")
         with open(staged_weights, "wb") as weights:
             for param in params:
-                if param.dtype != torch.float32:
+                if param.dtype != dtype:
                     raise ValueError(f"Unexpected weight type {param.dtype}")
-                param.detach().contiguous().numpy().tofile(weights)
+                data = param.detach()
+                data.contiguous().numpy().tofile(weights)
         os.replace(staged_weights, os.path.join(output_dir, "arg0.data"))
     print(
         "[import_bge_reranker] Wrote forward.mlir, subgraph0.mlir, arg0.data "

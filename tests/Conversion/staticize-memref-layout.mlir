@@ -58,6 +58,13 @@ module {
 
     return
   }
+
+  // A projected bias may be a function argument with no defining operation.
+  func.func @bias_arg(%bias: memref<4096xf16, strided<[?], offset: ?>>,
+                      %dst: memref<4096xf16>) {
+    memref.copy %bias, %dst : memref<4096xf16, strided<[?], offset: ?>> to memref<4096xf16>
+    return
+  }
 }
 
 // CHECK-LABEL: func.func @kernel
@@ -72,3 +79,6 @@ module {
 // CHECK-LABEL: func.func @runtime_offset
 // CHECK: memref.reinterpret_cast %{{.*}} to offset: [%{{.*}}], sizes: [4, 8], strides: [%{{.*}}, 1] : memref<64xf32> to memref<4x8xf32, strided<[?, 1], offset: ?>>
 // CHECK: memref.copy {{.*}} : memref<4x8xf32, strided<[?, 1], offset: ?>> to memref<4x8xf32>
+
+// CHECK-LABEL: func.func @bias_arg
+// CHECK: memref.copy {{.*}} : memref<4096xf16, strided<[?], offset: ?>> to memref<4096xf16>

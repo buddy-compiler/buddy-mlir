@@ -81,8 +81,7 @@ public:
         return;
 
       // Check if source comes from a reinterpret_cast
-      Operation *defOp = source.getDefiningOp();
-      auto reinterpretOp = dyn_cast<memref::ReinterpretCastOp>(defOp);
+      auto reinterpretOp = source.getDefiningOp<memref::ReinterpretCastOp>();
       if (!reinterpretOp)
         return;
 

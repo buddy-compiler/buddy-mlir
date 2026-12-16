@@ -182,3 +182,26 @@ API int64_t _mlir_ciface_buddy_spacemit_tcm_here(int64_t regions,
     return 0;
   return _mlir_ciface_buddy_spacemit_tcm_pair(cpuRegion[cpu], regions, bytes);
 }
+
+// Borrow a rank-one memref of FP16 elements for one parallel GEMM region.
+// The K3 pool serializes regions and pins workers in CPU order. Use the
+// logical worker number for ownership even if the OS migrates a thread.
+// Both workers of a pair must see the same availability for row splitting.
+typedef struct {
+  uint16_t *allocated, *aligned;
+  int64_t offset, size, stride;
+} PanelView;
+
+API void _mlir_ciface_buddy_spacemit_tcm_worker_panel(PanelView *out,
+                                                      int64_t worker,
+                                                      int64_t elements) {
+  *out = (PanelView){.stride = 1};
+  if (worker < 0 || worker >= 8 || elements <= 0 || elements > 192 * 1024)
+    return;
+  int64_t base =
+      _mlir_ciface_buddy_spacemit_tcm_pair(worker / 2, 4, 4 * elements);
+  if (!base)
+    return;
+  uint16_t *slot = (uint16_t *)(intptr_t)base + (worker % 2) * elements;
+  *out = (PanelView){slot, slot, 0, elements, 1};
+}

@@ -9,7 +9,16 @@ set(BUDDY_BGE_RERANKER_MODEL_PATH "" CACHE PATH
 
 file(READ "${BUDDY_BGE_RERANKER_SPEC}" spec_json)
 string(JSON use_cblas ERROR_VARIABLE no_key GET "${spec_json}" x86_cblas)
-if(use_cblas AND NOT no_key)
+string(JSON variant GET "${spec_json}" variant)
+if(variant STREQUAL "f16")
+  string(JSON threads GET "${spec_json}" num_threads)
+  set(transforms "${CMAKE_SOURCE_DIR}/frontend/Python/graph/transform")
+  set(kernel_options
+    NUM_THREADS "${threads}"
+    LOWER_SCRIPT "${BUDDY_CODEGEN_DIR}/lower_encoder.py"
+    IMPORT_DEPS "${BUDDY_CODEGEN_DIR}/gen_config.py"
+      "${transforms}/pack_decode_weights.py")
+elseif(use_cblas AND NOT no_key)
   find_path(cblas_include cblas.h REQUIRED)
   find_library(cblas_library NAMES openblas REQUIRED)
   set(kernel_options

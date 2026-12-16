@@ -94,9 +94,11 @@ static memref::CopyOp findZeroInitCopy(Value output, linalg::MatmulOp matmulOp,
 class MatMulVectorizationDecodePattern : public ConversionPattern {
 public:
   MatMulVectorizationDecodePattern(MLIRContext *ctx, ModuleOp module,
-                                   int64_t vecSize, bool scalableParam)
+                                   int64_t vecSize, bool scalableParam,
+                                   bool matchBlisTail)
       : ConversionPattern(linalg::MatmulOp::getOperationName(), 1, ctx),
-        module(module), vecSize(vecSize), scalable(scalableParam) {}
+        module(module), vecSize(vecSize), scalable(scalableParam),
+        matchBlisTail(matchBlisTail) {}
 
   LogicalResult
   matchAndRewrite(Operation *op, ArrayRef<Value> /*operands*/,
@@ -155,22 +157,56 @@ public:
             cVec = vector::LoadOp::create(builder, loc, vectorType, C,
                                           ValueRange{c0, nIdx});
           }
-          auto sumIter = scf::ForOp::create(
-              builder, loc, c0, k, c1, ValueRange{cVec},
-              [&](OpBuilder &builder, Location loc, Value kIdx,
-                  ValueRange iterArgs) {
-                Value aElem = memref::LoadOp::create(builder, loc, A,
-                                                     ValueRange{c0, kIdx});
-                Value aVec = vector::BroadcastOp::create(builder, loc,
-                                                         vectorType, aElem);
-                Value bVec = vector::LoadOp::create(builder, loc, vectorType, B,
-                                                    ValueRange{kIdx, nIdx});
-                Value res = vector::FMAOp::create(builder, loc, aVec, bVec,
-                                                  iterArgs.front());
-                scf::YieldOp::create(builder, loc, res);
-              });
+          auto reduce = [&](OpBuilder &b, Value first, Value last,
+                            Value init) -> Value {
+            auto sumIter = scf::ForOp::create(
+                b, loc, first, last, c1, ValueRange{init},
+                [&](OpBuilder &builder, Location loc, Value kIdx,
+                    ValueRange iterArgs) {
+                  Value aElem = memref::LoadOp::create(builder, loc, A,
+                                                       ValueRange{c0, kIdx});
+                  Value aVec = vector::BroadcastOp::create(builder, loc,
+                                                           vectorType, aElem);
+                  Value bVec = vector::LoadOp::create(
+                      builder, loc, vectorType, B, ValueRange{kIdx, nIdx});
+                  Value res;
+                  if (!matchBlisTail) {
+                    res = vector::FMAOp::create(builder, loc, aVec, bVec,
+                                                iterArgs.front());
+                  } else {
+                    Value product =
+                        arith::MulFOp::create(builder, loc, aVec, bVec);
+                    res = arith::AddFOp::create(builder, loc, iterArgs.front(),
+                                                product);
+                  }
+                  scf::YieldOp::create(builder, loc, res);
+                });
 
-          vector::StoreOp::create(builder, loc, sumIter.getResult(0), C,
+            return sumIter.getResult(0);
+          };
+          Value result;
+          if (matchBlisTail) {
+            // MatMulBlisVectorization rounds each scalar product and adds
+            // each kc block's partial sum to C. Parallelize across columns
+            // without changing that reduction order.
+            Value kc = arith::ConstantIndexOp::create(builder, loc, 128);
+            auto blocks = scf::ForOp::create(
+                builder, loc, c0, k, kc, ValueRange{cVec},
+                [&](OpBuilder &b, Location l, Value first, ValueRange args) {
+                  Value end = arith::AddIOp::create(b, l, first, kc);
+                  Value last = arith::MinUIOp::create(b, l, end, k);
+                  Value zero = arith::ConstantOp::create(
+                      b, l, vectorType, b.getZeroAttr(vectorType));
+                  Value partial = reduce(b, first, last, zero);
+                  Value sum =
+                      arith::AddFOp::create(b, l, args.front(), partial);
+                  scf::YieldOp::create(b, l, sum);
+                });
+            result = blocks.getResult(0);
+          } else {
+            result = reduce(builder, c0, k, cVec);
+          }
+          vector::StoreOp::create(builder, loc, result, C,
                                   ValueRange{c0, nIdx});
         });
 
@@ -189,7 +225,7 @@ public:
 private:
   ModuleOp module;
   int64_t vecSize;
-  bool scalable;
+  bool scalable, matchBlisTail;
 };
 
 class MatMulVectorizationDecodePass
@@ -240,12 +276,17 @@ public:
     RewritePatternSet patterns(context);
     bool isScalable = (vectorType == "scalable");
     patterns.add<MatMulVectorizationDecodePattern>(context, module, vectorSize,
-                                                   isScalable);
+                                                   isScalable, matchBlisTail);
 
     if (failed(applyPartialConversion(module, target, std::move(patterns))))
       signalPassFailure();
   }
 
+  Option<bool> matchBlisTail{
+      *this, "match-blis-tail",
+      llvm::cl::desc(
+          "Match BLIS scalar-tail rounding with 128-element partial sums."),
+      llvm::cl::init(false)};
   Option<int64_t> vectorSize{
       *this, "vector-size",
       llvm::cl::desc("Specify the vector width for n-dimension iteration."),

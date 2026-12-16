@@ -20,6 +20,7 @@ def gen_manifest(
 ) -> str:
     model_family = spec["model_family"]
     variant = spec.get("variant", "f32")
+    weight_type = "f16" if variant == "f16" else "f32"
     model_id = spec.get("model_id", f"{model_family}_{variant}")
     params_size = int(spec["params_size"])
     max_seq_len = int(spec["max_seq_len"])
@@ -38,13 +39,14 @@ def gen_manifest(
     p(f'    vocab_uri = "file:{tokenizer_file}",')
     p(f'    max_seq_len = "{max_seq_len}",')
     p(f'    batch_size = "{batch}",')
+    p(f'    weight_type = "{weight_type}",')
     p(f'    params_size = "{params_size}",')
     p(f'    hidden_size = "{hidden_size}",')
     p(f'    num_labels = "{num_labels}",')
     p(f'    runner_library = "{normalize_uri(runner_library)}"}} {{')
     p("")
     p('  rhal.constant @params {id = 1 : i32, storage = "external",')
-    p(f"                         type = tensor<{params_size}xf32>,")
+    p(f"                         type = tensor<{params_size}x{weight_type}>,")
     p(f'                         uri = "file:{weight_file}"}}')
     p("")
     p('  rhal.codeobj @model_kernels {id = 1 : i32, kind = "host_shared_lib",')

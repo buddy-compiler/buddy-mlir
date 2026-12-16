@@ -53,6 +53,8 @@ void registerLowerGemminiPass();
 void registerLowerLinalgToBOSCAMEPass();
 void registerLowerLinalgToGemminiPass();
 void registerLowerLinalgToIMEPass();
+void registerFuseEncoderPass();
+void registerLowerEncoderPass();
 void registerLowerIMEPass();
 void registerLowerXSAIAMEPass();
 void registerLowerRVVPass();
@@ -139,6 +141,8 @@ void mlir::buddy::registerAllPasses() {
   mlir::buddy::registerLowerLinalgToBOSCAMEPass();
   mlir::buddy::registerLowerLinalgToGemminiPass();
   mlir::buddy::registerLowerLinalgToIMEPass();
+  mlir::buddy::registerFuseEncoderPass();
+  mlir::buddy::registerLowerEncoderPass();
   mlir::buddy::registerLowerIMEPass();
   mlir::buddy::registerLowerXSAIAMEPass();
   mlir::buddy::registerLowerRVVPass();

@@ -121,17 +121,20 @@ def PackBF16Op : IME_Op<"pack_b_f16"> {
 }
 
 def GemmF16Op : IME_Op<"gemm_f16"> {
-  let summary = "A100 8x32 Prefill microkernel with FP32 accumulation";
+  let summary = "A100 8x32 or 16x32 Prefill microkernel with FP32 accumulation";
   let description = [{
-    Computes an 8x32 block of C += A*B. A is packed as [M/8][K/8][8][8],
+    Computes a tile_m x 32 block of C += A*B. A is packed as [M/8][K/8][8][8],
     B is a single [K/8][4][8][8] panel, and C is contiguous row-major F16.
-    Four 8x8 FP32 accumulators remain in registers across the K reduction.
-    Requires A100 VLEN=1024, M%8=0, K%8=0 and N%32=0.
+    With zero_init, compute C = A*B without reading C.
+    Four or eight 8x8 FP32 accumulators remain in registers across K.
+    Requires A100 VLEN=1024, M%tile_m=0, K%8=0 and N%32=0.
   }];
   let arguments = (ins MemRefRankOf<[F16], [2]>:$vd,
                        MemRefRankOf<[F16], [1]>:$vs1,
                        MemRefRankOf<[F16], [1]>:$vs2,
-                       Index:$row, Index:$column, I64Attr:$k, I64Attr:$n);
+                       Index:$row, Index:$column, I64Attr:$k, I64Attr:$n,
+                       DefaultValuedAttr<I64Attr, "8">:$tile_m,
+                       DefaultValuedAttr<BoolAttr, "false">:$zero_init);
   let assemblyFormat = "$vd `,` $vs1 `,` $vs2 `,` $row `,` $column attr-dict `:` type($vd) `,` type($vs1) `,` type($vs2)";
 }
 

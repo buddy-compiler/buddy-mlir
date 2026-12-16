@@ -825,6 +825,74 @@ def derive_fp16_optimizations(spec: dict, variant: str) -> dict:
     return result
 
 
+def derive_encoder_optimizations(spec: dict) -> dict:
+    """Reuse the FP16 prefill layout contract for single-forward encoders.
+
+    Offline packing is explicit. Existing prefill declarations by themselves
+    continue to describe a panel packed at run time.
+    """
+    prefill = derive_fp16_optimizations(spec, spec["variant"]).get(
+        "prefill", {}
+    )
+    if spec["variant"] != "f16" or prefill.get("vlen_bits") != 1024:
+        raise ValueError("K3 FP16 encoder requires VLEN=1024")
+    if spec.get("ime") is not True:
+        raise ValueError("The K3 encoder pipeline requires ime=true")
+    for key in (
+        "prepack_ime_weights",
+        "flash_attention",
+        "fuse_layer_norm",
+        "prefill_optimize_gelu",
+        "vectorize_single_row",
+        "fuse_gelu_pack",
+        "thread_pool",
+        "pretranspose_weights",
+    ):
+        if type(spec.get(key, False)) is not bool:
+            raise ValueError(f"{key} must be a boolean")
+    if spec.get("fuse_gelu_pack") and not (
+        spec.get("prefill_optimize_gelu") and spec.get("prepack_ime_weights")
+    ):
+        raise ValueError(
+            "Fused GELU packing requires prepacked GEMM and GELU fusion"
+        )
+    if spec["batch_size"] != 1:
+        raise ValueError("Fused encoder kernels require batch size one")
+    if spec.get("flash_attention") and spec["max_seq_len"] % 64:
+        raise ValueError("IME attention needs complete 64-key tiles")
+    prefill.update(
+        encoder_layers=spec["num_hidden_layers"],
+        flash_attention=spec.get("flash_attention", False),
+        fuse_layer_norm=spec.get("fuse_layer_norm", False),
+        optimize_gelu=spec.get("prefill_optimize_gelu", False),
+        encoder_tcm=spec.get("thread_pool", False)
+        and spec.get("num_threads") == 8,
+        prepacked_gemm_count=6 * spec["num_hidden_layers"]
+        if spec.get("prepack_ime_weights")
+        else 0,
+    )
+    prefill["vectorize_single_row"] = spec.get("vectorize_single_row", False)
+    if spec.get("prepack_ime_weights"):
+        widths = prefill.get("ime_widths")
+        if (
+            not widths
+            or not spec.get("pretranspose_weights")
+            or spec["max_seq_len"] % 8
+        ):
+            raise ValueError(
+                "Offline packing requires declared IME panels, transposed weights and full row tiles"
+            )
+        paired = spec.get("ime_paired_gemm_shape")
+        if paired and paired not in widths:
+            raise ValueError("Paired GEMM shape must have a packing rule")
+        prefill.update(
+            ime_paired_gemm_shape=paired,
+            stage_gemm_weights=spec.get("thread_pool", False),
+            fuse_gelu_pack=spec.get("fuse_gelu_pack", False),
+        )
+    return prefill
+
+
 def derive_tokens(hf: dict, spec: dict) -> dict:
     return {
         "eos_id": hf.get("eos_token_id", 0),

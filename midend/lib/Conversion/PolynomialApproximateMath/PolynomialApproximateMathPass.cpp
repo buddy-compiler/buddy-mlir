@@ -18,6 +18,9 @@
 // approximations. This avoids per-lane libm calls on targets without a vector
 // math library, at the cost of a small numerical difference.
 
+#include "mlir/Dialect/Affine/Analysis/AffineAnalysis.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Affine/Utils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Math/Transforms/Passes.h"
@@ -404,6 +407,12 @@ public:
                     vector::VectorDialect, scf::SCFDialect>();
   }
 
+  Option<int64_t> vectorWidth{
+      *this, "vector-width", llvm::cl::init(0),
+      llvm::cl::desc(
+          "Vectorize parallel affine math loops before approximation "
+          "(0 disables vectorization)")};
+
   ListOption<std::string> ops{*this, "ops",
                               llvm::cl::desc("Math op mnemonics to approximate "
                                              "(default: exp)")};
@@ -421,6 +430,36 @@ public:
       name.consume_front("math.");
       return llvm::is_contained(selected, name.str());
     };
+    if (vectorWidth < 0) {
+      getOperation()->emitError("vector-width must be non-negative");
+      return signalPassFailure();
+    }
+    if (vectorWidth > 1) {
+      // Leave strided views and unrelated loops to the regular lowering.
+      // The affine vectorizer requires identity layouts for memory accesses.
+      DenseSet<Operation *> loops;
+      getOperation()->walk([&](affine::AffineForOp loop) {
+        auto tripCount = loop.getStaticTripCount();
+        if (!tripCount || tripCount->urem(vectorWidth) != 0)
+          return;
+        bool hasMath = false;
+        for (Operation &op : *loop.getBody()) {
+          if (op.getNumRegions())
+            return;
+          for (Type type : op.getOperandTypes()) {
+            auto memref = dyn_cast<MemRefType>(type);
+            if (memref && !memref.getLayout().isIdentity())
+              return;
+          }
+          if (op.getName().getDialectNamespace() == "math" &&
+              predicate(op.getName().getStringRef()))
+            hasMath = true;
+        }
+        if (hasMath && affine::isLoopParallel(loop))
+          loops.insert(loop);
+      });
+      affine::vectorizeAffineLoops(getOperation(), loops, {vectorWidth}, {});
+    }
     // f16/bf16 math is extended to f32 first, so it is approximated as well.
     populateMathF32ExpansionPatterns(patterns, predicate);
     populateMathPolynomialApproximationPatterns(patterns, predicate);

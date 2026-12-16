@@ -204,7 +204,8 @@ endfunction()
 #                                           single_forward, or
 #                                           qwen3_vl_multimodal
 #   [IMPORT_SCRIPT <path>]                  custom importer for single_forward
-#   [LOWER_SCRIPT <path>]                   single_forward: lowers subgraph0.mlir
+#   [IMPORT_DEPS <paths>...]                graph transforms used by the importer
+#   [LOWER_SCRIPT <path>]                   single_forward: Python or bash script lowering subgraph0.mlir
 #                                           to subgraph0.o (lower_to_obj.sh
 #                                           arguments, PYTHON in the
 #                                           environment) instead of the
@@ -382,7 +383,7 @@ function(buddy_add_model)
     MDL                                      # prefix
     ""                                       # flags
     "NAME;SPEC;RUNNER_SRC;RUNNER_PLUGIN_SRC;RUNNER_HDR;MODEL_PLUGIN_SRC;MODEL_PLUGIN_LIBRARY;HF_CONFIG;LOCAL_MODEL;BUILD_DIR;MLIR_DIR;NUM_THREADS;LLC_ATTRS;COMPILE_JOBS;TIERED_KV_CACHE;MODEL_KIND;IMPORT_SCRIPT;LOWER_SCRIPT;MANIFEST_SCRIPT;LOCAL_MODEL_ENV;MODEL_SO_NAME;TEMPLATE_PARTITION_CAPABLE"
-    "EXTRA_SRCS;TIERED_CACHE_SIZES;ASSET_FILES;RUNTIME_LINK_LIBS;KERNEL_SRCS;KERNEL_LIBRARIES;KERNEL_INCLUDE_DIRS" # multi-value
+    "EXTRA_SRCS;TIERED_CACHE_SIZES;ASSET_FILES;RUNTIME_LINK_LIBS;KERNEL_SRCS;KERNEL_LIBRARIES;KERNEL_INCLUDE_DIRS;IMPORT_DEPS" # multi-value
     ${ARGN}
   )
 
@@ -1097,7 +1098,9 @@ function(buddy_add_model)
       set(BUDDY_PY_PKG_ROOT
         "${BUDDY_PY_PKG_ROOT}:${BUDDY_MLIR_BUILD_DIR}/python_packages")
     endif()
-    set(IMPORT_DEPS "${GEN_CONFIG}" "${MDL_IMPORT_SCRIPT}")
+    set(IMPORT_DEPS "${GEN_CONFIG}" "${MDL_IMPORT_SCRIPT}" ${MDL_IMPORT_DEPS})
+    # Make shared configuration helpers available to single-forward importers.
+    string(APPEND BUDDY_PY_PKG_ROOT ":${BUDDY_CODEGEN_DIR}")
     if(TARGET python-package-buddy)
       list(APPEND IMPORT_DEPS python-package-buddy)
     endif()
@@ -1171,10 +1174,15 @@ function(buddy_add_model)
         LLC_ATTRS ${MDL_LLC_ATTRS_LIST}
       )
     elseif(MDL_LOWER_SCRIPT)
+      set(_lower_interpreter bash)
+      if(MDL_LOWER_SCRIPT MATCHES "[.]py$")
+        set(_lower_interpreter "${Python3_EXECUTABLE}")
+      endif()
       add_custom_command(
         OUTPUT "${BIN}/subgraph0.o"
-        COMMAND ${CMAKE_COMMAND} -E env "PYTHON=${Python3_EXECUTABLE}"
-                bash "${MDL_LOWER_SCRIPT}"
+        COMMAND ${CMAKE_COMMAND} -E env "BUDDY_MODEL_SPEC=${MDL_SPEC}" "PYTHON=${Python3_EXECUTABLE}"
+                "PYTHONPATH=${BUDDY_PY_PKG_ROOT}"
+                "${_lower_interpreter}" "${MDL_LOWER_SCRIPT}"
                 "${BUDDY_BINARY_DIR}/buddy-opt" "${LLVM_TOOLS_BINARY_DIR}"
                 "${BIN}/subgraph0.mlir" "${BIN}/subgraph0.o"
                 "${MDL_NUM_THREADS}" ${MDL_LLC_ATTRS_LIST}

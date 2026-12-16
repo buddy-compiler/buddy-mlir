@@ -259,6 +259,11 @@ def build_stages(
     native_vlen = prefill.get("vlen_bits", 0) if is_prefill else 0
     prefill_width = prefill.get("vector_size", 0) if is_prefill else 0
     optimize_silu = bool(prefill.get("optimize_silu", False)) and is_prefill
+    optimize_gelu = pipeline_type == "subgraph" and prefill.get(
+        "optimize_gelu", False
+    )
+    if optimize_gelu and (variant != "f16" or native_vlen != 1024):
+        raise ValueError("K3 encoder optimization requires FP16 and VLEN=1024")
     prefill_shapes = prefill.get("ime_shapes", []) if is_prefill else []
     ime_shapes = (ime or {}).get("decode_shapes", [])
     use_ime = bool(ime_shapes) and pipeline_type == "subgraph_decode"
@@ -405,6 +410,15 @@ def build_stages(
 
     # ── Stage 1: buddy-opt (initial simplification) ──────────────────────────
     init_opts = ["-simplify-tosa-reshape"]
+    encoder = pipeline_type == "subgraph" and prefill.get("encoder_layers")
+    if encoder:
+        init_opts.insert(
+            0,
+            f"-fuse-encoder=layers={encoder} "
+            f"attention={int(prefill['flash_attention'])} "
+            f"layer-norm={int(prefill['fuse_layer_norm'])} "
+            f"gelu={int(optimize_gelu)}",
+        )
     if optimize_silu:
         init_opts.append("-silu-fusion")
     if pipeline_type == "subgraph_decode":
@@ -416,12 +430,20 @@ def build_stages(
 
     # ── Stage 3: buddy-opt (bufferize → vectorize → lower) ──────────────────
     opts = [
-        *(["-fuse-prefill-elementwise"] if optimize_silu else []),
+        *(
+            ["-fuse-prefill-elementwise"]
+            if optimize_silu or optimize_gelu
+            else []
+        ),
         "-eliminate-empty-tensors",
         "-empty-tensor-to-alloc-tensor",
     ]
     if pipeline_type in ("subgraph", "subgraph_decode"):
         opts.append("-convert-elementwise-to-linalg")
+        if optimize_gelu:
+            # GELU contains math.erf, which becomes a linalg.generic only
+            # here. Fuse the surrounding arithmetic before bufferization.
+            opts.append("-fuse-prefill-elementwise")
 
     opts.extend(
         [
@@ -448,12 +470,29 @@ def build_stages(
                 "A100 Prefill packing requires matching 32-column panels"
             )
         panel_width = next(iter(panel_widths.values()))
+        packed_count = prefill.get("prepacked_gemm_count", 0)
+        packed_option = (
+            f" prepacked-gemm-count={packed_count}" if packed_count else ""
+        )
+        paired_shape = prefill.get("ime_paired_gemm_shape")
+        if packed_count and paired_shape and int(num_threads) == 8:
+            if paired_shape not in prefill_shapes:
+                raise ValueError("Paired GEMM must be one of the IME shapes")
+            packed_option += f" paired-gemm-shape={paired_shape}"
+        if (
+            packed_count
+            and prefill.get("stage_gemm_weights")
+            and num_threads == 8
+        ):
+            packed_option += " stage-gemm-weights=true"
+        if packed_count and prefill.get("fuse_gelu_pack"):
+            packed_option += " fuse-gelu-pack=true"
         opts.extend(
             [
                 "-staticize-memref-layout",
                 "-lower-linalg-to-ime="
                 f"target=k3 matmul-shapes={','.join(prefill_shapes)} "
-                f"a100-fp16=true a100-gemm=true gemm-panel-width={panel_width}",
+                f"a100-fp16=true a100-gemm=true gemm-panel-width={panel_width}{packed_option}",
                 "-lower-ime=target=k3",
                 "-expand-strided-metadata",
             ]
@@ -539,13 +578,33 @@ def build_stages(
             ]
         )
     elif pipeline_type == "subgraph":
+        batch_matmul = "-batchmatmul-optimize"
+        parallel = ["-affine-parallelize"]
+        if prefill.get("vectorize_single_row"):
+            # Match the rounding of the original BLIS tail for M=1.
+            opts.extend(
+                [
+                    "-assume-tight-memref-layout",
+                    "-matmul-vectorization-decode=vector-size=64 match-blis-tail=true",
+                ]
+            )
+        if optimize_gelu:
+            # One RVV register holds 64 FP16 products or 32 FP32 math lanes.
+            # Remove unit batch loops before distributing the outer loop.
+            # Keep the inner loop available for the affine vectorizer.
+            batch_matmul += "=vector-size=64"
+            parallel = [
+                "-affine-loop-normalize=promote-single-iter",
+                "-affine-parallelize=max-nested=1",
+                "-polynomial-approximate-math=ops=exp,erf vector-width=32",
+            ]
         opts.extend(
             [
                 blis_option,
-                "-batchmatmul-optimize",
+                batch_matmul,
                 "-batchmatmul-transpose-b-vectorization",
                 "-convert-linalg-to-affine-loops",
-                "-affine-parallelize",
+                *parallel,
                 "-convert-vector-to-scf",
                 "-lower-affine",
                 # -affine-parallelize makes every parallel loop of a nest an
@@ -582,11 +641,25 @@ def build_stages(
             "-approximate-vector-exp",
         ]
 
+    if encoder:
+        opts.insert(
+            opts.index(f"-convert-scf-to-openmp=num-threads={num_threads}"),
+            f"-lower-encoder=workers={num_threads} tcm={int(prefill['encoder_tcm'])}",
+        )
     opts.extend(lower_to_llvm(arena))
+    if encoder:
+        # The encoder lowering marks only public entry points for export.
+        opts.remove("-llvm-request-c-wrappers")
     stages.append(("buddy-opt", opts))
 
     # ── Stage 4–6: LLVM backend ─────────────────────────────────────────────
-    stages.append(("mlir-translate", ["-mlir-to-llvmir"]))
+    if encoder and prefill["flash_attention"]:
+        stages.append(("buddy-translate", ["--buddy-to-llvmir"]))
+        # Only enable the IME feature. Overriding scheduling for the entire
+        # subgraph also changes the existing prepacked GEMMs.
+        llc_base_args.append("-mattr=+xsmtvdotii")
+    else:
+        stages.append(("mlir-translate", ["-mlir-to-llvmir"]))
     stages.append(("llvm-as", []))
 
     llc_args = llc_base_args + [

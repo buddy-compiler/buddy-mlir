@@ -18,10 +18,12 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "PanelScratch.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
@@ -164,17 +166,199 @@ static Value checkGemvStrides(PatternRewriter &rewriter, Location loc,
   return memref::CastOp::create(rewriter, loc, checked, value);
 }
 
+// Only fold an unobserved initialization of a fresh, non-aliased result.
+// In particular, a generic matmul accumulating into an argument must read C.
+static memref::CopyOp getZeroInit(linalg::MatmulOp op, Value output) {
+  auto alloc = output.getDefiningOp<memref::AllocOp>();
+  auto copy = dyn_cast_or_null<memref::CopyOp>(op->getPrevNode());
+  if (!alloc || !copy || copy.getTarget() != output ||
+      copy->getPrevNode() != alloc.getOperation() ||
+      llvm::is_contained(op.getInputs(), output))
+    return {};
+  auto source = copy.getSource().getDefiningOp<memref::GetGlobalOp>();
+  if (!source)
+    return {};
+  auto global = op->getParentOfType<ModuleOp>().lookupSymbol<memref::GlobalOp>(
+      source.getNameAttr());
+  if (!global || !global.getConstant() || !global.getInitialValue())
+    return {};
+  auto data = dyn_cast<DenseFPElementsAttr>(*global.getInitialValue());
+  if (!data || !data.isSplat() || !data.getSplatValue<APFloat>().isPosZero())
+    return {};
+  return copy;
+}
+
+// Stage one panel per column tile outside the row loop. At VLEN=1024 this
+// copies eight vector registers at a time. The fallback is a view, not a copy.
+static Value stagePanel(PatternRewriter &rewriter, Location loc, Value source,
+                        Value scratch, Value available, Value size,
+                        Value zero) {
+  auto type = cast<MemRefType>(source.getType());
+  auto usePanel = scf::IfOp::create(
+      rewriter, loc, available,
+      [&](OpBuilder &b, Location l) {
+        Value step = arith::ConstantIndexOp::create(b, l, 512);
+        auto vec = VectorType::get({512}, b.getF16Type());
+        scf::ForOp::create(
+            b, l, zero, size, step, ValueRange{},
+            [&](OpBuilder &inner, Location il, Value i, ValueRange) {
+              Value data =
+                  vector::LoadOp::create(inner, il, vec, source, ValueRange{i});
+              vector::StoreOp::create(inner, il, data, scratch, ValueRange{i});
+              scf::YieldOp::create(inner, il);
+            });
+        Value panel = memref::CastOp::create(b, l, type, scratch);
+        scf::YieldOp::create(b, l, panel);
+      },
+      [&](OpBuilder &b, Location l) { scf::YieldOp::create(b, l, source); });
+  return usePanel.getResult(0);
+}
+
+// A run of projections such as Q, K, V can share the packed activation.
+// Match only the pack loops created here for fresh, zero-initialized
+// results. The intervening GEMM reads the input and writes a fresh output.
+// Any other operation between projections breaks the run.
+static void shareProjectionInputs(ModuleOp module) {
+  Value input, packed;
+  memref::DeallocOp release;
+  SmallVector<scf::ParallelOp> packs;
+  module.walk([&](scf::ParallelOp loop) {
+    if (loop->removeAttr("ime.projection_pack"))
+      packs.push_back(loop);
+  });
+  for (auto pack : packs) {
+    auto alloc = dyn_cast_or_null<memref::AllocOp>(pack->getPrevNode());
+    auto compute = dyn_cast_or_null<scf::ParallelOp>(pack->getNextNode());
+    if (!alloc || !compute)
+      continue;
+    auto output = dyn_cast_or_null<memref::AllocOp>(alloc->getPrevNode());
+    auto free = dyn_cast_or_null<memref::DeallocOp>(compute->getNextNode());
+    if (!output || !free || free.getMemref() != alloc.getResult())
+      continue;
+    Value source;
+    pack.walk([&](vector::LoadOp load) { source = load.getBase(); });
+    if (!source)
+      continue;
+    if (release && release->getNextNode() == output.getOperation() &&
+        input == source && packed.getType() == alloc.getType()) {
+      release.erase();
+      pack.erase();
+      alloc.getResult().replaceAllUsesWith(packed);
+      alloc.erase();
+    } else {
+      input = source;
+      packed = alloc.getResult();
+    }
+    release = free;
+  }
+}
+
+// Match a pointwise bias + GELU writing a private activation buffer.
+// Emit packing at the producer, before either of its inputs can be freed.
+// Preserve the producer's arithmetic, including casts and fast-math flags.
+static linalg::GenericOp getPackProducer(linalg::MatmulOp consumer,
+                                         Value input) {
+  auto alloc = input.getDefiningOp<memref::AllocOp>();
+  if (!alloc || !input.hasNUses(3))
+    return {};
+  linalg::GenericOp op;
+  memref::DeallocOp release;
+  for (Operation *user : input.getUsers()) {
+    if (isa<linalg::GenericOp>(user))
+      op = cast<linalg::GenericOp>(user);
+    if (isa<memref::DeallocOp>(user))
+      release = cast<memref::DeallocOp>(user);
+  }
+  if (!op || !release || op->getBlock() != consumer->getBlock() ||
+      release->getBlock() != consumer->getBlock() ||
+      !op->isBeforeInBlock(consumer) || !consumer->isBeforeInBlock(release) ||
+      op.getInputs().size() != 2 || op.getOutputs().size() != 1 ||
+      op.getOutputs()[0] != input || op.getNumLoops() != 2 ||
+      op.getNumParallelLoops() != 2)
+    return {};
+  auto bias = dyn_cast<MemRefType>(op.getInputs()[0].getType());
+  auto type = alloc.getType();
+  if (!bias || !bias.getLayout().isIdentity() || bias.getRank() != 2 ||
+      bias.getDimSize(0) != 1 || bias.getDimSize(1) != type.getDimSize(1) ||
+      bias.getElementType() != type.getElementType() ||
+      op.getInputs()[1].getType() != type)
+    return {};
+  auto maps = op.getIndexingMapsArray();
+  auto *ctx = op.getContext();
+  if (!maps[1].isIdentity() || !maps[2].isIdentity() ||
+      maps[0] != AffineMap::get(
+                     2, 0,
+                     {getAffineConstantExpr(0, ctx), getAffineDimExpr(1, ctx)},
+                     ctx))
+    return {};
+  Block &body = op.getRegion().front();
+  if (!body.getArgument(2).use_empty())
+    return {};
+  bool hasErf = false;
+  for (Operation &scalar : body.without_terminator()) {
+    if (!isa<arith::AddFOp, arith::MulFOp, arith::ExtFOp, arith::TruncFOp,
+             math::ErfOp>(scalar))
+      return {};
+    hasErf |= isa<math::ErfOp>(scalar);
+  }
+  return hasErf ? op : linalg::GenericOp();
+}
+
+// A 32-lane vector covers four consecutive K tiles. Keep each group
+// of eight elements together and interleave the eight rows in the panel.
+static void emitPackedGelu(PatternRewriter &b, linalg::GenericOp op, Value row,
+                           Value k, Value dst, Value offset) {
+  Location loc = op.getLoc();
+  Block &body = op.getRegion().front();
+  auto vec = [](Type type) { return VectorType::get({32}, type); };
+  auto fp16 = vec(b.getF16Type());
+  auto idx = [&](int64_t v) {
+    return arith::ConstantIndexOp::create(b, loc, v);
+  };
+  llvm::DenseMap<Value, Value> values;
+  values[body.getArgument(0)] = vector::LoadOp::create(
+      b, loc, fp16, op.getInputs()[0], ValueRange{idx(0), k});
+  values[body.getArgument(1)] = vector::LoadOp::create(
+      b, loc, fp16, op.getInputs()[1], ValueRange{row, k});
+  auto lookup = [&](Value v) -> Value {
+    if (!values.count(v))
+      values[v] = vector::BroadcastOp::create(b, loc, vec(v.getType()), v);
+    return values.lookup(v);
+  };
+  for (Operation &scalar : body.without_terminator()) {
+    SmallVector<Value> inputs;
+    for (Value v : scalar.getOperands())
+      inputs.push_back(lookup(v));
+    Operation *wide = b.clone(scalar);
+    wide->setOperands(inputs);
+    wide->getResult(0).setType(vec(scalar.getResult(0).getType()));
+    values[scalar.getResult(0)] = wide->getResult(0);
+  }
+  Value result = lookup(body.getTerminator()->getOperand(0));
+  for (int64_t i = 0; i < 4; ++i) {
+    Value slice = vector::ExtractStridedSliceOp::create(
+        b, loc, result, ArrayRef<int64_t>{8 * i}, ArrayRef<int64_t>{8},
+        ArrayRef<int64_t>{1});
+    Value at = arith::AddIOp::create(b, loc, offset, idx(i * 64));
+    vector::StoreOp::create(b, loc, slice, dst, ValueRange{at});
+  }
+}
+
 class MatmulToIMELowering : public OpRewritePattern<linalg::MatmulOp> {
 public:
   MatmulToIMELowering(MLIRContext *context, bool k3, StringRef shapes = "",
                       int64_t packedWidth = 0, bool parallelTiles = false,
                       bool verifyFP16 = false, bool a100 = false,
                       bool fastGemv = false, bool fastGemm = false,
-                      int64_t gemmPanelWidth = 32)
+                      int64_t gemmPanelWidth = 32, bool prepackedGemm = false,
+                      StringRef pairedShape = "", bool stageWeights = false,
+                      bool fuseGeluPack = false)
       : OpRewritePattern(context), k3(k3), shapes(shapes.str()),
         packedWidth(packedWidth), parallelTiles(parallelTiles),
         verifyFP16(verifyFP16), a100(a100), fastGemv(fastGemv),
-        fastGemm(fastGemm), gemmPanelWidth(gemmPanelWidth) {}
+        fastGemm(fastGemm), gemmPanelWidth(gemmPanelWidth),
+        prepackedGemm(prepackedGemm), pairedShape(pairedShape.str()),
+        stageWeights(stageWeights), fuseGeluPack(fuseGeluPack) {}
 
   LogicalResult matchAndRewrite(linalg::MatmulOp matmulOp,
                                 PatternRewriter &rewriter) const override {
@@ -285,9 +469,15 @@ public:
                          a100, matmulOp->getParentOfType<func::FuncOp>());
 
     if (fastGemm) {
+      auto init = getZeroInit(matmulOp, C);
       auto index = [&](int64_t value) -> Value {
         return arith::ConstantIndexOp::create(rewriter, loc, value);
       };
+      linalg::GenericOp gelu;
+      if (prepackedGemm && fuseGeluPack && K % 32 == 0)
+        gelu = getPackProducer(matmulOp, A);
+      if (gelu)
+        rewriter.setInsertionPoint(gelu);
       Value zero = index(0), eight = index(8), one = index(1);
       Value boundM = index(M), boundK = index(K), boundN = index(N);
       Value packedA = memref::AllocOp::create(
@@ -295,10 +485,13 @@ public:
       auto packRows =
           scf::ParallelOp::create(rewriter, loc, ValueRange{zero},
                                   ValueRange{boundM}, ValueRange{eight});
+      if (init && prepackedGemm && !gelu)
+        packRows->setAttr("ime.projection_pack", rewriter.getUnitAttr());
       rewriter.setInsertionPointToStart(packRows.getBody());
       Value row = packRows.getInductionVars()[0];
       Value rowBase = arith::MulIOp::create(rewriter, loc, row, boundK);
-      auto packK = scf::ForOp::create(rewriter, loc, zero, boundK, eight);
+      auto packK = scf::ForOp::create(rewriter, loc, zero, boundK,
+                                      gelu ? index(32) : eight);
       rewriter.setInsertionPointToStart(packK.getBody());
       Value kb = packK.getInductionVar();
       Value block = arith::MulIOp::create(rewriter, loc, kb, eight);
@@ -309,32 +502,136 @@ public:
       Value sourceRow = arith::AddIOp::create(rewriter, loc, row, r);
       Value offset = arith::MulIOp::create(rewriter, loc, r, eight);
       offset = arith::AddIOp::create(rewriter, loc, offset, block);
-      Value vector =
-          vector::LoadOp::create(rewriter, loc, VectorType::get({8}, AElemType),
-                                 A, ValueRange{sourceRow, kb});
-      vector::StoreOp::create(rewriter, loc, vector, packedA,
-                              ValueRange{offset});
-      rewriter.setInsertionPointAfter(packRows);
+      if (gelu) {
+        emitPackedGelu(rewriter, gelu, sourceRow, kb, packedA, offset);
+      } else {
+        Value vector = vector::LoadOp::create(rewriter, loc,
+                                              VectorType::get({8}, AElemType),
+                                              A, ValueRange{sourceRow, kb});
+        vector::StoreOp::create(rewriter, loc, vector, packedA,
+                                ValueRange{offset});
+      }
+      rewriter.setInsertionPoint(matmulOp);
 
-      auto columns = scf::ParallelOp::create(rewriter, loc, ValueRange{zero},
-                                             ValueRange{boundN},
-                                             ValueRange{index(gemmPanelWidth)});
+      // Two adjacent workers share a panel, processing alternating row
+      // tiles. Four pairs cover disjoint column ranges on the eight A100s.
+      // Keep the ordinary schedule for incomplete pairs or column ranges.
+      int64_t tileM = prepackedGemm && M % 16 == 0 ? 16 : 8;
+      bool paired = prepackedGemm && M % (2 * tileM) == 0 &&
+                    N % (4 * gemmPanelWidth) == 0 &&
+                    pairedShape == std::to_string(K) + "x" + std::to_string(N);
+      int64_t panelSize = K * gemmPanelWidth;
+      bool stage = stageWeights && prepackedGemm &&
+                   N % (8 * gemmPanelWidth) == 0 && panelSize % 512 == 0 &&
+                   panelSize <= 192 * 1024;
+      // For long sequences the 1024-wide input no longer fits comfortably
+      // in a cluster cache. Stage two adjacent panels and reuse each 16-row
+      // (32 KiB) input tile while it is hot. Keep the paired schedule intact.
+      bool twoPanels = stage && !paired && M >= 512 && K == 1024 &&
+                       N % (16 * gemmPanelWidth) == 0;
+      int64_t stagedSize = twoPanels ? 2 * panelSize : panelSize;
+      bool workers = paired || stage;
+      Value panelStep = index(twoPanels ? 2 * gemmPanelWidth : gemmPanelWidth);
+      auto columns = scf::ParallelOp::create(
+          rewriter, loc, ValueRange{zero}, ValueRange{workers ? eight : boundN},
+          ValueRange{workers ? one : panelStep});
       rewriter.setInsertionPointToStart(columns.getBody());
       Value column = columns.getInductionVars()[0];
-      Value packedB = memref::AllocOp::create(
-          rewriter, loc, MemRefType::get({K * gemmPanelWidth}, BElemType));
-      PackBF16Op::create(rewriter, loc, packedB, B, column,
-                         rewriter.getI64IntegerAttr(K));
-      auto rows = scf::ForOp::create(rewriter, loc, zero, boundM, eight);
+      Value rowStart = zero, rowStep = index(tileM);
+      Value scratch, available, elements;
+      if (stage) {
+        elements = index(stagedSize);
+        scratch = ime_detail::getPanelScratch(
+            rewriter, loc, matmulOp->getParentOfType<ModuleOp>(), column,
+            elements);
+        Value length = memref::DimOp::create(rewriter, loc, scratch, zero);
+        available = arith::CmpIOp::create(
+            rewriter, loc, arith::CmpIPredicate::eq, length, elements);
+      }
+      if (workers) {
+        Value owner = column, width = index(N / 8);
+        if (paired) {
+          // With TCM, split columns to avoid staging the same panel twice.
+          // Without it, each pair shares panels and splits the rows instead.
+          Value two = index(2);
+          Value pair = arith::DivUIOp::create(rewriter, loc, column, two);
+          Value lane = arith::RemUIOp::create(rewriter, loc, column, two);
+          auto choose = [&](Value local, Value shared) -> Value {
+            if (!stage)
+              return shared;
+            return arith::SelectOp::create(rewriter, loc, available, local,
+                                           shared);
+          };
+          owner = choose(column, pair);
+          width = choose(width, index(N / 4));
+          rowStart =
+              choose(zero, arith::MulIOp::create(rewriter, loc, lane, rowStep));
+          rowStep = choose(rowStep, index(2 * tileM));
+        }
+        Value first = arith::MulIOp::create(rewriter, loc, owner, width);
+        Value limit = arith::AddIOp::create(rewriter, loc, first, width);
+        auto panels =
+            scf::ForOp::create(rewriter, loc, first, limit, panelStep);
+        rewriter.setInsertionPointToStart(panels.getBody());
+        column = panels.getInductionVar();
+      }
+      Value packedB;
+      if (prepackedGemm) {
+        // The exporter wrote [N/32, K/8, 32, 8] panels into the original
+        // weight storage. Keep the offset of the weight in the packed file.
+        auto metadata =
+            memref::ExtractStridedMetadataOp::create(rewriter, loc, B);
+        Value start = arith::MulIOp::create(rewriter, loc, column, boundK);
+        start =
+            arith::AddIOp::create(rewriter, loc, metadata.getOffset(), start);
+        auto layout = StridedLayoutAttr::get(
+            rewriter.getContext(), ShapedType::kDynamic, ArrayRef<int64_t>{1});
+        int64_t size = stagedSize;
+        packedB = memref::ReinterpretCastOp::create(
+            rewriter, loc, MemRefType::get({size}, BElemType, layout),
+            metadata.getBaseBuffer(), start,
+            ArrayRef<OpFoldResult>{rewriter.getIndexAttr(size)},
+            ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1)});
+      } else {
+        packedB = memref::AllocOp::create(
+            rewriter, loc, MemRefType::get({K * gemmPanelWidth}, BElemType));
+        PackBF16Op::create(rewriter, loc, packedB, B, column,
+                           rewriter.getI64IntegerAttr(K));
+      }
+      if (stage)
+        packedB = stagePanel(rewriter, loc, packedB, scratch, available,
+                             elements, zero);
+      auto rows = scf::ForOp::create(rewriter, loc, rowStart, boundM, rowStep);
       rewriter.setInsertionPointToStart(rows.getBody());
+      if (twoPanels) {
+        Value step = index(gemmPanelWidth);
+        auto inner = scf::ForOp::create(rewriter, loc, zero, panelStep, step);
+        rewriter.setInsertionPointToStart(inner.getBody());
+        Value delta = inner.getInductionVar();
+        Value start = arith::MulIOp::create(rewriter, loc, delta, boundK);
+        packedB = memref::SubViewOp::create(
+            rewriter, loc, packedB, ArrayRef<OpFoldResult>{start},
+            ArrayRef<OpFoldResult>{rewriter.getIndexAttr(panelSize)},
+            ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1)});
+        column = arith::AddIOp::create(rewriter, loc, column, delta);
+      }
       GemmF16Op::create(
           rewriter, loc, C, packedA, packedB, rows.getInductionVar(), column,
-          rewriter.getI64IntegerAttr(K), rewriter.getI64IntegerAttr(N));
+          rewriter.getI64IntegerAttr(K), rewriter.getI64IntegerAttr(N),
+          rewriter.getI64IntegerAttr(tileM), rewriter.getBoolAttr(bool(init)));
       rewriter.setInsertionPointAfter(rows);
-      memref::DeallocOp::create(rewriter, loc, packedB);
+      if (!prepackedGemm)
+        memref::DeallocOp::create(rewriter, loc, packedB);
       rewriter.setInsertionPointAfter(columns);
       memref::DeallocOp::create(rewriter, loc, packedA);
+      if (init)
+        rewriter.eraseOp(init);
       rewriter.eraseOp(matmulOp);
+      if (gelu) {
+        rewriter.eraseOp(gelu);
+        rewriter.eraseOp(*A.getUsers().begin());
+        rewriter.eraseOp(A.getDefiningOp());
+      }
       return success();
     }
 
@@ -475,8 +772,8 @@ public:
     Value cLoadVal = memref::LoadOp::create(rewriter, loc, C,
                                             ValueRange{globalCi, globalCj});
     if (wideningFP16 && CElemType.isF16())
-      cLoadVal =
-          arith::ExtFOp::create(rewriter, loc, accumulatorType, cLoadVal);
+      cLoadVal = arith::ExtFOp::create(rewriter, loc, accumulatorType, cLoadVal,
+                                       arith::FastMathFlagsAttr{});
     scf::YieldOp::create(rewriter, loc, cLoadVal);
     rewriter.setInsertionPointToStart(&selectC.getElseRegion().front());
     scf::YieldOp::create(rewriter, loc, zeroC);
@@ -629,6 +926,10 @@ private:
   bool fastGemv;
   bool fastGemm;
   int64_t gemmPanelWidth;
+  bool prepackedGemm;
+  std::string pairedShape;
+  bool stageWeights;
+  bool fuseGeluPack;
 };
 
 class GenericMatmulToIMELowering : public OpRewritePattern<linalg::GenericOp> {
@@ -1575,6 +1876,28 @@ public:
       llvm::cl::desc("Runtime Prefill packing panel width (only 32 supported)"),
       llvm::cl::init(32)};
 
+  Option<bool> fuseGeluPack{
+      *this, "fuse-gelu-pack",
+      llvm::cl::desc("Fuse bias and GELU into packed IME input tiles"),
+      llvm::cl::init(false)};
+
+  Option<bool> stageGemmWeights{
+      *this, "stage-gemm-weights",
+      llvm::cl::desc("Stage prepacked K3 weights in eight private TCM slots"),
+      llvm::cl::init(false)};
+
+  Option<std::string> pairedGemmShape{
+      *this, "paired-gemm-shape",
+      llvm::cl::desc("Share prepacked weight panels across pairs of eight "
+                     "A100 workers for this KxN shape"),
+      llvm::cl::init("")};
+
+  Option<int64_t> prepackedGemmCount{
+      *this, "prepacked-gemm-count",
+      llvm::cl::desc("Use offline [N/32,K/8,32,8] panels for this many "
+                     "selected A100 GEMMs"),
+      llvm::cl::init(0)};
+
   Option<bool> a100Gemm{
       *this, "a100-gemm",
       llvm::cl::desc(
@@ -1610,6 +1933,20 @@ void LowerLinalgToIMEPass::runOnOperation() {
     module.emitError("packed-vector-size must be nonnegative");
     return signalPassFailure();
   }
+  if (stageGemmWeights && !prepackedGemmCount) {
+    module.emitError("stage-gemm-weights requires prepacked GEMM panels");
+    return signalPassFailure();
+  }
+  if (!pairedGemmShape.empty() && !prepackedGemmCount) {
+    module.emitError("paired-gemm-shape requires prepacked GEMM panels");
+    return signalPassFailure();
+  }
+  if (prepackedGemmCount < 0 ||
+      (prepackedGemmCount && (!a100Gemm || matmulShapes.empty()))) {
+    module.emitError(
+        "offline panels require a100-gemm and explicit matmul-shapes");
+    return signalPassFailure();
+  }
   if (gemmPanelWidth != 32) {
     module.emitError("A100 Prefill packing only supports gemm-panel-width=32");
     return signalPassFailure();
@@ -1620,9 +1957,10 @@ void LowerLinalgToIMEPass::runOnOperation() {
         "A100 FP16 kernels require target=k3 and compatible kernel options");
     return signalPassFailure();
   }
-  patterns.add<MatmulToIMELowering>(context, k3, matmulShapes, packedVectorSize,
-                                    parallelTiles, verifyFP16, a100FP16,
-                                    a100Gemv, a100Gemm, gemmPanelWidth);
+  patterns.add<MatmulToIMELowering>(
+      context, k3, matmulShapes, packedVectorSize, parallelTiles, verifyFP16,
+      a100FP16, a100Gemv, a100Gemm, gemmPanelWidth, prepackedGemmCount != 0,
+      pairedGemmShape.getValue(), stageGemmWeights, fuseGeluPack);
   // Selected packed matmuls must not redirect attention or generic operations.
   if (matmulShapes.empty() && packedVectorSize == 0 && !a100FP16) {
     patterns
@@ -1634,8 +1972,18 @@ void LowerLinalgToIMEPass::runOnOperation() {
     patterns.add<Conv2DNchwFchwToIMELowering>(context);
   }
 
-  if (failed(applyPatternsGreedily(module, std::move(patterns)))) {
-    signalPassFailure();
+  if (failed(applyPatternsGreedily(module, std::move(patterns))))
+    return signalPassFailure();
+  if (prepackedGemmCount) {
+    shareProjectionInputs(module);
+    // A fallback matmul would silently read packed panels in row-major order.
+    int64_t lowered = 0;
+    module.walk([&](GemmF16Op) { ++lowered; });
+    if (lowered != prepackedGemmCount) {
+      module.emitError("prepacked GEMM count mismatch: expected ")
+          << prepackedGemmCount.getValue() << ", lowered " << lowered;
+      return signalPassFailure();
+    }
   }
 }
 
