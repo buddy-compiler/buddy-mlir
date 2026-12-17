@@ -61,7 +61,7 @@ func.func @main() -> i32 {
   %value0 = arith.constant dense<[100, 101, 102]> : vector<3xi32>
 
   vector.compressstore %base0[%c0], %mask0, %value0
-    : memref<8xi32> , vector<3xi1>,vector<3xi32>
+    : memref<8xi32>, vector<3xi1>, vector<3xi32>
   // CHECK: Unranked Memref base@ = {{.*}} rank = 1 offset = 0 sizes = [8] strides = [1] data =
   // CHECK: [100,  102,  2,  3,  4,  5,  6,  7]
   func.call @printMemrefI32(%gv0_for_print) : (memref<*xi32>) -> ()
@@ -91,7 +91,7 @@ func.func @main() -> i32 {
   %value2 = arith.constant dense<[300, 301, 302, 303, 304, 305, 306, 307]> : vector<8xi32>
 
   vector.compressstore %base1[%c1, %c1], %mask2, %value2
-    : memref<4x4xi32> , vector<8xi1>,vector<8xi32>
+    : memref<4x4xi32>, vector<8xi1>, vector<8xi32>
   // CHECK: Unranked Memref base@ = {{.*}} rank = 2 offset = 0 sizes = [4, 4] strides = [4, 1] data =
   // CHECK-NEXT: [
   // CHECK-SAME: [0,   200,   203,   3],
