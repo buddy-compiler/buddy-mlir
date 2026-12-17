@@ -52,9 +52,11 @@ class DequantMatMulVectorizationDecodePattern : public ConversionPattern {
 public:
   DequantMatMulVectorizationDecodePattern(MLIRContext *ctx, int64_t vecSize,
                                           int64_t kBlock,
-                                          int64_t maxBlockColumns)
+                                          int64_t maxBlockColumns,
+                                          bool widenPacked)
       : ConversionPattern(linalg::MatmulOp::getOperationName(), 2, ctx),
-        vecSize(vecSize), kBlock(kBlock), maxBlockColumns(maxBlockColumns) {}
+        vecSize(vecSize), kBlock(kBlock), maxBlockColumns(maxBlockColumns),
+        widenPacked(widenPacked) {}
 
   LogicalResult
   matchAndRewrite(Operation *op, ArrayRef<Value> /*operands*/,
@@ -134,6 +136,18 @@ public:
     // For w8a32/w8a16 matmul, scale should be along the N axis (last dim).
     bool scaleAlongN = (chain->scaleAxis == (int)scaleType.getRank() - 1);
 
+    // Every signed INT8 weight is exactly representable in FP16. Exposing
+    // both FP16 operands lets RVV select a widening FMA without changing
+    // the FP32 accumulator or the order of the reduction.
+    auto convertWeight = [&](OpBuilder &b, Location l, Value w) -> Value {
+      if (widenPacked && packedWeight && aType.getElementType().isF16() &&
+          outElemType.isF16()) {
+        Value half = arith::SIToFPOp::create(b, l, outVecType, w);
+        return arith::ExtFOp::create(b, l, accVecType, half);
+      }
+      return arith::SIToFPOp::create(b, l, accVecType, w);
+    };
+
     // Blocking K keeps only a small group of weight rows active while the
     // worker traverses adjacent output vectors. Partial sums stay in the
     // accumulator type until the full reduction is complete.
@@ -162,8 +176,7 @@ public:
                                               chain->i8Weight,
                                               ValueRange{kIdx, nIdx});
             }
-            Value bAccVec =
-                arith::SIToFPOp::create(builder, loc, accVecType, bI8Vec);
+            Value bAccVec = convertWeight(builder, loc, bI8Vec);
 
             Value res = vector::FMAOp::create(builder, loc, aVec, bAccVec,
                                               iterArgs.front());
@@ -224,8 +237,10 @@ public:
         if (nSize % width == 0 && (nSize / width) % 8 == 0)
           tileN = width;
     }
-    int64_t packedGroups =
-        packedWeight && nSize >= 2048 && nSize % (vecSize * 4) == 0 ? 4 : 1;
+    int64_t packedGroups = 1;
+    if (packedWeight && vecSize <= maxBlockColumns / 4 && nSize >= 2048 &&
+        nSize % (vecSize * 4) == 0)
+      packedGroups = 4;
     if (packedWeight)
       tileN = vecSize * packedGroups;
     Value tile = arith::ConstantIndexOp::create(rewriter, loc, tileN);
@@ -256,7 +271,7 @@ public:
                     offset = arith::AddIOp::create(b, l, offset, row);
                     Value w = vector::LoadOp::create(
                         b, l, i8VecType, packedWeight, ValueRange{offset});
-                    w = arith::SIToFPOp::create(b, l, accVecType, w);
+                    w = convertWeight(b, l, w);
                     next.push_back(vector::FMAOp::create(b, l, xv, w, acc[i]));
                   }
                   scf::YieldOp::create(b, l, next);
@@ -357,6 +372,7 @@ private:
   int64_t vecSize;
   int64_t kBlock;
   int64_t maxBlockColumns;
+  bool widenPacked;
 };
 
 class DequantMatMulVectorizationDecodePass
@@ -418,7 +434,7 @@ public:
 
     RewritePatternSet patterns(context);
     patterns.add<DequantMatMulVectorizationDecodePattern>(
-        context, vectorSize, kBlock, maxBlockColumns);
+        context, vectorSize, kBlock, maxBlockColumns, widenPacked);
 
     if (failed(applyPartialConversion(module, target, std::move(patterns)))) {
       signalPassFailure();
@@ -431,6 +447,11 @@ public:
       }
     });
   }
+
+  Option<bool> widenPacked{
+      *this, "widen-packed-fma",
+      llvm::cl::desc("Expose FP16 operands for packed W8A16 widening FMA"),
+      llvm::cl::init(false)};
 
   Option<int64_t> maxBlockColumns{
       *this, "max-block-columns",

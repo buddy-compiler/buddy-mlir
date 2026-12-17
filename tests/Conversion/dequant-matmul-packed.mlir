@@ -1,3 +1,24 @@
+// RUN: sed 's/5x/16x/g' %s | buddy-opt -dequant-matmul-vectorization-packed=a100-ime=true | sed 's/panel = 64/panel = 48/g' | not buddy-opt -lower-ime=target=k3 2>&1 | FileCheck %s --check-prefix=BAD-PANEL
+// BAD-PANEL: panels divisible by 32
+// RUN: sed 's/5x/16x/g' %s | buddy-opt -dequant-matmul-vectorization-packed=a100-ime=true | FileCheck %s --check-prefix=PAIR
+// RUN: sed 's/5x/16x/g' %s | buddy-opt -dequant-matmul-vectorization-packed=a100-ime=true -lower-ime=target=k3 | FileCheck %s --check-prefix=ASM
+// PAIR-LABEL: func.func @decode
+// PAIR: %[[STEP:.*]] = arith.constant 16 : index
+// PAIR: scf.for {{.*}} step %[[STEP]]
+// PAIR: ime.gemm_f16
+// PAIR-SAME: paired_rows
+// ASM: arith.divui
+// ASM: arith.remui
+// ASM: vle16.v v4
+// ASM-SAME: vle8.v v16
+// ASM-SAME: vfwcvt.f.x.v v8, v16
+// ASM-SAME: vfmul.vv v8, v8, v4
+// ASM-SAME: vsseg8e16.v v8
+// ASM: vle16.v v6, (t5)
+// ASM-SAME: 0x9e81482b
+// ASM-SAME: 0x9e834c2b
+// ASM-SAME: 0x9ee34f2b
+// ASM-SAME: vfncvt.f.f.w v6, v30
 // RUN: sed 's/5x/8x/g' %s | buddy-opt -dequant-matmul-vectorization-packed=a100-ime=true | FileCheck %s --check-prefix=A100
 // RUN: not buddy-opt %s -dequant-matmul-vectorization-packed=a100-ime=true 2>&1 | FileCheck %s --check-prefix=INVALID-M
 // RUN: sed 's/64 : i64/63 : i64/g' %s | not buddy-opt -dequant-matmul-vectorization-packed 2>&1 | FileCheck %s --check-prefix=INVALID
@@ -68,14 +89,14 @@ func.func @unpacked(%a: memref<5x128xf16>, %w: memref<128x512xi8>,
 // A100: memref.reinterpret_cast
 // A100: scf.parallel
 // A100: scf.parallel
-// A100: arith.divui
-// A100: arith.remui
-// A100: memref.alloc() : memref<128x32xf16>
-// A100: vector.load
-// A100: arith.sitofp
-// A100: arith.mulf
-// A100: ime.pack_b_f16
+// A100-NOT: memref.alloc() : memref<128x32xf16>
+// A100: memref.alloc() : memref<4096xf16>
+// A100-NOT: memref.alloc() : memref<128x32xf16>
+// A100: ime.dequant_pack_b
+// A100-SAME: k = 128 : i64, panel = 64 : i64
+// A100-NOT: ime.pack_b_f16
 // A100: ime.gemm_f16
+// A100-NOT: paired_rows
 // A100: memref.dealloc
 // A100-NOT: linalg.matmul
 // A100: return
@@ -87,8 +108,9 @@ func.func @unpacked(%a: memref<5x128xf16>, %w: memref<128x512xi8>,
 // CHECK-NOT: linalg.matmul
 // CHECK: return
 // A100-LABEL: func.func @fused
-// A100: arith.sitofp
+// A100: ime.dequant_pack_b
 // A100: ime.gemm_f16
+// A100-NOT: paired_rows
 // A100-NOT: linalg.matmul
 // A100: return
 func.func @fused(%a: memref<8x128xf16>, %w: memref<128x512xi8>,

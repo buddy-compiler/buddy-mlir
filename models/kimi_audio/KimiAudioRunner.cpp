@@ -149,8 +149,6 @@ struct PrefillResults {
 struct DecodeResults {
   MemRef<float, 3> textLogits;
   MemRef<float, 3> audioLogits;
-  MemRef<uint16_t, 4> newK;
-  MemRef<uint16_t, 4> newV;
 };
 
 // Single-weight ABI (f16)
@@ -160,7 +158,7 @@ using PrefillFn1 = void (*)(PrefillResults *, void *, MemRef<int64_t, 2> *,
 using DecodeFn1 = void (*)(DecodeResults *, void *, MemRef<int64_t, 2> *,
                            MemRef<uint16_t, 4> *, MemRef<uint16_t, 4> *,
                            MemRef<uint16_t, 4> *, MemRef<uint16_t, 4> *,
-                           MemRef<uint16_t, 4> *);
+                           MemRef<int64_t, 1> *, MemRef<uint16_t, 4> *);
 
 // Dual-weight ABI (w8a16: %arg0=f16, %arg1=i8)
 using PrefillFn2 = void (*)(PrefillResults *, void *, void *,
@@ -169,7 +167,8 @@ using PrefillFn2 = void (*)(PrefillResults *, void *, void *,
 using DecodeFn2 = void (*)(DecodeResults *, void *, void *,
                            MemRef<int64_t, 2> *, MemRef<uint16_t, 4> *,
                            MemRef<uint16_t, 4> *, MemRef<uint16_t, 4> *,
-                           MemRef<uint16_t, 4> *, MemRef<uint16_t, 4> *);
+                           MemRef<uint16_t, 4> *, MemRef<int64_t, 1> *,
+                           MemRef<uint16_t, 4> *);
 
 void printLog(const std::string &msg, bool suppress) {
   if (!suppress)
@@ -327,6 +326,8 @@ void KimiAudioRunner::run(const RunConfig &cfg) {
     throw std::runtime_error("KimiAudioRunner: prompt encoded to 0 tokens");
   if (promptIds.size() > maxSeqLen)
     promptIds.resize(maxSeqLen);
+  if (kvCacheEnabled && promptIds.size() > maxCacheLen)
+    throw std::runtime_error("KimiAudioRunner: prompt exceeds KV capacity");
   const auto tTok1 = std::chrono::high_resolution_clock::now();
   const double tokSec = std::chrono::duration<double>(tTok1 - tTok0).count();
 
@@ -353,9 +354,13 @@ void KimiAudioRunner::run(const RunConfig &cfg) {
   void *decodeSym = nullptr;
   if (kvCacheEnabled) {
     ::dlerror();
-    decodeSym = ::dlsym(handle, "_mlir_ciface_forward_decode");
-    if (::dlerror())
-      decodeSym = nullptr;
+    decodeSym = ::dlsym(handle, "_mlir_ciface_forward_decode_inplace");
+    if (const char *err = ::dlerror()) {
+      std::string message(err);
+      ::dlclose(handle);
+      throw std::runtime_error(
+          "KimiAudioRunner: missing in-place decode entry: " + message);
+    }
   }
 
   const size_t promptLen = promptIds.size();
@@ -414,18 +419,18 @@ void KimiAudioRunner::run(const RunConfig &cfg) {
   std::vector<int64_t> generatedTextIds = {nextTextToken};
   std::vector<int64_t> generatedAudioIds = {nextAudioToken};
 
-  const size_t maxPastLen = maxCacheLen - 1;
-  MemRef<uint16_t, 4> cacheK({numKvLayers, numKvHeads, maxPastLen, headDim},
+  // The runner owns both caches. Decode updates one slot in each layer.
+  MemRef<uint16_t, 4> cacheK({numKvLayers, numKvHeads, maxCacheLen, headDim},
                              uint16_t{0});
-  MemRef<uint16_t, 4> cacheV({numKvLayers, numKvHeads, maxPastLen, headDim},
+  MemRef<uint16_t, 4> cacheV({numKvLayers, numKvHeads, maxCacheLen, headDim},
                              uint16_t{0});
 
-  if (decodeSym && maxNewTokens > 1 && promptLen < maxPastLen) {
+  if (decodeSym && maxNewTokens > 1 && promptLen < maxCacheLen) {
     for (size_t l = 0; l < numKvLayers; ++l) {
       for (size_t h = 0; h < numKvHeads; ++h) {
         const size_t srcBase =
             ((l * numKvHeads + h) * maxSeqLen + padLen) * headDim;
-        const size_t dstBase = (l * numKvHeads + h) * maxPastLen * headDim;
+        const size_t dstBase = (l * numKvHeads + h) * maxCacheLen * headDim;
         std::memcpy(cacheK.getData() + dstBase,
                     prefillRes.prefillK.getData() + srcBase,
                     promptLen * headDim * sizeof(uint16_t));
@@ -455,34 +460,32 @@ void KimiAudioRunner::run(const RunConfig &cfg) {
     MemRef<int64_t, 2> decIds({1, 1}, int64_t{0});
     MemRef<uint16_t, 4> decCos({1, 1, 1, headDim}, uint16_t{0});
     MemRef<uint16_t, 4> decSin({1, 1, 1, headDim}, uint16_t{0});
+    MemRef<int64_t, 1> position({1}, int64_t{0});
     MemRef<uint16_t, 4> decMask({1, 1, 1, maxCacheLen}, negInfF16);
 
     for (int step = 1; step < maxNewTokens; ++step) {
-      if (curCacheLen >= maxPastLen)
+      if (curCacheLen >= maxCacheLen)
         break;
       decIds.getData()[0] = nextTextToken;
-      std::vector<int64_t> posVec = {static_cast<int64_t>(curCacheLen)};
+      position.getData()[0] = static_cast<int64_t>(curCacheLen);
+      std::vector<int64_t> posVec = {position.getData()[0]};
       fillRopeCosSin(decCos.getData(), decSin.getData(), posVec, headDim,
                      ropeTheta);
       for (size_t j = 0; j < maxCacheLen; ++j)
-        decMask.getData()[j] =
-            (j < curCacheLen || j == maxPastLen) ? zeroF16 : negInfF16;
+        decMask.getData()[j] = j <= curCacheLen ? zeroF16 : negInfF16;
 
-      DecodeResults decRes = {
-          MemRef<float, 3>({1, 1, vocabSize}, false, 0),
-          MemRef<float, 3>({1, 1, vocabSize}, false, 0),
-          MemRef<uint16_t, 4>({numKvLayers, numKvHeads, 1, headDim}, false, 0),
-          MemRef<uint16_t, 4>({numKvLayers, numKvHeads, 1, headDim}, false, 0)};
+      DecodeResults decRes = {MemRef<float, 3>({1, 1, vocabSize}, false, 0),
+                              MemRef<float, 3>({1, 1, vocabSize}, false, 0)};
 
       const auto tD0 = std::chrono::high_resolution_clock::now();
       if (hasI8Weights) {
-        reinterpret_cast<DecodeFn2>(decodeSym)(&decRes, &weightsF16, &weightsI8,
-                                               &decIds, &cacheK, &cacheV,
-                                               &decCos, &decSin, &decMask);
+        reinterpret_cast<DecodeFn2>(decodeSym)(
+            &decRes, &weightsF16, &weightsI8, &decIds, &cacheK, &cacheV,
+            &decCos, &decSin, &position, &decMask);
       } else {
         reinterpret_cast<DecodeFn1>(decodeSym)(&decRes, &weightsF16, &decIds,
                                                &cacheK, &cacheV, &decCos,
-                                               &decSin, &decMask);
+                                               &decSin, &position, &decMask);
       }
       const auto tD1 = std::chrono::high_resolution_clock::now();
       decodeSec += std::chrono::duration<double>(tD1 - tD0).count();
@@ -493,25 +496,10 @@ void KimiAudioRunner::run(const RunConfig &cfg) {
       generatedTextIds.push_back(nextTextToken);
       generatedAudioIds.push_back(nextAudioToken);
 
-      for (size_t l = 0; l < numKvLayers; ++l) {
-        for (size_t h = 0; h < numKvHeads; ++h) {
-          const size_t srcBase = (l * numKvHeads + h) * headDim;
-          const size_t dstBase =
-              ((l * numKvHeads + h) * maxPastLen + curCacheLen) * headDim;
-          std::memcpy(cacheK.getData() + dstBase,
-                      decRes.newK.getData() + srcBase,
-                      headDim * sizeof(uint16_t));
-          std::memcpy(cacheV.getData() + dstBase,
-                      decRes.newV.getData() + srcBase,
-                      headDim * sizeof(uint16_t));
-        }
-      }
       curCacheLen += 1;
 
       ::free(decRes.textLogits.release());
       ::free(decRes.audioLogits.release());
-      ::free(decRes.newK.release());
-      ::free(decRes.newV.release());
 
       if (isStopToken(nextTextToken))
         break;

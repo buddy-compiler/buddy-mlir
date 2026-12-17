@@ -72,8 +72,9 @@ except ValueError as e:
           -ownership-based-buffer-deallocation \
           -buffer-deallocation-simplification \
           -bufferization-lower-deallocations \
+          -eliminate-memref-copy \
           -assume-tight-memref-layout \
-          "-dequant-matmul-vectorization-decode=vector-size=64 k-block=${BUDDY_KIMI_AUDIO_DECODE_K_BLOCK:-0}" \
+          "-dequant-matmul-vectorization-decode=vector-size=64 widen-packed-fma=true max-block-columns=64 k-block=${BUDDY_KIMI_AUDIO_DECODE_K_BLOCK:-0}" \
           -matmul-vectorization-decode=vector-size=64 \
           -batch-matmul-vectorization-decode=vector-size=64 \
           -batchmatmul-transpose-b-vectorization=vector-size=64 \
@@ -190,6 +191,7 @@ else
           -ownership-based-buffer-deallocation \
           -buffer-deallocation-simplification \
           -bufferization-lower-deallocations \
+          -eliminate-memref-copy \
           -assume-tight-memref-layout \
           "-dequant-matmul-vectorization-decode=vector-size=${dequant_width} max-block-columns=${decode_max_block_columns} k-block=${BUDDY_KIMI_AUDIO_DECODE_K_BLOCK:-$decode_k_block}" \
           -matmul-vectorization-decode=vector-size=32 \

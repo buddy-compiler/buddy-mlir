@@ -1,8 +1,23 @@
+// RUN: buddy-opt %s '-dequant-matmul-vectorization-decode=vector-size=64 widen-packed-fma=true max-block-columns=64' | FileCheck %s --check-prefix=SINGLE
+// SINGLE: vector.broadcast
+// SINGLE: %[[STEP:.*]] = arith.constant 64 : index
+// SINGLE: scf.parallel {{.*}} step (%[[STEP]])
+// SINGLE: scf.for
+// SINGLE: vector.load {{.*}}vector<64xi8>
+// SINGLE: arith.sitofp {{.*}} : vector<64xi8> to vector<64xf16>
+// SINGLE: vector.fma
+// SINGLE-NOT: vector.fma
+// SINGLE: vector.store
 // RUN: buddy-opt %s -dequant-matmul-vectorization-decode=vector-size=64 | FileCheck %s
+// RUN: buddy-opt %s '-dequant-matmul-vectorization-decode=vector-size=64 widen-packed-fma=true' | FileCheck %s --check-prefix=WIDE
+// WIDE: arith.sitofp {{.*}} : vector<64xi8> to vector<64xf16>
+// WIDE-NEXT: arith.extf {{.*}} : vector<64xf16> to vector<64xf32>
+// WIDE-NEXT: vector.fma {{.*}} : vector<64xf32>
 // CHECK: memref.extract_strided_metadata
 // CHECK: memref.reinterpret_cast
 // CHECK: scf.parallel
 // CHECK: scf.for
+// CHECK: arith.sitofp {{.*}} : vector<64xi8> to vector<64xf32>
 // CHECK-COUNT-4: vector.fma
 // CHECK-NOT: linalg.matmul
 // CHECK: return

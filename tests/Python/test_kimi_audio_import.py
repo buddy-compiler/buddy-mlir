@@ -78,6 +78,18 @@ with tempfile.TemporaryDirectory() as temporary:
     ]
     assert all("buddy.packed_panel = 64" in graph for graph in graphs)
     assert graphs[1].count("affine.parallel") == 2
+    # One K and one V write per layer, including the MIMO branch.
+    assert graphs[1].count("vector.transfer_write") == 4
+    assert "1x2x31x32xf16" not in graphs[1]
+    signature = next(
+        line
+        for line in (output / "decode_forward.mlir").read_text().splitlines()
+        if "func.func @forward_decode_inplace(" in line
+    )
+    inputs, results = signature.split(" -> ")
+    assert inputs.count("memref<2x2x32x32xf16>") == 2
+    assert "%arg7: memref<1xi64>, %arg8: memref<1x1x1x32xf16>" in inputs
+    assert results.count("memref<") == 2
     stamps = [(output / f"arg{i}.data").stat().st_mtime_ns for i in (0, 1)]
     importer.main()
     assert len(loaded) == 1

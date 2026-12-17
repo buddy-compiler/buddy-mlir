@@ -233,16 +233,18 @@ struct IMEVfwmadotLowering : public ConvertOpToLLVMPattern<VfwmadotOp> {
 };
 
 // Include view offsets: model weights are subviews of a single large blob.
-static Value getF16Pointer(ConversionPatternRewriter &rewriter, Location loc,
-                           Value memref, Value extra) {
+static Value getElementPointer(ConversionPatternRewriter &rewriter,
+                               Location loc, Value memref, Value extra) {
   auto metadata =
       memref::ExtractStridedMetadataOp::create(rewriter, loc, memref);
   Value aligned =
       memref::ExtractAlignedPointerAsIndexOp::create(rewriter, loc, memref);
   Value offset =
       arith::AddIOp::create(rewriter, loc, metadata.getOffset(), extra);
-  Value two = arith::ConstantIndexOp::create(rewriter, loc, 2);
-  Value bytes = arith::MulIOp::create(rewriter, loc, offset, two);
+  auto type = cast<MemRefType>(memref.getType());
+  Value size = arith::ConstantIndexOp::create(
+      rewriter, loc, type.getElementTypeBitWidth() / 8);
+  Value bytes = arith::MulIOp::create(rewriter, loc, offset, size);
   Value address = arith::AddIOp::create(rewriter, loc, aligned, bytes);
   Value integer =
       arith::IndexCastOp::create(rewriter, loc, rewriter.getI64Type(), address);
@@ -283,8 +285,8 @@ struct IMEPackBF16Lowering : public ConvertOpToLLVMPattern<PackBF16Op> {
                                           colBytes);
     Value blocks = arith::ConstantIntOp::create(rewriter, loc, k / 8, 64);
     SmallVector<Value> operands{
-        getF16Pointer(rewriter, loc, op.getPacked(), zero),
-        getF16Pointer(rewriter, loc, op.getSource(), offset), rowBytes,
+        getElementPointer(rewriter, loc, op.getPacked(), zero),
+        getElementPointer(rewriter, loc, op.getSource(), offset), rowBytes,
         colBytes, blocks};
     std::string assembly = "mv t1, $1\n\tmv t2, $0\n\tmv t3, $4\n\t"
                            "slli t0, $2, 3\n\t"
@@ -317,6 +319,71 @@ struct IMEPackBF16Lowering : public ConvertOpToLLVMPattern<PackBF16Op> {
   }
 };
 
+struct IMEDequantPackBLowering : public ConvertOpToLLVMPattern<DequantPackBOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult
+  matchAndRewrite(DequantPackBOp op, OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    int64_t k = op.getKAttr().getInt(), panel = op.getPanelAttr().getInt();
+    auto scales = cast<MemRefType>(op.getScales().getType());
+    int64_t n = scales.getDimSize(1);
+    SmallVector<int64_t> strides;
+    int64_t offset;
+    if (k <= 0 || k % 8 || panel <= 0 || panel % 32 || n <= 0 || n % panel ||
+        scales.getDimSize(0) != 1 ||
+        failed(scales.getStridesAndOffset(strides, offset)) ||
+        strides[1] != 1 || !contiguousBuffer(op.getSource(), k * n) ||
+        !contiguousBuffer(op.getPacked(), k * 32))
+      return op.emitError(
+          "expected K divisible by 8, panels divisible by 32, "
+          "contiguous INT8 weights, 1xN scales and Kx32 scratch");
+    auto index = [&](int64_t v) -> Value {
+      return arith::ConstantIndexOp::create(rewriter, loc, v);
+    };
+    Value col = op.getColumn(), width = index(panel);
+    Value group = arith::DivUIOp::create(rewriter, loc, col, width);
+    Value base = arith::MulIOp::create(rewriter, loc, group, index(k * panel));
+    Value sub = arith::RemUIOp::create(rewriter, loc, col, width);
+    Value start = arith::AddIOp::create(rewriter, loc, base, sub);
+    SmallVector<Value> operands{
+        getElementPointer(rewriter, loc, op.getPacked(), index(0)),
+        getElementPointer(rewriter, loc, op.getSource(), start),
+        getElementPointer(rewriter, loc, op.getScales(), col),
+        arith::ConstantIntOp::create(rewriter, loc, panel, 64),
+        arith::ConstantIntOp::create(rewriter, loc, k / 8, 64)};
+    // Keep the per-column scale live across K. e8,mf2 and e16,m1 have
+    // identical VLMAX, so the widened rows map directly to a segment store.
+    std::string assembly =
+        "mv t1, $1\n\tmv t2, $0\n\tmv t3, $4\n\tli t0, 32\n\t"
+        "vsetvli zero, t0, e16, m1, ta, ma\n\tvle16.v v4, ($2)\n\t"
+        "1:\n\tvsetvli zero, t0, e8, mf2, ta, ma\n\t";
+    for (int i = 0; i < 8; ++i)
+      assembly +=
+          "vle8.v v" + std::to_string(16 + i) + ", (t1)\n\tadd t1, t1, $3\n\t";
+    for (int i = 0; i < 8; ++i)
+      assembly += "vfwcvt.f.x.v v" + std::to_string(8 + i) + ", v" +
+                  std::to_string(16 + i) + "\n\t";
+    assembly += "vsetvli zero, t0, e16, m1, ta, ma\n\t";
+    for (int i = 0; i < 8; ++i) {
+      std::string row = "v" + std::to_string(8 + i);
+      assembly += "vfmul.vv " + row + ", " + row + ", v4\n\t";
+    }
+    assembly += "vsseg8e16.v v8, (t2)\n\taddi t2, t2, 512\n\t"
+                "addi t3, t3, -1\n\tbnez t3, 1b";
+    LLVM::InlineAsmOp::create(
+        rewriter, loc, Type{}, operands, assembly,
+        "r,r,r,r,r,~{t0},~{t1},~{t2},~{t3},~{v4},"
+        "~{v8},~{v9},~{v10},~{v11},~{v12},~{v13},~{v14},~{v15},"
+        "~{v16},~{v17},~{v18},~{v19},~{v20},~{v21},~{v22},~{v23},"
+        "~{vl},~{vtype},~{memory}",
+        true, false, LLVM::TailCallKind::None, false, LLVM::AsmDialectAttr{},
+        ArrayAttr{});
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 struct IMEGemmF16Lowering : public ConvertOpToLLVMPattern<GemmF16Op> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
   LogicalResult
@@ -326,11 +393,13 @@ struct IMEGemmF16Lowering : public ConvertOpToLLVMPattern<GemmF16Op> {
     int64_t k = op.getKAttr().getInt(), n = op.getNAttr().getInt();
     if (k <= 0 || k % 8 || n <= 0 || n % 32)
       return op.emitError("A100 GEMM requires K%8=0 and N%32=0");
+    bool paired = op.getPairedRows();
     auto outputType = cast<MemRefType>(op.getVd().getType());
     SmallVector<int64_t> strides;
     int64_t offset;
     if (!outputType.hasStaticShape() || outputType.getDimSize(0) <= 0 ||
-        outputType.getDimSize(0) % 8 || outputType.getDimSize(1) != n ||
+        outputType.getDimSize(0) % (paired ? 16 : 8) ||
+        outputType.getDimSize(1) != n ||
         failed(outputType.getStridesAndOffset(strides, offset)) ||
         strides != SmallVector<int64_t>{n, 1} ||
         !contiguousBuffer(op.getVs1(), outputType.getDimSize(0) * k) ||
@@ -344,9 +413,9 @@ struct IMEGemmF16Lowering : public ConvertOpToLLVMPattern<GemmF16Op> {
     Value cOffset = arith::MulIOp::create(rewriter, loc, op.getRow(), index(n));
     cOffset = arith::AddIOp::create(rewriter, loc, cOffset, op.getColumn());
     SmallVector<Value> operands{
-        getF16Pointer(rewriter, loc, op.getVs1(), aOffset),
-        getF16Pointer(rewriter, loc, op.getVs2(), index(0)),
-        getF16Pointer(rewriter, loc, op.getVd(), cOffset),
+        getElementPointer(rewriter, loc, op.getVs1(), aOffset),
+        getElementPointer(rewriter, loc, op.getVs2(), index(0)),
+        getElementPointer(rewriter, loc, op.getVd(), cOffset),
         arith::ConstantIntOp::create(rewriter, loc, k / 8, 64),
         arith::ConstantIntOp::create(rewriter, loc, n * 2, 64)};
     std::string assembly =
@@ -356,12 +425,32 @@ struct IMEGemmF16Lowering : public ConvertOpToLLVMPattern<GemmF16Op> {
         "vid.v v6\n\tvand.vi v6, v6, 7\n\tvsll.vi v6, v6, 1\n\t"
         "vadd.vv v4, v4, v6\n\t"
         "vsetvli t0, zero, e16, m1, ta, ma\n\t";
-    for (int panel = 0; panel < 4; ++panel) {
-      assembly += "addi t0, t3, " + std::to_string(panel * 16) +
-                  "\n\tvluxei32.v v6, (t0), v4\n\tvfwcvt.f.f.v v" +
-                  std::to_string(16 + panel * 2) + ", v6\n\t";
-    }
+    // v4:v5 hold C byte offsets. v6 doubles as the second A tile
+    // between the gather and scatter phases.
+    auto transferC = [&](bool store) {
+      for (int block = 0; block < (paired ? 2 : 1); ++block) {
+        if (block)
+          assembly += "slli t5, $4, 3\n\tadd t5, t3, t5\n\t";
+        for (int panel = 0; panel < 4; ++panel) {
+          std::string acc = std::to_string(16 + block * 8 + panel * 2);
+          assembly += block ? "addi t0, t5, " : "addi t0, t3, ";
+          assembly += std::to_string(panel * 16) + "\n\t";
+          if (store)
+            assembly +=
+                "vfncvt.f.f.w v6, v" + acc + "\n\tvsuxei32.v v6, (t0), v4\n\t";
+          else
+            assembly +=
+                "vluxei32.v v6, (t0), v4\n\tvfwcvt.f.f.v v" + acc + ", v6\n\t";
+        }
+      }
+    };
+    transferC(false);
+    // Adjacent packed A blocks are (K / 8) * 128 bytes apart.
+    if (paired)
+      assembly += "slli t5, t4, 7\n\tadd t5, t1, t5\n\t";
     assembly += "1:\n\tvle16.v v2, (t1)\n\tmv t6, t2\n\t";
+    if (paired)
+      assembly += "vle16.v v6, (t5)\n\taddi t5, t5, 128\n\t";
     for (int panel = 0; panel < 4; ++panel) {
       assembly += "vle16.v v" + std::to_string(8 + panel * 2) +
                   ", (t6)\n\taddi t6, t6, 128\n\t";
@@ -369,22 +458,26 @@ struct IMEGemmF16Lowering : public ConvertOpToLLVMPattern<GemmF16Op> {
     assembly += ".word 0x9e81482b # smt.vfwmadot v16, v2, v8\n\t"
                 ".word 0x9ea1492b # smt.vfwmadot v18, v2, v10\n\t"
                 ".word 0x9ec14a2b # smt.vfwmadot v20, v2, v12\n\t"
-                ".word 0x9ee14b2b # smt.vfwmadot v22, v2, v14\n\t"
-                "addi t1, t1, 128\n\taddi t2, t2, 512\n\t"
+                ".word 0x9ee14b2b # smt.vfwmadot v22, v2, v14\n\t";
+    if (paired)
+      assembly += ".word 0x9e834c2b # smt.vfwmadot v24, v6, v8\n\t"
+                  ".word 0x9ea34d2b # smt.vfwmadot v26, v6, v10\n\t"
+                  ".word 0x9ec34e2b # smt.vfwmadot v28, v6, v12\n\t"
+                  ".word 0x9ee34f2b # smt.vfwmadot v30, v6, v14\n\t";
+    assembly += "addi t1, t1, 128\n\taddi t2, t2, 512\n\t"
                 "addi t4, t4, -1\n\tbnez t4, 1b\n\t";
-    for (int panel = 0; panel < 4; ++panel) {
-      assembly += "addi t0, t3, " + std::to_string(panel * 16) +
-                  "\n\tvfncvt.f.f.w v6, v" + std::to_string(16 + panel * 2) +
-                  "\n\tvsuxei32.v v6, (t0), v4\n\t";
-    }
-    LLVM::InlineAsmOp::create(
-        rewriter, loc, Type{}, operands, assembly,
+    transferC(true);
+    std::string constraints =
         "r,r,r,r,r,~{t0},~{t1},~{t2},~{t3},~{t4},~{t6},"
         "~{v2},~{v4},~{v5},~{v6},~{v7},~{v8},~{v10},~{v12},~{v14},"
-        "~{v16},~{v17},~{v18},~{v19},~{v20},~{v21},~{v22},~{v23},"
-        "~{vl},~{vtype},~{memory}",
-        true, false, LLVM::TailCallKind::None, false, LLVM::AsmDialectAttr{},
-        ArrayAttr{});
+        "~{v16},~{v17},~{v18},~{v19},~{v20},~{v21},~{v22},~{v23},";
+    if (paired)
+      constraints +=
+          "~{t5},~{v24},~{v25},~{v26},~{v27},~{v28},~{v29},~{v30},~{v31},";
+    constraints += "~{vl},~{vtype},~{memory}";
+    LLVM::InlineAsmOp::create(
+        rewriter, loc, Type{}, operands, assembly, constraints, true, false,
+        LLVM::TailCallKind::None, false, LLVM::AsmDialectAttr{}, ArrayAttr{});
     rewriter.eraseOp(op);
     return success();
   }
@@ -517,8 +610,9 @@ struct IMEGemvF16Lowering : public ConvertOpToLLVMPattern<GemvF16Op> {
 
 void mlir::populateIMEFP16KernelPatterns(LLVMTypeConverter &converter,
                                          RewritePatternSet &patterns) {
-  patterns.add<IMEVfwmadotLowering, IMEPackBF16Lowering, IMEGemmF16Lowering,
-               IMEGemvF16Lowering>(converter);
+  patterns.add<IMEVfwmadotLowering, IMEPackBF16Lowering,
+               IMEDequantPackBLowering, IMEGemmF16Lowering, IMEGemvF16Lowering>(
+      converter);
 }
 
 void mlir::populateIMEK3LegalizeForLLVMExportPatterns(

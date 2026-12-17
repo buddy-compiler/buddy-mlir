@@ -33,6 +33,11 @@ a similarly named DeepSeek, Qwen, or other model is not interchangeable.
   `arg1.data` (or `packed/arg1.data`) stores shared INT8 linear weights.
 - **Zero-copy `mmap` weight loading**: `KimiAudioRunner` maps `arg0.data`
   read-only via `mmap(PROT_READ, MAP_SHARED)` without heap duplication.
+- **In-place KV cache**. The runner owns full-length K and V buffers.
+  Decode writes each layer at the supplied position, masks later slots
+  and returns only the two logits tensors. The Decode pipeline uses
+  `-eliminate-memref-copy` to make these indexed writes update the inputs.
+  Rebuild the runner and model together for the `forward_decode_inplace` ABI.
 - **Native `tiktoken.model` tokenizer**: Packaged directly from the model
   snapshot and executed in pure C++ (`KimiAudioTokenizer.h`).
 - **Dual-stream output**: Computes and reports both `text_logits` and
@@ -81,9 +86,20 @@ and reuse the configured RISC-V toolchain. This option defaults to OFF;
 the existing x86-only option remains supported.
 
 Prefill and Decode share the same `[N / 64, K, 64]` INT8 payload. Decode
-uses the packed RVV GEMV path. Prefill uses the packed GEMM pass with
-`a100-ime=true`: each worker dequantizes a `K x 32` panel, then reuses
-`ime.pack_b_f16` and `ime.gemm_f16`. This preserves FP16 dequantization
+uses the packed RVV GEMV path with `widen-packed-fma=true`. INT8 weights
+convert exactly to FP16, allowing LLVM to select widening RVV FMA with
+FP32 accumulation in the original reduction order. The pass option defaults
+to OFF and only applies to packed W8A16. On K3, `max-block-columns=64`
+assigns one contiguous panel per parallel iteration. This gives the eight
+cores 56 equal work items for a 3584-column projection.
+
+Prefill uses the packed GEMM pass with
+`a100-ime=true`: each worker uses `ime.dequant_pack_b` to convert and scale
+eight INT8 rows at a time in registers. A segmented store writes directly
+into the packed FP16 panel for `ime.gemm_f16`, eliminating the intermediate
+`K x 32` buffer. When M is divisible by 16, two adjacent 8-row blocks
+share each B load in registers. Other supported shapes use 8-row blocks.
+Both paths preserve FP16 dequantization
 and the existing IME FP32 accumulation without allocating full FP16
 weight matrices. Single-row Prefill output heads preserve the existing full-K FP16 FMA
 reduction through the packed vector path. The pass also recognizes fused
@@ -95,8 +111,9 @@ explicit-attention matcher and online-softmax lowering for all 34 Decode
 layers, without repeating KV heads. Affine head parallelism is lowered
 before OpenMP conversion on both targets. The option defaults to OFF.
 The fused attention uses FP32 intermediates and changes reduction order;
-do not assume bit-identical outputs. K3 runtime accuracy and performance
-validation is pending; cross-compilation alone is not evidence of speedup.
+do not assume bit-identical outputs. Short K3 runs showed faster Decode
+with a change in audio token selection and slightly higher text perplexity
+on two short samples. Broader model-quality validation remains pending.
 
 ## Optimization maintenance notes
 

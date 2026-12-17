@@ -281,8 +281,7 @@ private:
         });
   }
 
-  // Reuse the existing A100 FP32-accumulating GEMM. Only dequantize a
-  // Kx32 panel per worker, rather than materializing full FP16 matrices.
+  // Dequantize directly into the per-worker A100 GEMM panel.
   static void emitA100(PatternRewriter &r, Location loc, Value a, Value c,
                        Value weights, Value scales, int64_t m, int64_t k,
                        int64_t n, int64_t panel) {
@@ -291,7 +290,9 @@ private:
       return arith::ConstantIndexOp::create(r, loc, v);
     };
     Value zero = idx(0), one = idx(1), eight = idx(8), thirtyTwo = idx(32);
-    Value mn = idx(m), kn = idx(k), nn = idx(n), pn = idx(panel);
+    Value mn = idx(m), kn = idx(k), nn = idx(n);
+    bool paired = m % 16 == 0;
+    Value rowStep = paired ? idx(16) : eight;
     auto f16 = r.getF16Type();
     Value packedA =
         memref::AllocOp::create(r, loc, MemRefType::get({m * k}, f16));
@@ -325,43 +326,21 @@ private:
         r, loc, ValueRange{zero}, ValueRange{nn}, ValueRange{thirtyTwo},
         [&](OpBuilder &b, Location l, ValueRange ivs) {
           Value column = ivs[0];
-          Value panelIndex = arith::DivUIOp::create(b, l, column, pn);
-          Value sub = arith::RemUIOp::create(b, l, column, pn);
-          Value base = arith::MulIOp::create(b, l, panelIndex, kn);
-          base = arith::MulIOp::create(b, l, base, pn);
-          base = arith::AddIOp::create(b, l, base, sub);
-          Value dequant =
-              memref::AllocOp::create(b, l, MemRefType::get({k, 32}, f16));
           Value packedB =
               memref::AllocOp::create(b, l, MemRefType::get({k * 32}, f16));
-          auto fv = VectorType::get({32}, f16);
-          auto iv = VectorType::get({32}, b.getI8Type());
-          Value scale = vector::LoadOp::create(b, l, fv, scales,
-                                               ValueRange{zero, column});
+          DequantPackBOp::create(b, l, packedB, weights, scales, column,
+                                 b.getI64IntegerAttr(k),
+                                 b.getI64IntegerAttr(panel));
           scf::ForOp::create(
-              b, l, zero, kn, one, ValueRange{},
-              [&](OpBuilder &b, Location l, Value ki, ValueRange) {
-                Value off = arith::MulIOp::create(b, l, ki, pn);
-                off = arith::AddIOp::create(b, l, off, base);
-                Value w =
-                    vector::LoadOp::create(b, l, iv, weights, ValueRange{off});
-                w = arith::SIToFPOp::create(b, l, fv, w);
-                w = arith::MulFOp::create(b, l, w, scale);
-                vector::StoreOp::create(b, l, w, dequant, ValueRange{ki, zero});
-                scf::YieldOp::create(b, l);
-              });
-          PackBF16Op::create(b, l, packedB, dequant, zero,
-                             b.getI64IntegerAttr(k));
-          scf::ForOp::create(
-              b, l, zero, mn, eight, ValueRange{},
+              b, l, zero, mn, rowStep, ValueRange{},
               [&](OpBuilder &b, Location l, Value row, ValueRange) {
                 GemmF16Op::create(b, l, c, packedA, packedB, row, column,
                                   b.getI64IntegerAttr(k),
-                                  b.getI64IntegerAttr(n));
+                                  b.getI64IntegerAttr(n),
+                                  paired ? b.getUnitAttr() : UnitAttr{});
                 scf::YieldOp::create(b, l);
               });
           memref::DeallocOp::create(b, l, packedB);
-          memref::DeallocOp::create(b, l, dequant);
         });
     memref::DeallocOp::create(r, loc, packedA);
   }

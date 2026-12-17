@@ -329,7 +329,8 @@ public:
       rewriter.setInsertionPointToStart(rows.getBody());
       GemmF16Op::create(
           rewriter, loc, C, packedA, packedB, rows.getInductionVar(), column,
-          rewriter.getI64IntegerAttr(K), rewriter.getI64IntegerAttr(N));
+          rewriter.getI64IntegerAttr(K), rewriter.getI64IntegerAttr(N),
+          /*paired_rows=*/UnitAttr{});
       rewriter.setInsertionPointAfter(rows);
       memref::DeallocOp::create(rewriter, loc, packedB);
       rewriter.setInsertionPointAfter(columns);

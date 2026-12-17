@@ -202,7 +202,7 @@ class KimiAttention(nn.Module):
         return self.o_proj(attn_out), k, v
 
     def forward_decode(
-        self, hidden_states, cos, sin, past_k, past_v, attn_mask
+        self, hidden_states, cos, sin, past_k, past_v, attn_mask, position
     ):
         q = (
             self.q_proj(hidden_states)
@@ -222,8 +222,10 @@ class KimiAttention(nn.Module):
         q = (q * cos) + (_rotate_half(q) * sin)
         k = (k * cos) + (_rotate_half(k) * sin)
 
-        full_k = torch.cat([past_k, k], dim=2)
-        full_v = torch.cat([past_v, v], dim=2)
+        # As in the shared Decode pipeline, index updates lower to vector
+        # writes into the caller-owned KV buffers via eliminate-memref-copy.
+        full_k = torch.index_copy(past_k, 2, position, k)
+        full_v = torch.index_copy(past_v, 2, position, v)
         k_rep = _repeat_kv(full_k, self.num_kv_groups)
         v_rep = _repeat_kv(full_v, self.num_kv_groups)
 
@@ -235,7 +237,7 @@ class KimiAttention(nn.Module):
             .transpose(1, 2)
             .reshape(1, 1, self.hidden_size)
         )
-        return self.o_proj(attn_out), k, v
+        return self.o_proj(attn_out)
 
 
 class KimiMLP(nn.Module):
@@ -269,13 +271,19 @@ class KimiDecoderLayer(nn.Module):
         x = x + self.mlp(self.post_attention_layernorm(x))
         return x, k, v
 
-    def forward_decode(self, x, cos, sin, past_k, past_v, attn_mask):
-        attn_out, k, v = self.self_attn.forward_decode(
-            self.input_layernorm(x), cos, sin, past_k, past_v, attn_mask
+    def forward_decode(self, x, cos, sin, past_k, past_v, attn_mask, position):
+        attn_out = self.self_attn.forward_decode(
+            self.input_layernorm(x),
+            cos,
+            sin,
+            past_k,
+            past_v,
+            attn_mask,
+            position,
         )
         x = x + attn_out
         x = x + self.mlp(self.post_attention_layernorm(x))
-        return x, k, v
+        return x
 
 
 class KimiAudioCore(nn.Module):
@@ -350,47 +358,41 @@ class KimiDecodeWrapper(nn.Module):
         super().__init__()
         self.core = core
 
-    def forward(self, input_ids, cache_k, cache_v, cos, sin, attn_mask):
+    def forward(
+        self, input_ids, cache_k, cache_v, cos, sin, attn_mask, position
+    ):
         h = self.core.embed_tokens(input_ids)
-        new_ks, new_vs = [], []
         mimo_h = None
         for idx, layer in enumerate(self.core.layers):
-            h, k, v = layer.forward_decode(
+            h = layer.forward_decode(
                 h,
                 cos,
                 sin,
                 cache_k[idx : idx + 1],
                 cache_v[idx : idx + 1],
                 attn_mask,
+                position,
             )
-            new_ks.append(k)
-            new_vs.append(v)
             if idx == self.core.mimo_branch_idx:
                 mimo_h = h
         h = self.core.norm(h)
         offset = self.core.num_main_layers
         for m_idx, layer in enumerate(self.core.mimo_layers):
             kv_idx = offset + m_idx
-            mimo_h, k, v = layer.forward_decode(
+            mimo_h = layer.forward_decode(
                 mimo_h,
                 cos,
                 sin,
                 cache_k[kv_idx : kv_idx + 1],
                 cache_v[kv_idx : kv_idx + 1],
                 attn_mask,
+                position,
             )
-            new_ks.append(k)
-            new_vs.append(v)
         mimo_h = self.core.mimo_norm(mimo_h)
 
         text_logits = self.core.lm_head(h).to(torch.float32)
         audio_logits = self.core.mimo_output(mimo_h).to(torch.float32)
-        return (
-            text_logits,
-            audio_logits,
-            torch.cat(new_ks, dim=0),
-            torch.cat(new_vs, dim=0),
-        )
+        return text_logits, audio_logits
 
 
 def load_kimi_weights(
@@ -652,19 +654,19 @@ def main():
         decode_compiler = DynamoCompiler(
             primary_registry=tosa.ops_registry,
             aot_autograd_decomposition=inductor_decomp,
-            func_name="forward_decode",
+            func_name="forward_decode_inplace",
         )
         decode_wrapper = KimiDecodeWrapper(core).eval()
-        max_past_len = max_cache_len - 1
+        d_position = torch.zeros((1,), dtype=torch.int64)
         d_input_ids = torch.zeros((1, 1), dtype=torch.int64)
         d_cos = torch.ones((1, 1, 1, head_dim), dtype=act_dtype)
         d_sin = torch.zeros((1, 1, 1, head_dim), dtype=act_dtype)
         d_cache_k = torch.zeros(
-            (num_kv_layers, num_kv_heads, max_past_len, head_dim),
+            (num_kv_layers, num_kv_heads, max_cache_len, head_dim),
             dtype=act_dtype,
         )
         d_cache_v = torch.zeros(
-            (num_kv_layers, num_kv_heads, max_past_len, head_dim),
+            (num_kv_layers, num_kv_heads, max_cache_len, head_dim),
             dtype=act_dtype,
         )
         d_mask = torch.zeros((1, 1, 1, max_cache_len), dtype=act_dtype)
@@ -678,6 +680,7 @@ def main():
                 d_cos,
                 d_sin,
                 d_mask,
+                d_position,
             )
         assert len(dec_graphs) == 1, (
             f"Expected 1 decode graph, got {len(dec_graphs)}"
