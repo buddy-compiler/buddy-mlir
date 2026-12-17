@@ -45,3 +45,6 @@ install(TARGETS buddy_runtime_core
 
 # LLM runtime utilities (text generation, interactive REPL).
 add_subdirectory(llm)
+
+# Linux userspace Chrome-Trace runtime for buddy_trace hooks.
+add_subdirectory(trace)
