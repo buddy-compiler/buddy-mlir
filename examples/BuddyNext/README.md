@@ -27,13 +27,13 @@ $ cmake -G Ninja .. \
     -DMLIR_DIR=$PWD/../llvm/build/lib/cmake/mlir \
     -DLLVM_DIR=$PWD/../llvm/build/lib/cmake/llvm \
     -DLLVM_ENABLE_ASSERTIONS=ON \
-    -DCMAKE_BUILD_TYPE=RELEASE \
+    -DCMAKE_BUILD_TYPE=RELEASE
 $ ninja
 ```
 
 ## Run the examples
 
 ```
-$ cd examples/MLIRNext
+$ cd buddy-mlir/examples/BuddyNext
 $ make <target name> (e.g. `make next-mhsa-core-aot-omp`)
 ```

@@ -26,19 +26,21 @@ This guide targets developers who want to add frontend operator mappings (PyTorc
 
 ## 1. Environment Setup (MLIR Python Bindings)
 
-Buddy's Python frontend depends on MLIR Python bindings. Build highlights (see `examples/BuddyPython/README.md` and `examples/MLIRPython/README.md`):
+Buddy's Python frontend depends on the MLIR Python bindings and Buddy Python packages. Build highlights (see [README.md](../README.md#build-and-test-llvmmlirclang) and `examples/BuddyPython/README.md`):
 
-1) Build MLIR Python bindings under `buddy-mlir/llvm` and verify with `ninja check-mlir`.
-2) Add the build output to `PYTHONPATH`:
+1) Build LLVM/MLIR with `-DMLIR_ENABLE_BINDINGS_PYTHON=ON` under `buddy-mlir/llvm/build` (verify with `ninja check-mlir`), then build `buddy-mlir` with `-DBUDDY_MLIR_ENABLE_PYTHON_PACKAGES=ON` under `buddy-mlir/build`.
+2) Add the generated `python_packages` output (which provides both `buddy_mlir` and `buddy.compiler`) to `PYTHONPATH`:
 
 ```bash
-export PYTHONPATH=$(pwd)/tools/mlir/python_packages/mlir_core
+export BUDDY_MLIR_BUILD_DIR=/path/to/buddy-mlir/build
+export PYTHONPATH=${BUDDY_MLIR_BUILD_DIR}/python_packages:${PYTHONPATH}
 ```
 
 Then verify in Python:
 
 ```python
-from mlir.ir import Context, Module
+from buddy_mlir.ir import Context, Module
+from buddy.compiler.frontend import DynamoCompiler
 ```
 
 ---
@@ -214,4 +216,4 @@ Note: Ensure shared libraries like `libmlir_runner_utils`, `libmlir_c_runner_uti
 - Is `DynamoCompiler._ops_map` updated with the Torch symbol mapping?
 - Do minimal/model examples run and print a reasonable MLIR module?
 
-For more background and build instructions, see `docs/PythonEnvironment.md`, `examples/*/README.md`, and the implementations in `ops/*.py`.
+For more background and build instructions, see [README.md](../README.md#prepare-python-environment), `examples/*/README.md`, and the implementations in `frontend/Python/ops/*.py`.
