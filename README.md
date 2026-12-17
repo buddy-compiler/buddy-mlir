@@ -1,6 +1,6 @@
 # BUDDY MLIR
 
-An MLIR-based compiler framework designed for a co-design ecosystem from DSL (domain-specific languages) to DSA (domain-specific architectures). ([Project page](https://buddy-compiler.github.io/))
+An MLIR-based compiler framework designed for a co-design ecosystem from DSL (domain-specific languages) to DSA (domain-specific architectures). ([Project page](https://buddy.ruyiai.org/))
 
 ## Getting Started
 
@@ -230,11 +230,11 @@ Build riscv64 artifacts:
 ./scripts/release.sh cp312 0.0.0 riscv64
 ```
 
-This script calls `docker run` internally to enter the offical manylinux container,
+This script calls `docker run` internally to enter the official manylinux container,
 builds LLVM and buddy_mlir, and writes artifacts to:
 
-- `./build-docker/x86_64/<py_tag>/target`
-- `./build-docker/riscv64/<py_tag>/target`
+- `./build-docker/x86_64/buddy/<py_tag>-abi3/<buddy_hash>/target`
+- `./build-docker/riscv64/buddy/<py_tag>-abi3/<buddy_hash>/target`
 
 See the [manylinux build workflow](.github/workflows/build-manylinux.yml) for the
 current build and release steps.

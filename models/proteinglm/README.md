@@ -11,12 +11,9 @@ This directory wires ProteinGLM masked language modeling into the unified
 
 ## Model Snapshot
 
-Use a local HuggingFace-format ProteinGLM snapshot. The expected default path
-for local testing is:
-
-```bash
-/home/gnhuang/models/proteinglm-1b-mlm
-```
+Use a local HuggingFace-format ProteinGLM snapshot (for example, downloaded
+from [biomap-research/proteinglm-1b-mlm](https://huggingface.co/biomap-research/proteinglm-1b-mlm))
+at `/path/to/proteinglm-1b-mlm`.
 
 The directory must contain at least:
 
@@ -35,7 +32,7 @@ From the repository root:
 python tools/buddy-codegen/build_model.py \
   --spec models/proteinglm/specs/base.json \
   --build-dir build \
-  --local-model /home/gnhuang/models/proteinglm-1b-mlm
+  --local-model /path/to/proteinglm-1b-mlm
 ```
 
 Equivalent CMake configuration:
@@ -45,7 +42,7 @@ cmake -S . -B build \
   -DBUDDY_MLIR_ENABLE_PYTHON_PACKAGES=ON \
   -DBUDDY_BUILD_PROTEINGLM_MODEL=ON \
   -DBUDDY_PROTEINGLM_SPEC=models/proteinglm/specs/base.json \
-  -DBUDDY_PROTEINGLM_MODEL_PATH=/home/gnhuang/models/proteinglm-1b-mlm
+  -DBUDDY_PROTEINGLM_MODEL_PATH=/path/to/proteinglm-1b-mlm
 
 cmake --build build --target proteinglm_rax
 ```
@@ -98,25 +95,6 @@ curl http://127.0.0.1:8080/v1/masked-lm \
 one prediction entry per position; `top_k` overrides the manifest default.
 Input arrays and SSE streaming are not supported.
 
-## Masked-LM server
-
-The same package exposes a non-streaming masked-LM endpoint. Build
-`buddy-server` together with the model target, then start it with the `.rax`
-manifest (the `model_library` attr is discovered automatically):
-
-```bash
-conda run -n buddy-mlir cmake --build build --target proteinglm_rax buddy-server
-./build/bin/buddy-server --model build/models/proteinglm/proteinglm.rax \
-  --host 127.0.0.1 --port 8080
-curl http://127.0.0.1:8080/v1/masked-lm \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"proteinglm_1b_mlm","input":"A <mask> C","top_k":5}'
-```
-
-`prompt` is accepted as an alias for `input`. Multiple `<mask>` tokens produce
-one prediction entry per position; `top_k` overrides the manifest default.
-Input arrays and SSE streaming are not supported.
-
 ## Implementation Notes
 
 ProteinGLM is built as `MODEL_KIND single_forward`, not as an autoregressive
@@ -144,8 +122,6 @@ runner and packer are updated to resolve it portably.
 - `ProteinGLMRunner.cpp`: runtime loading, tokenization, forward call, top-k
   printing
 - `ProteinGLMRunnerPlugin.cpp`: `InferenceRunner` plugin C ABI exports
-- `ProteinGLMMaskedLMModel.cpp` and `ProteinGLMMaskedLMModelPlugin.cpp`:
-  masked-LM runtime and `buddy-server` plugin ABI
 - `ProteinGLMMaskedLMModel.cpp` and `ProteinGLMMaskedLMModelPlugin.cpp`:
   masked-LM runtime and `buddy-server` plugin ABI
 - `CMakeLists.txt`: `buddy_add_model` integration
