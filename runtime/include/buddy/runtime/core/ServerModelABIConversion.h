@@ -19,6 +19,7 @@
 
 #include "buddy/runtime/core/AudioTranscriptionTypes.h"
 #include "buddy/runtime/core/EmbeddingTypes.h"
+#include "buddy/runtime/core/GenerationCapabilities.h"
 #include "buddy/runtime/core/MaskedLMTypes.h"
 #include "buddy/runtime/core/ServerModelABI.h"
 #include "buddy/runtime/core/ServingTypes.h"
@@ -32,6 +33,31 @@
 namespace buddy {
 namespace runtime {
 namespace server_abi {
+
+static_assert(uint64_t(GenerationBudget) == BUDDY_SERVER_GENERATION_BUDGET,
+              "generation option ABI changed");
+static_assert(uint64_t(GenerationTemperature) ==
+                  BUDDY_SERVER_GENERATION_TEMPERATURE,
+              "generation option ABI changed");
+static_assert(uint64_t(GenerationTopK) == BUDDY_SERVER_GENERATION_TOP_K,
+              "generation option ABI changed");
+static_assert(uint64_t(GenerationTopP) == BUDDY_SERVER_GENERATION_TOP_P,
+              "generation option ABI changed");
+static_assert(uint64_t(GenerationMinP) == BUDDY_SERVER_GENERATION_MIN_P,
+              "generation option ABI changed");
+static_assert(uint64_t(GenerationRepeatPenalty) ==
+                  BUDDY_SERVER_GENERATION_REPEAT_PENALTY,
+              "generation option ABI changed");
+static_assert(uint64_t(GenerationRepeatLastN) ==
+                  BUDDY_SERVER_GENERATION_REPEAT_LAST_N,
+              "generation option ABI changed");
+static_assert(uint64_t(GenerationSeed) == BUDDY_SERVER_GENERATION_SEED,
+              "generation option ABI changed");
+static_assert(uint64_t(GenerationStop) == BUDDY_SERVER_GENERATION_STOP,
+              "generation option ABI changed");
+static_assert(uint64_t(GenerationStopTokenIds) ==
+                  BUDDY_SERVER_GENERATION_STOP_TOKEN_IDS,
+              "generation option ABI changed");
 
 inline std::string copy(BuddyServerStringViewV1 value) {
   if (!value.data || value.size == 0)
@@ -73,6 +99,9 @@ inline SamplingParams sampling(const BuddyServerSamplingV1 &value) {
   result.samplerConfig.repeatPenalty = value.repeatPenalty;
   result.samplerConfig.repeatLastN = value.repeatLastN;
   result.samplerConfig.seed = value.seed;
+  if ((!value.stopTokenIds && value.stopTokenIdCount) ||
+      (!value.stop && value.stopCount))
+    throw std::invalid_argument("server ABI stop array is null");
   if (value.stopTokenIds && value.stopTokenIdCount)
     result.stopTokenIds.assign(value.stopTokenIds,
                                value.stopTokenIds + value.stopTokenIdCount);
@@ -82,6 +111,27 @@ inline SamplingParams sampling(const BuddyServerSamplingV1 &value) {
       result.stop.push_back(copy(value.stop[i]));
   }
   return result;
+}
+
+// Both the outer request and the extension are size-gated. Old V1 callers
+// never have their trailing memory read. A migrated plugin rejects their
+// legacy contract explicitly rather than guessing a generated-token budget.
+inline void generation(const BuddyServerRequestV1 &request,
+                       SamplingParams &result) {
+  if (request.structSize < sizeof(BuddyServerRequestV1))
+    return;
+  const auto &value = request.generation;
+  if (value.structSize == 0)
+    return;
+  if (value.structSize < sizeof(BuddyServerGenerationV1) ||
+      value.contract > BUDDY_SERVER_GENERATION_SERVING || value.seedPolicy > 1)
+    throw std::invalid_argument("invalid server generation extension");
+  result.contract = static_cast<GenerationContract>(value.contract);
+  result.requestedOptions = value.requestedOptions;
+  result.maxNewTokens = value.maxNewTokens;
+  result.seedPolicy = value.seedPolicy == 1 ? SamplingSeedPolicy::Fixed
+                                            : SamplingSeedPolicy::Random;
+  result.fixedSeed = value.fixedSeed;
 }
 
 inline CompletionRequest completion(const BuddyServerCompletionRequestV1 &v) {

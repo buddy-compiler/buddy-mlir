@@ -15,6 +15,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "JsonCodec.h"
+#include "GenerationJsonCodec.h"
 
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
@@ -239,7 +240,9 @@ json::Object timingsJson(const CompletionTimings &timings) {
 
 } // namespace
 
-DecodedCompletionRequest parseCompletionRequest(const std::string &body) {
+DecodedCompletionRequest
+parseCompletionRequest(const std::string &body,
+                       const GenerationCapabilities &caps) {
   json::Value value = parseValue(body);
   const json::Object &obj = asObject(value);
 
@@ -251,7 +254,12 @@ DecodedCompletionRequest parseCompletionRequest(const std::string &body) {
     appendImage(decoded.request.images,
                 parseImageUri(imagePath->str(), "image_path"), "image_path");
 
-  fillSampling(obj, decoded.request.sampling);
+  if (caps.contract == GenerationContract::Serving) {
+    parseServingSampling(obj, decoded.request.sampling, caps);
+    (void)parseServingStreamOptions(obj, false);
+  } else {
+    fillSampling(obj, decoded.request.sampling);
+  }
   decoded.stream = getBool(obj, "stream", false);
   return decoded;
 }
@@ -317,7 +325,9 @@ DecodedMaskedLMRequest parseMaskedLMRequest(const std::string &body) {
   return decoded;
 }
 
-DecodedChatRequest parseChatCompletionRequest(const std::string &body) {
+DecodedChatRequest
+parseChatCompletionRequest(const std::string &body,
+                           const GenerationCapabilities &caps) {
   json::Value value = parseValue(body);
   const json::Object &obj = asObject(value);
 
@@ -355,7 +365,12 @@ DecodedChatRequest parseChatCompletionRequest(const std::string &body) {
       decoded.request.images.empty())
     throw JsonCodecError("missing messages or input");
 
-  fillSampling(obj, decoded.request.sampling);
+  if (caps.contract == GenerationContract::Serving) {
+    parseServingSampling(obj, decoded.request.sampling, caps);
+    decoded.includeUsage = parseServingStreamOptions(obj, true);
+  } else {
+    fillSampling(obj, decoded.request.sampling);
+  }
   decoded.stream = getBool(obj, "stream", false);
   return decoded;
 }
@@ -478,7 +493,7 @@ std::string toCompletionChunkJson(const CompletionChunk &chunk) {
   return serialize(std::move(obj));
 }
 
-std::string toOpenAIChatChunkJson(const CompletionChunk &chunk) {
+std::string toOpenAIChatChunkJson(const CompletionChunk &chunk, bool serving) {
   json::Object delta;
   if (!chunk.done) {
     if (!chunk.delta.empty())
@@ -486,18 +501,40 @@ std::string toOpenAIChatChunkJson(const CompletionChunk &chunk) {
   }
 
   json::Array choices;
-  choices.emplace_back(json::Object{
-      {"index", 0},
-      {"delta", std::move(delta)},
-      {"finish_reason", chunk.done ? finishReason(chunk.finishReason) : ""}});
+  choices.emplace_back(
+      json::Object{{"index", 0},
+                   {"delta", std::move(delta)},
+                   {"finish_reason",
+                    chunk.done ? json::Value(finishReason(chunk.finishReason))
+                    : serving  ? json::Value(nullptr)
+                               : json::Value("")}});
 
   json::Object obj{{"id", chunk.id},
                    {"object", "chat.completion.chunk"},
                    {"model", chunk.model},
                    {"choices", std::move(choices)}};
-  if (chunk.done)
+  if (chunk.done && !serving)
     obj["usage"] = usageJson(chunk.usage);
   return serialize(std::move(obj));
+}
+
+std::string toOpenAIChatRoleJson(const CompletionChunk &chunk) {
+  return serialize(json::Object{
+      {"id", chunk.id},
+      {"object", "chat.completion.chunk"},
+      {"model", chunk.model},
+      {"choices",
+       json::Array{json::Object{{"index", 0},
+                                {"delta", json::Object{{"role", "assistant"}}},
+                                {"finish_reason", nullptr}}}}});
+}
+
+std::string toOpenAIChatUsageJson(const CompletionResult &result) {
+  return serialize(json::Object{{"id", result.id},
+                                {"object", "chat.completion.chunk"},
+                                {"model", result.model},
+                                {"choices", json::Array{}},
+                                {"usage", usageJson(result.usage)}});
 }
 
 std::string errorJson(const std::string &message, const std::string &type,
