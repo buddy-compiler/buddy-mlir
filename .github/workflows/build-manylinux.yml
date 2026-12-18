@@ -142,12 +142,17 @@ jobs:
         include:
           - arch: x64
             target_arch: x86_64
+            runner: [self-hosted-docker, x64]
+            hosted: false
           - arch: riscv64
             target_arch: riscv64
+            # RISE hosted runners, the same labels RuyiAI-Stack/triton-riscv
+            # builds on: the bare ubuntu-24.04-riscv label also matches slow
+            # machines, hence rva23 + xlarge.
+            runner: [ubuntu-24.04-riscv, rva23, xlarge]
+            hosted: true
 
-    runs-on:
-      - self-hosted-docker
-      - ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
 
     steps:
       - name: Checkout
@@ -167,9 +172,11 @@ jobs:
           echo "py_tag=${PY_TAG}" >> "$GITHUB_OUTPUT"
           echo "py_wheel_tag=${PY_WHEEL_TAG}" >> "$GITHUB_OUTPUT"
           echo "buddy_hash=${BUDDY_HASH}" >> "$GITHUB_OUTPUT"
-          if [[ "${{ matrix.target_arch }}" == "riscv64" ]]; then
-            echo "host_build_dir=/data/runner/workspace/buddy-mlir-release" >> "$GITHUB_OUTPUT"
-            echo "llvm_src=/data/runner/workspace/llvm-project" >> "$GITHUB_OUTPUT"
+          if [[ "${{ matrix.hosted }}" == "true" ]]; then
+            # Hosted runners start empty every run: keep the build tree next to
+            # the workspace instead of in the self-hosted /data directory.
+            echo "host_build_dir=${RUNNER_WORKSPACE}/buddy-mlir-release" >> "$GITHUB_OUTPUT"
+            echo "llvm_src=${RUNNER_WORKSPACE}/llvm-project" >> "$GITHUB_OUTPUT"
           else
             echo "host_build_dir=$HOME/actions-runner/workspace/buddy-mlir-release" >> "$GITHUB_OUTPUT"
             echo "llvm_src=$HOME/actions-runner/workspace/llvm-project" >> "$GITHUB_OUTPUT"
