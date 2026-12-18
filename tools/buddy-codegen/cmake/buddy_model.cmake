@@ -204,9 +204,13 @@ endfunction()
 #                                           single_forward, or
 #                                           qwen3_vl_multimodal
 #   [IMPORT_SCRIPT <path>]                  custom importer for single_forward
+#   [IMPORT_EXTRA_DEPS <file>...]           extra files read by the importer
+#   [IMPORT_EXTRA_OUTPUTS <file>...]        single_forward: extra importer
+#                                           outputs read by LOWER_SCRIPT
 #   [LOWER_SCRIPT <path>]                   single_forward: lowers subgraph0.mlir
 #                                           to subgraph0.o (lower_to_obj.sh
-#                                           arguments, PYTHON in the
+#                                           arguments, PYTHON and
+#                                           BUDDY_MODEL_VARIANT in the
 #                                           environment) instead of the
 #                                           default pipeline
 #   [MANIFEST_SCRIPT <path>]                custom RHAL manifest generator
@@ -382,7 +386,7 @@ function(buddy_add_model)
     MDL                                      # prefix
     ""                                       # flags
     "NAME;SPEC;RUNNER_SRC;RUNNER_PLUGIN_SRC;RUNNER_HDR;MODEL_PLUGIN_SRC;MODEL_PLUGIN_LIBRARY;HF_CONFIG;LOCAL_MODEL;BUILD_DIR;MLIR_DIR;NUM_THREADS;LLC_ATTRS;COMPILE_JOBS;TIERED_KV_CACHE;MODEL_KIND;IMPORT_SCRIPT;LOWER_SCRIPT;MANIFEST_SCRIPT;LOCAL_MODEL_ENV;MODEL_SO_NAME;TEMPLATE_PARTITION_CAPABLE"
-    "EXTRA_SRCS;TIERED_CACHE_SIZES;ASSET_FILES;RUNTIME_LINK_LIBS" # multi-value
+    "EXTRA_SRCS;TIERED_CACHE_SIZES;ASSET_FILES;RUNTIME_LINK_LIBS;IMPORT_EXTRA_DEPS;IMPORT_EXTRA_OUTPUTS" # multi-value
     ${ARGN}
   )
 
@@ -1110,31 +1114,34 @@ function(buddy_add_model)
     endif()
 
     set(_SINGLE_FORWARD_IMPORT_ARGS)
+    set(_SINGLE_FORWARD_OUTPUTS)
+    set(_SINGLE_FORWARD_BYPRODUCTS)
     if(MDL_LAYER_PARTITION)
       list(APPEND _SINGLE_FORWARD_IMPORT_ARGS
         --experimental-template-partitioned)
       set(_SINGLE_FORWARD_MLIR_DIR "${BIN}/layer_partitioned")
       set(_SINGLE_FORWARD_BYPRODUCTS
-        "${BIN}/layer_partitioned/forward.mlir"
-        "${BIN}/layer_partitioned/partition_manifest.json"
-        "${BIN}/arg0.data")
+        "${BIN}/layer_partitioned/partition_manifest.json")
     else()
       set(_SINGLE_FORWARD_MLIR_DIR "${BIN}")
-      set(_SINGLE_FORWARD_BYPRODUCTS
-        "${BIN}/forward.mlir"
-        "${BIN}/subgraph0.mlir"
-        "${BIN}/arg0.data")
+      set(_SINGLE_FORWARD_OUTPUTS "${BIN}/subgraph0.mlir")
     endif()
 
+    # Makefile builds need explicit output rules for the files used by
+    # lowering and RAX packaging.
     add_custom_command(
-      OUTPUT "${IMPORT_STAMP}"
+      OUTPUT "${IMPORT_STAMP}" "${BIN}/arg0.data"
+        "${_SINGLE_FORWARD_MLIR_DIR}/forward.mlir" ${_SINGLE_FORWARD_OUTPUTS}
+        ${MDL_IMPORT_EXTRA_OUTPUTS}
       BYPRODUCTS ${_SINGLE_FORWARD_BYPRODUCTS}
+      # A failed retry can leave partial outputs beside a previous stamp.
+      COMMAND "${CMAKE_COMMAND}" -E rm -f "${IMPORT_STAMP}"
       COMMAND ${_IMPORT_ENV}
               "${Python3_EXECUTABLE}" "${MDL_IMPORT_SCRIPT}"
               --spec "${GEN_CONFIG}" --output-dir "${BIN}"
               ${_SINGLE_FORWARD_IMPORT_ARGS}
       COMMAND "${CMAKE_COMMAND}" -E touch "${IMPORT_STAMP}"
-      DEPENDS ${IMPORT_DEPS}
+      DEPENDS ${IMPORT_DEPS} ${MDL_IMPORT_EXTRA_DEPS}
       COMMENT "[${MDL_NAME}] Stage 1: importing single-forward model -> MLIR + weights"
       VERBATIM
     )
@@ -1151,7 +1158,7 @@ function(buddy_add_model)
               ${LLVM_TOOLS_BINARY_DIR}/llc -filetype=obj -relocation-model=pic
                 ${MDL_LLC_ATTRS_LIST}
                 -O0 -o "${_SINGLE_FORWARD_MLIR_DIR}/forward.o"
-      DEPENDS "${IMPORT_STAMP}" buddy-opt
+      DEPENDS "${_SINGLE_FORWARD_MLIR_DIR}/forward.mlir" buddy-opt
         ${LLVM_TOOLS_BINARY_DIR}/llc
       COMMENT "[${MDL_NAME}] Stage 2: forward.mlir -> forward.o"
       VERBATIM)
@@ -1173,12 +1180,14 @@ function(buddy_add_model)
     elseif(MDL_LOWER_SCRIPT)
       add_custom_command(
         OUTPUT "${BIN}/subgraph0.o"
-        COMMAND ${CMAKE_COMMAND} -E env "PYTHON=${Python3_EXECUTABLE}"
+        COMMAND ${CMAKE_COMMAND} -E env
+                "PYTHON=${Python3_EXECUTABLE}"
+                "BUDDY_MODEL_VARIANT=${MDL_VARIANT}"
                 bash "${MDL_LOWER_SCRIPT}"
                 "${BUDDY_BINARY_DIR}/buddy-opt" "${LLVM_TOOLS_BINARY_DIR}"
                 "${BIN}/subgraph0.mlir" "${BIN}/subgraph0.o"
                 "${MDL_NUM_THREADS}" ${MDL_LLC_ATTRS_LIST}
-        DEPENDS "${IMPORT_STAMP}" "${MDL_LOWER_SCRIPT}"
+        DEPENDS "${BIN}/subgraph0.mlir" ${MDL_IMPORT_EXTRA_OUTPUTS} "${MDL_LOWER_SCRIPT}"
           "${BUDDY_CODEGEN_DIR}/compile_pipeline.py" buddy-opt buddy-translate
           ${LLVM_TOOLS_BINARY_DIR}/llc
         COMMENT "[${MDL_NAME}] Stage 2: subgraph0.mlir -> subgraph0.o (${MDL_LOWER_SCRIPT})"
@@ -1228,7 +1237,7 @@ function(buddy_add_model)
                 ${LLVM_TOOLS_BINARY_DIR}/llc -filetype=obj
                   -relocation-model=pic ${MDL_LLC_ATTRS_LIST}
                   -O3 -o "${BIN}/subgraph0.o"
-        DEPENDS "${IMPORT_STAMP}" buddy-opt
+        DEPENDS "${BIN}/subgraph0.mlir" buddy-opt
           ${LLVM_TOOLS_BINARY_DIR}/llc
         COMMENT "[${MDL_NAME}] Stage 2: subgraph0.mlir -> subgraph0.o"
         VERBATIM)
@@ -1624,8 +1633,10 @@ function(buddy_add_model)
 
   add_custom_command(
     OUTPUT "${MODEL_RAX}"
+    # A failed pack must not publish an incomplete build output.
     COMMAND "${CMAKE_BINARY_DIR}/bin/rax-pack"
-            "${GEN_RHAL}" -o "${MODEL_RAX}" ${RAX_PACK_ARGS}
+            "${GEN_RHAL}" -o "${MODEL_RAX}.tmp" ${RAX_PACK_ARGS}
+    COMMAND "${CMAKE_COMMAND}" -E rename "${MODEL_RAX}.tmp" "${MODEL_RAX}"
     DEPENDS ${MDL_STAGE4_DEPS}
     COMMENT "[${MDL_NAME}] Stage 4: packing ${MDL_NAME}.rax"
     VERBATIM

@@ -85,6 +85,7 @@ void registerTransposeOptimizationPass();
 void registerSiLUFusionPass();
 void registerVectorExpApproximationPass();
 void registerPrefillElementwiseFusionPass();
+void registerFlattenElementwisePass();
 void registerAssumeTightMemRefLayoutPass();
 void registerStaticizeMemRefLayoutPass();
 void registerSimplifyTosaReshapePass();
@@ -164,6 +165,7 @@ void mlir::buddy::registerAllPasses() {
   mlir::buddy::registerSiLUFusionPass();
   mlir::buddy::registerVectorExpApproximationPass();
   mlir::buddy::registerPrefillElementwiseFusionPass();
+  mlir::buddy::registerFlattenElementwisePass();
   mlir::buddy::registerAssumeTightMemRefLayoutPass();
   mlir::buddy::registerStaticizeMemRefLayoutPass();
   mlir::buddy::registerSimplifyTosaReshapePass();
