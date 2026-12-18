@@ -95,16 +95,7 @@ add_dependencies(buddy-server-model-plugin-handle-test
   buddy-server-legacy-model-plugin)
 
 include(${CMAKE_CURRENT_LIST_DIR}/Fixtures.cmake)
-
-# A plugin built against the actual pre-extension header, not current DTOs.
-add_library(buddy-server-frozen-v1-plugin MODULE fixtures/plugins/FrozenV1Plugin.cpp)
-target_compile_features(buddy-server-frozen-v1-plugin PRIVATE cxx_std_17)
-add_executable(buddy-server-generation-contract-test unit/GenerationContractTest.cpp)
-target_link_libraries(buddy-server-generation-contract-test PRIVATE buddy-server-core)
-add_dependencies(buddy-server-generation-contract-test buddy-server-frozen-v1-plugin)
-add_test(NAME buddy-server-generation-contract
-  COMMAND buddy-server-generation-contract-test $<TARGET_FILE:buddy-server-frozen-v1-plugin>)
-list(APPEND BUDDY_SERVER_FIXTURE_TARGETS buddy-server-generation-contract-test)
+include(${CMAKE_CURRENT_LIST_DIR}/DeepSeekServing.cmake)
 
 add_custom_target(check-buddy-server
   COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure -R ^buddy-server
