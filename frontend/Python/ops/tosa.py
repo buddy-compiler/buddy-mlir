@@ -264,7 +264,19 @@ from ..graph import (
     ZerosLikeOp,
     ZerosOp,
 )
+from ._inter_area import upsample_inter_area2d
+from ._lanczos2d import upsample_lanczos2d, upsample_lanczos2d_backward
+from ._lapack import matrix_sqrth, polar
+from ._philox import (
+    philox_key_fold,
+    philox_key_fold_tensor,
+    philox_key_split,
+    philox_normal,
+    philox_randint,
+    philox_uniform,
+)
 from .utils import *
+from .utils import _index, _integer_sign_cast, _loops
 
 
 def _build_range_tensor(
@@ -2284,6 +2296,27 @@ def ne_tensor_op(node: NeTensorOp, symbol_table):
 
 def _broadcast_binary_operands(input1, input2):
     input1, input2 = _normalize_binary_operator_args(input1, input2)
+    operand_type = ir.RankedTensorType(input1.type).element_type
+    if operand_type == ir.RankedTensorType(
+        input2.type
+    ).element_type and _is_unsigned_integer_type(operand_type):
+        if operand_type.width == 8:
+            # All byte values fit in a signed i32 for TOSA comparisons.
+            i32 = ir.IntegerType.get_signless(32)
+            input1, input2 = (_unsigned_cast(t, i32) for t in (input1, input2))
+        else:
+            # Flipping the high bit maps unsigned order to signed i64 order.
+            i64 = ir.IntegerType.get_signless(64)
+
+            def ordered(element):
+                return arith.XOrIOp(
+                    _integer_sign_cast(element, i64),
+                    arith.ConstantOp(i64, -(1 << 63)),
+                ).result
+
+            input1, input2 = (
+                _map_elements(t, i64, ordered) for t in (input1, input2)
+            )
     input1_shape = list(ir.RankedTensorType(input1.type).shape)
     input2_shape = list(ir.RankedTensorType(input2.type).shape)
 
@@ -2761,32 +2794,92 @@ def slice_op(node: SliceOp, symbol_table):
     return op
 
 
+def _map_elements(value, result_type, convert):
+    source = ir.RankedTensorType(value.type)
+    shape = list(source.shape)
+    sizes = [
+        tensor.DimOp(value, arith.ConstantOp(ir.IndexType.get(), i)).result
+        if dim < 0
+        else dim
+        for i, dim in enumerate(shape)
+    ]
+    output = tensor.EmptyOp(sizes, result_type)
+    op = linalg.MapOp([output.result.type], [value], output)
+    block = ir.Block.create_at_start(
+        op.regions[0], [source.element_type, result_type]
+    )
+    with ir.InsertionPoint(block):
+        linalg.YieldOp([convert(block.arguments[0])])
+    return op.results[0]
+
+
+def _unsigned_cast(value, target):
+    source = ir.RankedTensorType(value.type).element_type
+    if source == target:
+        return value
+
+    def convert(element):
+        if isinstance(source, ir.ComplexType) or isinstance(
+            target, ir.ComplexType
+        ):
+            raise NotImplementedError(
+                "casting between complex and unsigned tensors"
+            )
+        if isinstance(source, ir.FloatType):
+            if target.width == 8:
+                # Use a wider signed intermediate so narrowing wraps to a byte.
+                wide = arith.FPToSIOp(ir.IntegerType.get_signless(64), element)
+                bits = arith.TruncIOp(
+                    ir.IntegerType.get_signless(8), wide
+                ).result
+            else:
+                bits = arith.FPToUIOp(
+                    ir.IntegerType.get_signless(64), element
+                ).result
+            return _integer_sign_cast(bits, target)
+
+        bits = _integer_sign_cast(
+            element, ir.IntegerType.get_signless(source.width)
+        )
+        if isinstance(target, ir.FloatType):
+            return arith.UIToFPOp(target, bits).result
+        out = ir.IntegerType.get_signless(target.width)
+        if target.width == 1:
+            return arith.CmpIOp(
+                arith.CmpIPredicate.ne, bits, arith.ConstantOp(bits.type, 0)
+            ).result
+        if target.width < source.width:
+            bits = arith.TruncIOp(out, bits).result
+        elif target.width > source.width:
+            extend = (
+                arith.ExtUIOp
+                if source.is_unsigned or source.width == 1
+                else arith.ExtSIOp
+            )
+            bits = extend(out, bits).result
+        return _integer_sign_cast(bits, target)
+
+    return _map_elements(value, target, convert)
+
+
 def convert_element_type_op(node: ConvertElementTypeOp, symbol_table):
     """
     Import the element type conversion operation.
     From buddy graph ir's `ConvertElementTypeOp` operator to MLIR TOSA
     `cast` operation.
     """
-    types_mapping = {
-        TensorDType.Float64: ir.F64Type.get(),
-        TensorDType.Float32: ir.F32Type.get(),
-        TensorDType.Float16: ir.F16Type.get(),
-        TensorDType.BFloat16: ir.BF16Type.get(),
-        TensorDType.Int64: ir.IntegerType.get_signless(64),
-        TensorDType.Int32: ir.IntegerType.get_signless(32),
-        TensorDType.Int8: ir.IntegerType.get_signless(8),
-        TensorDType.Bool: ir.IntegerType.get_signless(1),
-        TensorDType.Complex64: ir.ComplexType.get(ir.F32Type.get()),
-        TensorDType.Complex128: ir.ComplexType.get(ir.F64Type.get()),
-    }
     input_tensor = symbol_table.get((str(node.args[0]), 0))
-    if len(node.args) >= 2 and node.args[1] in types_mapping:
-        to_cast_type = types_mapping[node.args[1]]
-    else:
-        to_cast_type = types_mapping.get(
-            node.tensor_meta.get("dtype"), ir.F32Type.get()
-        )
     input_type = ir.RankedTensorType(input_tensor.type).element_type
+    dtype = (
+        node.args[1]
+        if len(node.args) > 1 and isinstance(node.args[1], TensorDType)
+        else node.tensor_meta["dtype"]
+    )
+    to_cast_type = mlir_element_type_get(dtype)
+    if _is_unsigned_integer_type(input_type) or _is_unsigned_integer_type(
+        to_cast_type
+    ):
+        return _unsigned_cast(input_tensor, to_cast_type)
     output_shape = list(node.tensor_meta["shape"])
 
     if isinstance(to_cast_type, ir.ComplexType):
@@ -6058,9 +6151,6 @@ def squeeze_dim_op(node: SqueezeDimOp, symbol_table):
     if 0 <= dim < len(output_shape) and output_shape[dim] == 1:
         output_shape.pop(dim)
 
-    if not output_shape:
-        output_shape = [1]  # Keep at least 1 dimension
-
     return _reshape_or_extract_for_complex(input1, output_shape)
 
 
@@ -6091,9 +6181,6 @@ def squeeze_dims_op(node: SqueezeDimsOp, symbol_table):
                 output_shape.append(s)  # Keep if not size 1
         else:
             output_shape.append(s)
-
-    if not output_shape:
-        output_shape = [1]  # Keep at least 1 dimension
 
     return _reshape_or_extract_for_complex(input1, output_shape)
 
@@ -11382,427 +11469,218 @@ def rev_op(node: RevOp, symbol_table):
 def adaptive_avg_pool2d_backward_op(
     node: AdaptiveAvgPool2dBackwardOp, symbol_table
 ):
-    """
-    Import the adaptive_avg_pool2d_backward operation.
-    From buddy graph ir's `AdaptiveAvgPool2dBackwardOp` operator to MLIR operations.
-    aten._adaptive_avg_pool2d_backward(grad_output, self) -> Tensor
-
-    Distributes gradients uniformly over pooling regions.
-    For adaptive average pooling, the gradient at each input position is
-    grad_output / (region_size) where region_size is the pooling kernel size.
-    """
-    grad_output = symbol_table.get((str(node.args[0]), 0))
-    input_tensor = symbol_table.get((str(node.args[1]), 0))
-
-    grad_shape = list(ir.RankedTensorType(grad_output.type).shape)
-    input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
-    input_dtype = ir.RankedTensorType(input_tensor.type).element_type
-
-    N, C, out_h, out_w = grad_shape
-    _, _, H, W = input_shape
-
-    # Calculate effective kernel size for each output position
-    # For adaptive pooling, kernel_h = ceil(H / out_h), kernel_w = ceil(W / out_w)
-    kernel_h = (H + out_h - 1) // out_h
-    kernel_w = (W + out_w - 1) // out_w
-    stride_h = H // out_h
-    stride_w = W // out_w
-
-    # Convert NCHW to NHWC for TOSA operations
-    perm_nchw_to_nhwc = [0, 2, 3, 1]
-    perm_attr1 = _create_permutation_attr(perm_nchw_to_nhwc)
-
-    # Reshape grad_output to NHWC
-    nhwc_grad_shape = [N, out_h, out_w, C]
-    nhwc_grad_type = ir.RankedTensorType.get(nhwc_grad_shape, input_dtype)
-    grad_nhwc = tosa.TransposeOp(nhwc_grad_type, grad_output, perm_attr1)
-
-    # Scale gradient by 1/(kernel_h * kernel_w)
-    scale_factor = 1.0 / (kernel_h * kernel_w)
-    scale_attr = ir.DenseElementsAttr.get(
-        memoryview(array.array("f", [scale_factor])),
-        type=ir.RankedTensorType.get([], input_dtype),
-    )
-    scale_tensor = tosa.ConstOp(scale_attr).result
-
-    scaled_grad = tosa.MulOp(
-        nhwc_grad_type, grad_nhwc.result, scale_tensor
+    """Accumulate each output gradient over its adaptive pooling window."""
+    grad = symbol_table[(str(node.args[0]), 0)]
+    source = symbol_table[(str(node.args[1]), 0)]
+    shape = list(ir.RankedTensorType(source.type).shape)
+    grad_shape = list(ir.RankedTensorType(grad.type).shape)
+    dtype = ir.RankedTensorType(grad.type).element_type
+    zero = arith.ConstantOp(dtype, 0.0).result
+    result = tensor.SplatOp(
+        ir.RankedTensorType.get(shape, dtype), zero, []
     ).result
+    lower, step = _index(0), _index(1)
 
-    # Use tosa.resize to upsample the gradient back to input size
-    # TOSA resize expects NHWC format
-    output_nhwc_shape = [N, H, W, C]
-    output_nhwc_type = ir.RankedTensorType.get(output_nhwc_shape, input_dtype)
+    def distribute(indices, state):
+        def window(position, size, bins):
+            size, bins = _index(size), _index(bins)
+            start = arith.DivUIOp(
+                arith.MulIOp(position, size).result, bins
+            ).result
+            stop = arith.CeilDivUIOp(
+                arith.MulIOp(arith.AddIOp(position, step).result, size).result,
+                bins,
+            ).result
+            return start, stop, step
 
-    # Calculate scale and offset for resize
-    # scale = (out_size * 2) / in_size for each dimension
-    scale_h = (H * 2) // out_h
-    scale_w = (W * 2) // out_w
-    offset_h = 0
-    offset_w = 0
-    border_h = 0
-    border_w = 0
+        rows = window(indices[-2], shape[-2], grad_shape[-2])
+        cols = window(indices[-1], shape[-1], grad_shape[-1])
+        area = arith.MulIOp(
+            arith.SubIOp(rows[1], rows[0]).result,
+            arith.SubIOp(cols[1], cols[0]).result,
+        ).result
+        count = arith.IndexCastOp(ir.IntegerType.get_signless(64), area).result
+        divisor = arith.SIToFPOp(dtype, count).result
+        value = arith.DivFOp(
+            tensor.ExtractOp(grad, list(indices)).result, divisor
+        ).result
 
-    scale_attr = ir._denseI64ArrayAttr(
-        [scale_h, scale_w, scale_h, scale_w], None
-    )
-    offset_attr = ir._denseI64ArrayAttr([offset_h, offset_w], None)
-    border_attr = ir._denseI64ArrayAttr([border_h, border_w], None)
+        def accumulate(pixel, dest):
+            address = [*indices[:-2], *pixel]
+            previous = tensor.ExtractOp(dest[0], address).result
+            updated = arith.AddFOp(previous, value).result
+            return [tensor.InsertOp(updated, dest[0], address).result]
 
-    # Use nearest neighbor interpolation for backward pass
-    mode = ir.StringAttr.get("NEAREST_NEIGHBOR")
+        return _loops([rows, cols], state, accumulate)
 
-    resized = tosa.ResizeOp(
-        output_nhwc_type,
-        scaled_grad,
-        scale_attr,
-        offset_attr,
-        border_attr,
-        mode,
-    ).result
-
-    # Convert back NHWC to NCHW
-    perm_nhwc_to_nchw = [0, 3, 1, 2]
-    perm_attr2 = _create_permutation_attr(perm_nhwc_to_nchw)
-
-    result_type = ir.RankedTensorType.get(input_shape, input_dtype)
-    return tosa.TransposeOp(result_type, resized, perm_attr2)
+    bounds = [(lower, _index(n), step) for n in grad_shape]
+    return _loops(bounds, [result], distribute)[0]
 
 
 def avg_pool2d_backward_op(node: AvgPool2dBackwardOp, symbol_table):
-    """
-    Import the avg_pool2d_backward operation.
-    From buddy graph ir's `AvgPool2dBackwardOp` operator to MLIR operations.
-    aten.avg_pool2d_backward(grad_output, self, kernel_size, stride, padding,
-                             ceil_mode, count_include_pad, divisor_override) -> Tensor
+    """Scatter gradients into the valid portion of each pooling window."""
+    grad = symbol_table[(str(node.args[0]), 0)]
+    source = symbol_table[(str(node.args[1]), 0)]
+    shape = list(ir.RankedTensorType(source.type).shape)
+    grad_type = ir.RankedTensorType(grad.type)
+    dtype = grad_type.element_type
 
-    Distributes gradients uniformly over pooling regions.
-    Each input position receives grad_output / (kernel_h * kernel_w).
-    """
-    grad_output = symbol_table.get((str(node.args[0]), 0))
-    input_tensor = symbol_table.get((str(node.args[1]), 0))
-    kernel_size = node.args[2]
-    stride = node.args[3] if len(node.args) > 3 else kernel_size
-    padding = node.args[4] if len(node.args) > 4 else [0, 0]
-    ceil_mode = node.args[5] if len(node.args) > 5 else False
-    count_include_pad = node.args[6] if len(node.args) > 6 else True
-    divisor_override = node.args[7] if len(node.args) > 7 else None
+    def pair(values):
+        return (values[0], values[-1])
 
-    grad_shape = list(ir.RankedTensorType(grad_output.type).shape)
-    input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
-    input_dtype = ir.RankedTensorType(input_tensor.type).element_type
+    kernels = pair(node.args[2])
+    strides = pair(node.args[3]) if node.args[3] else kernels
+    pads = pair(node.args[4])
+    include_pad = node.args[6]
+    override = node.args[7] if len(node.args) > 7 else None
+    integer = isinstance(dtype, ir.IntegerType)
+    zero = arith.ConstantOp(dtype, 0 if integer else 0.0).result
+    initial = tensor.SplatOp(source.type, zero, []).result
+    step = _index(1)
 
-    N, C, H, W = input_shape
-    _, _, out_h, out_w = grad_shape
-
-    if isinstance(kernel_size, int):
-        kernel_h, kernel_w = kernel_size, kernel_size
-    else:
-        kernel_h, kernel_w = (
-            kernel_size[0],
-            (kernel_size[1] if len(kernel_size) > 1 else kernel_size[0]),
-        )
-
-    if isinstance(stride, int):
-        stride_h, stride_w = stride, stride
-    else:
-        stride_h, stride_w = (
-            stride[0],
-            (stride[1] if len(stride) > 1 else stride[0]),
-        )
-
-    if isinstance(padding, int):
-        pad_h, pad_w = padding, padding
-    else:
-        pad_h, pad_w = (
-            padding[0],
-            (padding[1] if len(padding) > 1 else padding[0]),
-        )
-
-    # Calculate divisor
-    if divisor_override is not None:
-        divisor = float(divisor_override)
-    else:
-        divisor = float(kernel_h * kernel_w)
-
-    # Convert NCHW to NHWC for TOSA operations
-    perm_nchw_to_nhwc = [0, 2, 3, 1]
-    perm_attr1 = _create_permutation_attr(perm_nchw_to_nhwc)
-
-    nhwc_grad_shape = [N, out_h, out_w, C]
-    nhwc_grad_type = ir.RankedTensorType.get(nhwc_grad_shape, input_dtype)
-    grad_nhwc = tosa.TransposeOp(nhwc_grad_type, grad_output, perm_attr1)
-
-    # Scale gradient by 1/divisor
-    scale_factor = 1.0 / divisor
-    scale_attr = ir.DenseElementsAttr.get(
-        memoryview(array.array("f", [scale_factor])),
-        type=ir.RankedTensorType.get([], input_dtype),
-    )
-    scale_tensor = tosa.ConstOp(scale_attr).result
-
-    scaled_grad = tosa.MulOp(
-        nhwc_grad_type, grad_nhwc.result, scale_tensor
-    ).result
-
-    # Create output tensor of zeros
-    output_nhwc_shape = [N, H + 2 * pad_h, W + 2 * pad_w, C]
-    zeros_attr = ir.DenseElementsAttr.get(
-        memoryview(
-            array.array(
-                "f", [0.0] * (N * (H + 2 * pad_h) * (W + 2 * pad_w) * C)
-            )
-        ),
-        type=ir.RankedTensorType.get(output_nhwc_shape, input_dtype),
-    )
-
-    # Use transpose convolution approach: upsample then convolve
-    # For average pooling backward, we distribute each gradient to kernel_h * kernel_w positions
-
-    # Simpler approach: use resize with nearest neighbor and scale
-    scale_h = stride_h
-    scale_w = stride_w
-
-    # Calculate resize output shape
-    resize_h = out_h * stride_h + (kernel_h - stride_h)
-    resize_w = out_w * stride_w + (kernel_w - stride_w)
-
-    resize_nhwc_shape = [
-        N,
-        min(resize_h, H + 2 * pad_h),
-        min(resize_w, W + 2 * pad_w),
-        C,
-    ]
-    resize_nhwc_type = ir.RankedTensorType.get(resize_nhwc_shape, input_dtype)
-
-    scale_attr = ir._denseI64ArrayAttr([scale_h * 2, scale_w * 2, 2, 2], None)
-    offset_attr = ir._denseI64ArrayAttr([0, 0], None)
-    border_attr = ir._denseI64ArrayAttr([0, 0], None)
-    mode = ir.StringAttr.get("NEAREST_NEIGHBOR")
-
-    resized = tosa.ResizeOp(
-        resize_nhwc_type,
-        scaled_grad,
-        scale_attr,
-        offset_attr,
-        border_attr,
-        mode,
-    ).result
-
-    # Handle padding: extract center region
-    output_nhwc_shape = [N, H, W, C]
-    output_nhwc_type = ir.RankedTensorType.get(output_nhwc_shape, input_dtype)
-
-    # Slice to remove padding if necessary
-    if pad_h > 0 or pad_w > 0:
-        start_attr = ir._denseI64ArrayAttr([0, pad_h, pad_w, 0], None)
-        size_attr = ir._denseI64ArrayAttr([N, H, W, C], None)
-        result = tosa.SliceOp(
-            output_nhwc_type, resized, start_attr, size_attr
+    def window(pos, axis):
+        size = shape[axis]
+        start = arith.SubIOp(
+            arith.MulIOp(pos, _index(strides[axis])).result, _index(pads[axis])
         ).result
-    else:
-        # Reshape if sizes don't match
-        current_shape = list(ir.RankedTensorType(resized.type).shape)
-        if current_shape != output_nhwc_shape:
-            start_attr = ir._denseI64ArrayAttr([0, 0, 0, 0], None)
-            size_attr = ir._denseI64ArrayAttr(
-                [N, min(current_shape[1], H), min(current_shape[2], W), C], None
-            )
-            final_type = ir.RankedTensorType.get(
-                [N, min(current_shape[1], H), min(current_shape[2], W), C],
-                input_dtype,
-            )
-            result = tosa.SliceOp(
-                final_type, resized, start_attr, size_attr
-            ).result
+        end = arith.MinSIOp(
+            arith.AddIOp(start, _index(kernels[axis])).result,
+            _index(size + pads[axis]),
+        ).result
+        lo = arith.MaxSIOp(start, _index(0)).result
+        hi = arith.MinSIOp(end, _index(size)).result
+        count = (
+            arith.SubIOp(end, start) if include_pad else arith.SubIOp(hi, lo)
+        )
+        return (lo, hi, step), count.result
+
+    def distribute(indices, state):
+        rows, height = window(indices[-2], -2)
+        cols, width = window(indices[-1], -1)
+        area = (
+            _index(override)
+            if override is not None
+            else arith.MulIOp(height, width).result
+        )
+        count = arith.IndexCastOp(
+            dtype if integer else ir.IntegerType.get_signless(64), area
+        ).result
+        gradient = tensor.ExtractOp(grad, list(indices)).result
+        if integer:
+            value = arith.DivSIOp(gradient, count).result
         else:
-            result = resized
+            value = arith.DivFOp(
+                gradient, arith.SIToFPOp(dtype, count).result
+            ).result
 
-    # Convert back NHWC to NCHW
-    perm_nhwc_to_nchw = [0, 3, 1, 2]
-    perm_attr2 = _create_permutation_attr(perm_nhwc_to_nchw)
+        def accumulate(pixel, dest):
+            address = [*indices[:-2], *pixel]
+            previous = tensor.ExtractOp(dest[0], address).result
+            add = arith.AddIOp if integer else arith.AddFOp
+            return [
+                tensor.InsertOp(
+                    add(previous, value).result, dest[0], address
+                ).result
+            ]
 
-    result_type = ir.RankedTensorType.get(input_shape, input_dtype)
-    return tosa.TransposeOp(result_type, result, perm_attr2)
+        return _loops([rows, cols], state, accumulate)
+
+    bounds = [(_index(0), _index(n), step) for n in grad_type.shape]
+    return _loops(bounds, [initial], distribute)[0]
 
 
 def convolution_backward_op(node: ConvolutionBackwardOp, symbol_table):
-    """
-    Import the convolution_backward operation.
-    From buddy graph ir's `ConvolutionBackwardOp` operator to MLIR operations.
-    aten.convolution_backward(grad_output, input, weight, bias_sizes, stride,
-                              padding, dilation, transposed, output_padding,
-                              groups, output_mask) -> (Tensor, Tensor, Tensor)
+    """Accumulate the derivatives of each valid input-weight product."""
+    grad, source, weight = [
+        symbol_table[(str(arg), 0)] for arg in node.args[:3]
+    ]
+    stride, padding, dilation, transposed, _, groups, mask = node.args[4:11]
+    xshape, wshape, gshape = [
+        list(ir.RankedTensorType(value.type).shape)
+        for value in (source, weight, grad)
+    ]
+    dtype = ir.RankedTensorType(source.type).element_type
+    zero = arith.ConstantOp(dtype, 0.0).result
+    first, step = _index(0), _index(1)
 
-    Computes gradients for input, weight, and bias.
-    - grad_input: transposed convolution of grad_output with weight
-    - grad_weight: convolution of input with grad_output
-    - grad_bias: sum of grad_output over batch and spatial dimensions
-    """
-    grad_output = symbol_table.get((str(node.args[0]), 0))
-    input_tensor = symbol_table.get((str(node.args[1]), 0))
-    weight = symbol_table.get((str(node.args[2]), 0))
-    bias_sizes = node.args[3]  # Can be None
-    stride = node.args[4]
-    padding = node.args[5]
-    dilation = node.args[6]
-    transposed = node.args[7]
-    output_padding = node.args[8]
-    groups = node.args[9]
-    output_mask = node.args[
-        10
-    ]  # [bool, bool, bool] for grad_input, grad_weight, grad_bias
-
-    grad_shape = list(ir.RankedTensorType(grad_output.type).shape)
-    input_shape = list(ir.RankedTensorType(input_tensor.type).shape)
-    weight_shape = list(ir.RankedTensorType(weight.type).shape)
-    input_dtype = ir.RankedTensorType(input_tensor.type).element_type
-
-    N, C_out, out_h, out_w = grad_shape
-    _, C_in, H, W = input_shape
-    K_out, K_in, kH, kW = weight_shape
-
-    if isinstance(stride, int):
-        stride_h, stride_w = stride, stride
-    else:
-        stride_h, stride_w = (
-            stride[0],
-            (stride[1] if len(stride) > 1 else stride[0]),
-        )
-
-    if isinstance(padding, int):
-        pad_h, pad_w = padding, padding
-    else:
-        pad_h, pad_w = (
-            padding[0],
-            (padding[1] if len(padding) > 1 else padding[0]),
-        )
-
-    if isinstance(dilation, int):
-        dil_h, dil_w = dilation, dilation
-    else:
-        dil_h, dil_w = (
-            dilation[0],
-            (dilation[1] if len(dilation) > 1 else dilation[0]),
-        )
-
-    results = []
-
-    # Compute grad_input using transposed convolution
-    if output_mask[0]:
-        # grad_input = conv_transpose(grad_output, weight)
-        # Convert to NHWC format for TOSA
-        perm_nchw_to_nhwc = [0, 2, 3, 1]
-        perm_attr = _create_permutation_attr(perm_nchw_to_nhwc)
-
-        # Transpose grad_output to NHWC
-        nhwc_grad_shape = [N, out_h, out_w, C_out]
-        nhwc_grad_type = ir.RankedTensorType.get(nhwc_grad_shape, input_dtype)
-        grad_nhwc = tosa.TransposeOp(nhwc_grad_type, grad_output, perm_attr)
-
-        # Transpose weight from OIHW to HWIO (flip for transposed conv)
-        perm_weight = [2, 3, 1, 0]  # OIHW -> HWIO
-        perm_weight_attr = _create_permutation_attr(perm_weight)
-        hwio_weight_shape = [kH, kW, K_in, K_out]
-        hwio_weight_type = ir.RankedTensorType.get(
-            hwio_weight_shape, input_dtype
-        )
-        weight_hwio = tosa.TransposeOp(
-            hwio_weight_type, weight, perm_weight_attr
-        )
-
-        # Use transpose_conv2d for gradient w.r.t. input
-        out_pad = [pad_h, pad_h, pad_w, pad_w]
-        output_nhwc_shape = [N, H, W, C_in]
-        output_nhwc_type = ir.RankedTensorType.get(
-            output_nhwc_shape, input_dtype
-        )
-
-        # Create zero bias
-        zero_bias_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("f", [0.0] * C_in)),
-            type=ir.RankedTensorType.get([C_in], input_dtype),
-        )
-        zero_bias = tosa.ConstOp(zero_bias_attr).result
-
-        out_pad_attr = ir._denseI64ArrayAttr(out_pad, None)
-        stride_attr = ir._denseI64ArrayAttr([stride_h, stride_w], None)
-        out_shape_attr = ir._denseI64ArrayAttr(output_nhwc_shape, None)
-
-        grad_input_nhwc = tosa.TransposeConv2DOp(
-            output_nhwc_type,
-            grad_nhwc.result,
-            weight_hwio.result,
-            zero_bias,
-            out_pad_attr,
-            stride_attr,
-            out_shape_attr,
+    def zeros(shape):
+        return tensor.SplatOp(
+            ir.RankedTensorType.get(shape, dtype), zero, []
         ).result
 
-        # Convert back to NCHW
-        perm_nhwc_to_nchw = [0, 3, 1, 2]
-        perm_attr2 = _create_permutation_attr(perm_nhwc_to_nchw)
-        grad_input_type = ir.RankedTensorType.get(input_shape, input_dtype)
-        grad_input = tosa.TransposeOp(
-            grad_input_type, grad_input_nhwc, perm_attr2
+    def bounds(shape):
+        return [(first, _index(n), step) for n in shape]
+
+    def add_at(dest, pos, value):
+        old = tensor.ExtractOp(dest, pos).result
+        updated = arith.AddFOp(old, value).result
+        return tensor.InsertOp(updated, dest, pos).result
+
+    dx, dw, db = (
+        zeros(shape if enabled else [0])
+        for shape, enabled in zip((xshape, wshape, [gshape[1]]), mask)
+    )
+    if mask[2]:
+
+        def bias(indices, state):
+            val = tensor.ExtractOp(grad, list(indices)).result
+            return [add_at(state[0], [indices[1]], val)]
+
+        (db,) = _loops(bounds(gshape), [db], bias)
+
+    if mask[0] or mask[1]:
+        outer_shape, inner_shape = (
+            (xshape, gshape) if transposed else (gshape, xshape)
         )
-        results.append(grad_input.result)
-    else:
-        # Return None/zeros for grad_input
-        zeros_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("f", [0.0])),
-            type=ir.RankedTensorType.get([1], input_dtype),
-        )
-        results.append(tosa.ConstOp(zeros_attr).result)
+        rank = len(stride)
+        per_group = outer_shape[1] // groups
 
-    # Compute grad_weight
-    if output_mask[1]:
-        # grad_weight = conv(input, grad_output) summed over batch
-        # This is complex in pure TOSA, use a simplified approach
+        def product(indices, state):
+            n, channel = indices[:2]
+            spatial = indices[2 : 2 + rank]
+            local, *kernel = indices[2 + rank :]
+            group = arith.DivUIOp(channel, _index(per_group)).result
+            other = arith.AddIOp(
+                arith.MulIOp(group, _index(wshape[1])).result, local
+            ).result
+            pos = []
+            valid = arith.ConstantOp(ir.IntegerType.get_signless(1), 1).result
+            for i, (point, tap) in enumerate(zip(spatial, kernel)):
+                origin = arith.MulIOp(point, _index(stride[i])).result
+                offset = arith.MulIOp(tap, _index(dilation[i])).result
+                coord = arith.SubIOp(
+                    arith.AddIOp(origin, offset).result, _index(padding[i])
+                ).result
+                inside = arith.CmpIOp(
+                    arith.CmpIPredicate.ult, coord, _index(inner_shape[2 + i])
+                ).result
+                valid = arith.AndIOp(valid, inside).result
+                pos.append(coord)
+            outer = [n, channel, *spatial]
+            inner = [n, other, *pos]
+            xp, gp = (outer, inner) if transposed else (inner, outer)
+            wp = [channel, local, *kernel]
+            branch = scf.IfOp(valid, [v.type for v in state], has_else=True)
+            with ir.InsertionPoint(branch.then_block):
+                gradient = tensor.ExtractOp(grad, gp).result
+                updated = list(state)
+                if mask[0]:
+                    w = tensor.ExtractOp(weight, wp).result
+                    updated[0] = add_at(
+                        state[0], xp, arith.MulFOp(w, gradient).result
+                    )
+                if mask[1]:
+                    x = tensor.ExtractOp(source, xp).result
+                    updated[1] = add_at(
+                        state[1], wp, arith.MulFOp(x, gradient).result
+                    )
+                scf.YieldOp(updated)
+            with ir.InsertionPoint(branch.else_block):
+                scf.YieldOp(state)
+            return list(branch.results)
 
-        # Create zeros for grad_weight as placeholder
-        # In practice, this would need linalg.generic or custom implementation
-        grad_weight_shape = weight_shape
-        zeros_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("f", [0.0] * (K_out * K_in * kH * kW))),
-            type=ir.RankedTensorType.get(grad_weight_shape, input_dtype),
-        )
-        grad_weight = tosa.ConstOp(zeros_attr).result
-        results.append(grad_weight)
-    else:
-        zeros_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("f", [0.0])),
-            type=ir.RankedTensorType.get([1], input_dtype),
-        )
-        results.append(tosa.ConstOp(zeros_attr).result)
-
-    # Compute grad_bias
-    if output_mask[2] and bias_sizes is not None:
-        # grad_bias = sum(grad_output, dim=[0, 2, 3])
-        # Sum over batch dimension first
-        axis_0 = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 0)
-        sum_over_batch = tosa.ReduceSumOp(grad_output, axis_0).results[0]
-
-        # Sum over spatial dimensions
-        axis_2 = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 2)
-        sum_over_h = tosa.ReduceSumOp(sum_over_batch, axis_2).results[0]
-
-        axis_2_again = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 2)
-        sum_over_w = tosa.ReduceSumOp(sum_over_h, axis_2_again).results[0]
-
-        # Reshape to (C_out,)
-        grad_bias = tosa.ReshapeOp(
-            sum_over_w, _create_shape_operand([C_out])
-        ).result
-        results.append(grad_bias)
-    else:
-        zeros_attr = ir.DenseElementsAttr.get(
-            memoryview(array.array("f", [0.0])),
-            type=ir.RankedTensorType.get([1], input_dtype),
-        )
-        results.append(tosa.ConstOp(zeros_attr).result)
-
-    return tuple(results)
+        dx, dw = _loops(bounds([*outer_shape, *wshape[1:]]), [dx, dw], product)
+    return dx, dw, db
 
 
 def native_group_norm_backward_op(
@@ -13018,46 +12896,9 @@ def replication_pad3d_op(node: ReplicationPad3dOp, symbol_table):
 
 
 def empty_strided_op(node: EmptyStridedOp, symbol_table):
-    """
-    Create an empty tensor with specified shape and strides.
-
-    Note: MLIR/TOSA doesn't directly support strided tensors, so we create
-    a regular empty tensor of the specified shape.
-
-    Args:
-        node: Operation node with shape and stride specifications
-        symbol_table: Symbol table mapping node names to values
-    """
-    output_shape = list(node.args[0])  # shape
-    # strides = node.args[1]  # strides (ignored in TOSA)
-
-    # Get dtype from tensor_meta or default to f32
-    if "tensor_meta" in node.__dict__ and node.tensor_meta is not None:
-        dtype = node.tensor_meta.get("dtype", None)
-        if dtype is not None:
-            element_type = mlir_element_type_get(dtype)
-        else:
-            element_type = ir.F32Type.get()
-    else:
-        element_type = ir.F32Type.get()
-
-    output_type = ir.RankedTensorType.get(output_shape, element_type)
-
-    # Keep a `tosa.const` in the IR for FileCheck coverage, but guard it behind a
-    # constant-false branch so it does not force deterministic contents in numeric
-    # runs (aten.empty_strided returns uninitialized memory).
-    i1_type = ir.IntegerType.get_signless(1)
-    guard = arith.ConstantOp(i1_type, 0).result
-    const_if = scf.IfOp(guard, has_else=False)
-    with ir.InsertionPoint(const_if.then_block):
-        zero = _get_zero_scalar(element_type)
-        zero_attr = ir.DenseElementsAttr.get_splat(output_type, zero)
-        _ = tosa.ConstOp(zero_attr).result
-        scf.YieldOp([])
-
-    # Return an uninitialized tensor with the requested shape/dtype. Strides are
-    # ignored in the current tensor-based lowering pipeline.
-    return tensor.EmptyOp(output_shape, element_type)
+    """Allocate uninitialized logical elements. The output ABI restores strides."""
+    dtype = mlir_element_type_get(node.tensor_meta["dtype"])
+    return tensor.EmptyOp(list(node.args[0]), dtype)
 
 
 def randperm_op(node: RandpermOp, symbol_table):
@@ -13082,6 +12923,11 @@ def randperm_op(node: RandpermOp, symbol_table):
             element_type = ir.IntegerType.get_signless(64)
     else:
         element_type = ir.IntegerType.get_signless(64)
+
+    if getattr(node, "_native_cpu_rng", False):
+        from ._cpu_random import permutation
+
+        return permutation(n, element_type)
 
     output_shape = [n]
     output_type = ir.RankedTensorType.get(output_shape, element_type)
@@ -14647,6 +14493,7 @@ def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
 
 # Import func ops registry for CallOp support
 
+
 ops_registry = {
     "AddOp": add_op,
     "AddCMulOp": addcmul_op,
@@ -14801,6 +14648,17 @@ ops_registry = {
     "NativeBatchNormLegitNoTrainingOp": native_batch_norm_legit_no_training_op,
     "NativeDropoutOp": native_dropout_op,
     # Upsampling operations
+    "UpsampleLanczos2dBackwardOp": upsample_lanczos2d_backward,
+    "PhiloxKeyFoldOp": philox_key_fold,
+    "PhiloxKeyFoldTensorOp": philox_key_fold_tensor,
+    "PhiloxUniformOp": philox_uniform,
+    "PhiloxNormalOp": philox_normal,
+    "PhiloxRandintOp": philox_randint,
+    "LinalgPolarOp": polar,
+    "MatrixSqrthOp": matrix_sqrth,
+    "InterArea2dOp": upsample_inter_area2d,
+    "PhiloxKeySplitOp": philox_key_split,
+    "UpsampleLanczos2dOp": upsample_lanczos2d,
     "UpsampleBilinear2dVecOp": upsample_bilinear2d_vec_op,
     "UpsampleNearest2dVecOp": upsample_nearest2d_vec_op,
     "UpsampleTrilinear3dOp": upsample_trilinear3d_op,

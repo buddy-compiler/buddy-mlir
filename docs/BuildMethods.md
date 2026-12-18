@@ -5,6 +5,7 @@ This document describes additional build configurations and alternative methods 
 ## Table of Contents
 
 - [Build with Image Processing Libraries](#build-with-image-processing-libraries)
+- [CPU linear algebra kernels](#cpu-linear-algebra-kernels)
 - [One-Step Build Strategy](#one-step-build-strategy)
 - [Build with Nix](#build-with-nix)
 - [Tools](#tools)
@@ -30,6 +31,18 @@ $ ninja check-buddy
 
 - `BUDDY_MLIR_ENABLE_DIP_LIB=ON`: Enables the Digital Image Processing (DIP) library
 - `BUDDY_ENABLE_PNG=ON`: Enables PNG format support
+
+## CPU linear algebra kernels
+
+The PyTorch CPU frontend uses LAPACK for `aten.linalg_matrix_sqrth` and
+`aten.linalg_polar`. Install an LP64 LAPACK implementation (32-bit Fortran
+integers) before configuring Buddy. CMake builds `buddy_external_lapack`
+when it finds the library. The lowerings accept static shapes and real or
+complex tensors with float32 or float64 components.
+
+With Python packages enabled, `ninja -C build check-buddy` builds the runtime
+and runs its numerical comparisons when the configured PyTorch interpreter
+provides the corresponding ATen overload and LAPACK support.
 
 ## One-Step Build Strategy
 

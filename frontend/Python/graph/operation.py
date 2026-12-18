@@ -1437,6 +1437,94 @@ class Col2imOp(Op):
         self._op_type = OpType.ReshapeType
 
 
+class PhiloxKeyFoldOp(Op):
+    """Fold a default counter increment into a Philox key."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ElementwiseType
+
+
+class PhiloxKeyFoldTensorOp(Op):
+    """Fold a Tensor counter increment into a Philox key."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ElementwiseType
+
+
+class PhiloxUniformOp(Op):
+    """Generate uniform samples from an explicit Philox key."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ElementwiseType
+
+
+class PhiloxNormalOp(Op):
+    """Generate normal samples from an explicit Philox key."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ElementwiseType
+
+
+class PhiloxRandintOp(Op):
+    """Generate randint samples from an explicit Philox key."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ElementwiseType
+
+
+class LinalgPolarOp(Op):
+    """Return the unitary and positive factors of a matrix."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class MatrixSqrthOp(Op):
+    """Hermitian positive semidefinite matrix square root."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class InterArea2dOp(Op):
+    """Area resampling of an NCHW input."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ReshapeType
+
+
+class PhiloxKeySplitOp(Op):
+    """Derive a batch of independent keys using Philox-4x32-10."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ElementwiseType
+
+
+class UpsampleLanczos2dOp(Op):
+    """Antialiased Lanczos-3 interpolation on NCHW tensors."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ReshapeType
+
+
+class UpsampleLanczos2dBackwardOp(Op):
+    """Input gradient for antialiased Lanczos-3 interpolation."""
+
+    def __init__(self):
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
 class UpsampleBilinear2dVecOp(Op):
     """
     Upsample bilinear 2D with vec interface.

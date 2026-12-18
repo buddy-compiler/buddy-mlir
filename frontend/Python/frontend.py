@@ -36,9 +36,11 @@ import torch
 import torch._dynamo as dynamo
 from buddy_mlir import runtime as rt
 from buddy_mlir.execution_engine import ExecutionEngine
+from torch._decomp import get_decompositions
 from torch._functorch.aot_autograd import aot_module_simplified
 from torch.fx.experimental.proxy_tensor import make_fx
 
+from .foreach_reductions import foreach_powsum, linalg_powsum
 from .graph import DeviceType, Graph, NodeType, TensorDType
 from .graph.operation import *
 from .graph.source_meta import extract_source_meta
@@ -47,6 +49,8 @@ from .graph.transform import (
     maxpool2d_simplify,
     trace_insertion,
 )
+from .grouped_mm import grouped_mm
+from .ops import _cpu_random
 from .ops.func import ops_registry as func_ops_registry
 from .ops.linalg import ops_registry as linalg_ops_registry
 from .ops.math import ops_registry as math_ops_registry
@@ -64,6 +68,20 @@ EXTERNAL_CALL_GROUP_LIBS = {
 
 def _is_unsupported_get_attr(gm_node) -> bool:
     return gm_node.op == "get_attr" and "_tensor_constant" not in gm_node.name
+
+
+def _foreach_clone(self, *, memory_format=None):
+    if not self:
+        raise RuntimeError("_foreach_clone expects a nonempty tensor list")
+    return [torch.clone(tensor, memory_format=memory_format) for tensor in self]
+
+
+def _foreach_mm(self, mat2):
+    if not self or len(self) != len(mat2):
+        raise RuntimeError(
+            "_foreach_mm expects equally sized nonempty tensor lists"
+        )
+    return [torch.mm(left, right) for left, right in zip(self, mat2)]
 
 
 class DynamoCompiler:
@@ -124,7 +142,42 @@ class DynamoCompiler:
         if primary_registry is None:
             primary_registry = {}
         self._func_name = func_name
-        self._aot_autograd_decomposition = aot_autograd_decomposition
+        self._aot_autograd_decomposition = dict(
+            aot_autograd_decomposition or {}
+        )
+        masked_put = getattr(
+            torch.ops.aten, "_unsafe_masked_index_put_accumulate", None
+        )
+        if masked_put is not None:
+            for op, decomposition in get_decompositions(
+                [masked_put.default]
+            ).items():
+                self._aot_autograd_decomposition.setdefault(op, decomposition)
+        foreach_clone = getattr(torch.ops.aten, "_foreach_clone", None)
+        if foreach_clone is not None:
+            self._aot_autograd_decomposition.setdefault(
+                foreach_clone.default, _foreach_clone
+            )
+        powsum = getattr(torch.ops.aten, "linalg__powsum", None)
+        if powsum is not None:
+            self._aot_autograd_decomposition.setdefault(
+                powsum.default, linalg_powsum
+            )
+        powsum = getattr(torch.ops.aten, "_foreach_powsum", None)
+        if powsum is not None:
+            self._aot_autograd_decomposition.setdefault(
+                powsum.Scalar, foreach_powsum
+            )
+        grouped = getattr(torch.ops.aten, "_grouped_mm", None)
+        if grouped is not None:
+            self._aot_autograd_decomposition.setdefault(
+                grouped.default, grouped_mm
+            )
+        foreach_mm = getattr(torch.ops.aten, "_foreach_mm", None)
+        if foreach_mm is not None:
+            self._aot_autograd_decomposition.setdefault(
+                foreach_mm.default, _foreach_mm
+            )
         self._verbose = verbose
         self._verbose_path = (
             Path(verbose_path) if verbose_path is not None else None
@@ -168,12 +221,21 @@ class DynamoCompiler:
             "mm.default": MatmulOp,
             "transpose.int": TransposeOp,
             "index.Tensor": IndexOp,
+            "_philox_key_fold_in.default": PhiloxKeyFoldOp,
+            "_philox_key_fold_in.Tensor": PhiloxKeyFoldTensorOp,
+            "_philox_uniform.Tensor": PhiloxUniformOp,
+            "_philox_uniform.default": PhiloxUniformOp,
+            "_philox_normal.default": PhiloxNormalOp,
+            "_philox_randint.default": PhiloxRandintOp,
+            "linalg_polar.default": LinalgPolarOp,
+            "linalg_matrix_sqrth.default": MatrixSqrthOp,
+            "_upsample_inter_area2d.default": InterArea2dOp,
+            "_philox_key_split.default": PhiloxKeySplitOp,
             "neg.default": NegOp,
             "cat.default": CatOp,
             "bmm.default": BatchMatmulOp,
             "triangular_solve.default": TriangularSolveOp,
             "linalg_solve_triangular.default": LinalgSolveTriangularOp,
-            "cholesky.default": CholeskyOp,
             "linalg_cholesky_ex.default": LinalgCholeskyExOp,
             "cholesky_solve.default": CholeskySolveOp,
             "cholesky_inverse.default": CholeskyInverseOp,
@@ -292,8 +354,6 @@ class DynamoCompiler:
             "gcd_.default": GcdOp,
             "kthvalue.default": KthValueOp,
             "kthvalue.values": KthValueOp,
-            "kthvalue.dimname": KthValueOp,
-            "kthvalue.dimname_out": KthValueOp,
             "_unsafe_index.Tensor": UnsafeIndexOp,
             "eq.Scalar": EqualOp,
             "copy.default": CopyOp,
@@ -354,6 +414,8 @@ class DynamoCompiler:
             "_native_batch_norm_legit.no_stats": NativeBatchNormLegitNoStatsOp,
             "_native_batch_norm_legit_no_training.default": NativeBatchNormLegitNoTrainingOp,
             "native_dropout.default": NativeDropoutOp,
+            "_upsample_lanczos2d_aa_backward.default": UpsampleLanczos2dBackwardOp,
+            "_upsample_lanczos2d_aa.default": UpsampleLanczos2dOp,
             "upsample_bilinear2d.vec": UpsampleBilinear2dVecOp,
             "upsample_nearest2d.vec": UpsampleNearest2dVecOp,
             "upsample_trilinear3d.default": UpsampleTrilinear3dOp,
@@ -436,8 +498,6 @@ class DynamoCompiler:
             "digamma.default": DigammaOp,
             "logcumsumexp.default": LogCumsumExpOp,
             "logcumsumexp.out": LogCumsumExpOp,
-            "logcumsumexp.dimname": LogCumsumExpOp,
-            "logcumsumexp.dimname_out": LogCumsumExpOp,
             "frexp.Tensor": FrexpOp,
             "frexp.Tensor_out": FrexpOp,
             "histc.default": HistcOp,
@@ -451,19 +511,13 @@ class DynamoCompiler:
             "median.default": MedianOp,
             "median.dim": MedianOp,
             "median.dim_values": MedianOp,
-            "median.names_dim": MedianOp,
-            "median.names_dim_values": MedianOp,
             "median.out": MedianOp,
             "nanmedian.default": NanMedianOp,
             "nanmedian.dim": NanMedianOp,
             "nanmedian.dim_values": NanMedianOp,
-            "nanmedian.names_dim": NanMedianOp,
-            "nanmedian.names_dim_values": NanMedianOp,
             "nanmedian.out": NanMedianOp,
             "mode.default": ModeOp,
             "mode.values": ModeOp,
-            "mode.dimname": ModeOp,
-            "mode.dimname_out": ModeOp,
             "new_empty_strided.default": NewEmptyStridedOp,
             "nonzero_static.default": NonzeroStaticOp,
             "min.other": MinimumOp,
@@ -688,6 +742,21 @@ class DynamoCompiler:
             "polar.out": PolarOp,
         }
 
+        # Named dimensions and cholesky were removed after PyTorch 2.10.
+        # Keep the corresponding import paths while their schemas exist.
+        for packet, overloads, op_class in (
+            ("cholesky", ("default",), CholeskyOp),
+            ("kthvalue", ("dimname", "dimname_out"), KthValueOp),
+            ("logcumsumexp", ("dimname", "dimname_out"), LogCumsumExpOp),
+            ("median", ("names_dim", "names_dim_values"), MedianOp),
+            ("nanmedian", ("names_dim", "names_dim_values"), NanMedianOp),
+            ("mode", ("dimname", "dimname_out"), ModeOp),
+        ):
+            op = getattr(torch.ops.aten, packet, None)
+            for overload in overloads:
+                if hasattr(op, overload):
+                    self._ops_map[f"{packet}.{overload}"] = op_class
+
     @property
     def imported_graphs(self):
         """Returns the imported buddy graphs after compilation."""
@@ -700,6 +769,10 @@ class DynamoCompiler:
 
     def _torch_dtype_translate(self, dtype):
         match dtype:
+            case "torch.uint8":
+                return TensorDType.UInt8
+            case "torch.uint64":
+                return TensorDType.UInt64
             case "torch.int64":
                 return TensorDType.Int64
             case "torch.int32":
@@ -947,7 +1020,6 @@ class DynamoCompiler:
                 params_pos.append(i)
 
         params_flat = [inputs[i] for i in params_pos + buffers_pos]
-        runtime_inputs_flat = [inputs[i] for i in inputs_pos]
 
         if self._verbose:
             if self._verbose_path is None:
@@ -964,6 +1036,47 @@ class DynamoCompiler:
 
         def _compiler(_gm: torch.fx.GraphModule, _inputs: list[torch.Tensor]):
             """Compile a FX graph in Aten/Prims IR to MLIR."""
+            # The native memref ABI accepts tensors. Specialize backed symbolic
+            # scalar inputs and let Dynamo invalidate the graph on a new value.
+            from torch.fx.experimental.symbolic_shapes import (
+                free_unbacked_symbols,
+                guard_int,
+            )
+
+            placeholders = [n for n in _gm.graph.nodes if n.op == "placeholder"]
+            scalar_positions = set()
+            specialized = {}
+            for i, (node, value) in enumerate(zip(placeholders, _inputs)):
+                if isinstance(value, torch.SymInt):
+                    scalar_positions.add(i)
+                    if node.users:
+                        specialized[node] = guard_int(value)
+            for node in _gm.graph.nodes:
+                value = node.meta.get("val")
+                if (
+                    node.op == "call_function"
+                    and isinstance(value, torch.SymInt)
+                    and not free_unbacked_symbols(value)
+                ):
+                    specialized[node] = guard_int(value)
+
+            # Keep the AOT graph intact. Its forward may still be executed
+            # when the caller only imports the graph.
+            def substitute_scalar(arg):
+                return specialized.get(arg, arg)
+
+            output = next(
+                node for node in _gm.graph.nodes if node.op == "output"
+            )
+            tensor_outputs = []
+            non_tensor_outputs = {}
+            for i, value in enumerate(output.args[0]):
+                if not isinstance(value, torch.fx.Node):
+                    non_tensor_outputs[i] = value
+                elif value in specialized:
+                    non_tensor_outputs[i] = specialized[value]
+                else:
+                    tensor_outputs.append(value)
             graph = Graph(
                 self._ops_registry,
                 self._func_name,
@@ -973,7 +1086,9 @@ class DynamoCompiler:
                 self._enable_external_calls,
             )
             graph._params_ref = params_flat
-            graph._runtime_inputs_ref = runtime_inputs_flat
+            graph._runtime_inputs_ref = [
+                inputs[i] for i in inputs_pos if i not in scalar_positions
+            ]
             param_nodes = []
             buffers_nodes = []
             input_nodes = []
@@ -984,6 +1099,8 @@ class DynamoCompiler:
             # collect each type of nodes into the corresponding list.
             # ===--------------------------------------------------
             for i, node in enumerate(all_nodes):
+                if node in specialized or i in scalar_positions:
+                    continue
                 if i in params_pos:
                     param_nodes.append(node)
                 elif i in buffers_pos:
@@ -1008,9 +1125,11 @@ class DynamoCompiler:
                     if _is_unsupported_get_attr(gm_node):
                         continue
                     source_meta = extract_source_meta(gm_node)
-                    node_users = []
-                    for user in gm_node.users:
-                        node_users.append(str(user))
+                    node_users = [
+                        str(user)
+                        for user in gm_node.users
+                        if user not in specialized
+                    ]
 
                     if gm_node.op == "call_function":
                         schema = getattr(gm_node.target, "_schema", None)
@@ -1034,7 +1153,10 @@ class DynamoCompiler:
 
                     elif gm_node.op == "output":
                         buddy_node = self._create_node(
-                            gm_node.op, gm_node.name, gm_node.args, node_users
+                            gm_node.op,
+                            gm_node.name,
+                            (tensor_outputs,),
+                            node_users,
                         )
 
                     elif gm_node.target is operator.getitem:
@@ -1148,12 +1270,18 @@ class DynamoCompiler:
                         buddy_node = self._create_node(
                             gm_node_name,
                             gm_node.name,
-                            gm_node.args,
+                            torch.fx.map_arg(gm_node.args, substitute_scalar),
                             node_users,
                             node_shape,
                             node_dtype,
-                            node_kwargs=gm_node.kwargs,
+                            node_kwargs=torch.fx.map_arg(
+                                gm_node.kwargs, substitute_scalar
+                            ),
                         )
+                        if isinstance(
+                            buddy_node, (RandOp, RandnOp, RandpermOp)
+                        ):
+                            buddy_node._native_cpu_rng = return_type == "buddy"
                         buddy_node._torch_op = str(gm_node.target.__name__)
                         buddy_node._torch_out_kwarg_names = (
                             self._extract_tensor_out_kwarg_names(gm_node.target)
@@ -1185,10 +1313,57 @@ class DynamoCompiler:
             if return_type == "eager":
                 return _gm.forward
             if return_type == "buddy":
-                exec_list = self._dynamo_run_for_graph(graph)
+                exec_list = (
+                    self._dynamo_run_for_graph(graph)
+                    if tensor_outputs
+                    else None
+                )
+
+                # These ATen ops promise a particular output layout. The
+                # memref lowering can materialize a contiguous buffer, e.g.
+                # for a transposed clone or a channels-last resize.
+                output_strides = {}
+                uninitialized = set()
+                for index, node in enumerate(tensor_outputs):
+                    schema = getattr(node.target, "_schema", None)
+                    if schema is not None and schema.name in (
+                        "aten::clone",
+                        "aten::empty_strided",
+                        "aten::_upsample_inter_area2d",
+                        "aten::_upsample_lanczos2d_aa",
+                    ):
+                        if schema.name == "aten::empty_strided":
+                            uninitialized.add(index)
+                        output_strides[index] = tuple(
+                            int(stride)
+                            for stride in node.meta["tensor_meta"].stride
+                        )
 
                 def _exec(*args):
-                    outs = exec_list(*args)
+                    outs = (
+                        exec_list(
+                            *(
+                                arg
+                                for i, arg in enumerate(args)
+                                if i not in scalar_positions
+                            )
+                        )
+                        if exec_list is not None
+                        else []
+                    )
+                    for index, stride in output_strides.items():
+                        out = outs[index]
+                        if out.stride() != stride:
+                            outs[index] = torch.empty_strided(
+                                out.shape,
+                                stride,
+                                dtype=out.dtype,
+                                device=out.device,
+                            )
+                            if index not in uninitialized:
+                                outs[index].copy_(out)
+                    for i, value in non_tensor_outputs.items():
+                        outs.insert(i, value)
                     if len(outs) == 1:
                         return outs[0]
                     return tuple(outs)
@@ -1397,16 +1572,36 @@ class DynamoCompiler:
         shared_libs.append(
             get_openmp_runtime_path(lib_base_path, lib_extension)
         )
-        buddy_lib_base_path = os.path.abspath(
-            os.path.join(path_prefix, "../../../lib")
-        )
+
+        def external_library(name):
+            # CMake places runtime libraries alongside python_packages; the
+            # wheel stages the same files under the sibling buddy_tools package.
+            root = Path(path_prefix).parents[1]
+            filename = name + lib_extension
+            build_library = root.parent / "lib" / filename
+            wheel_library = root / "buddy_tools" / "lib" / filename
+            return str(
+                wheel_library if wheel_library.is_file() else build_library
+            )
+
+        read_lapack_status = None
+        if any(
+            isinstance(n, (MatrixSqrthOp, LinalgPolarOp)) for n in graph.body
+        ):
+            library = external_library("libbuddy_external_lapack")
+            if not os.path.isfile(library):
+                raise RuntimeError(
+                    "Build buddy_external_lapack with LP64 LAPACK for matrix_sqrth and linalg_polar"
+                )
+            shared_libs.append(library)
+            read_lapack_status = ctypes.CDLL(library).buddy_take_lapack_info
+            read_lapack_status.restype = ctypes.c_int
+            read_lapack_status.argtypes = []
         enabled_external_groups = getattr(graph, "_enabled_external_groups", [])
         if self._enable_external_calls:
             for group_name in enabled_external_groups:
                 lib_name = EXTERNAL_CALL_GROUP_LIBS[group_name]
-                shared_libs.append(
-                    os.path.join(buddy_lib_base_path, lib_name + lib_extension)
-                )
+                shared_libs.append(external_library(lib_name))
 
         # Define execution engine.
         ee = ExecutionEngine(
@@ -1415,6 +1610,12 @@ class DynamoCompiler:
             shared_libs=shared_libs,
             enable_pic=platform.machine().startswith("riscv"),
         )
+
+        uses_cpu_rng = any(
+            getattr(node, "_native_cpu_rng", False) for node in graph.body
+        )
+        if uses_cpu_rng:
+            _cpu_random.register(ee)
 
         def exec_buddy_graph(*args):
             """
@@ -1430,33 +1631,13 @@ class DynamoCompiler:
                 output tensors.
             """
 
-            def _bf16_tensor_to_numpy_uint16(
-                tensor: torch.Tensor,
-            ) -> np.ndarray:
-                """
-                Convert a CPU bfloat16 tensor to a NumPy uint16 array containing
-                raw BF16 bit patterns (to avoid torch.bfloat16 -> numpy errors).
-                """
-                if tensor.device.type != "cpu":
-                    tensor = tensor.cpu()
-                # BF16 stores the top 16 bits of float32. Casting BF16->F32 is exact.
-                f32 = tensor.to(dtype=torch.float32).contiguous().numpy()
-                u32 = f32.view(np.uint32)
-                return (u32 >> 16).astype(np.uint16, copy=False)
-
-            def _bf16_uint16_numpy_to_f32(npy: np.ndarray) -> np.ndarray:
-                """
-                Convert a NumPy uint16 array (BF16 bit patterns) to float32 NumPy.
-                """
-                u32 = np.asarray(npy, dtype=np.uint32) << 16
-                return u32.view(np.float32)
-
             def _tensor_to_numpy(tensor: torch.Tensor) -> np.ndarray:
                 if tensor.device.type != "cpu":
                     tensor = tensor.cpu()
                 tensor = tensor.contiguous()
                 if tensor.dtype == torch.bfloat16:
-                    return _bf16_tensor_to_numpy_uint16(tensor)
+                    # NumPy transports BF16 memrefs as raw 16-bit words.
+                    tensor = tensor.view(torch.uint16)
                 return tensor.numpy()
 
             input_arrays = []
@@ -1475,17 +1656,33 @@ class DynamoCompiler:
             output_slot = ctypes.pointer(output_ptr)
 
             ee.invoke(graph._func_name, output_slot, *input_slots)
+            if uses_cpu_rng:
+                _cpu_random.check_errors()
+            if read_lapack_status is not None:
+                info = read_lapack_status()
+                if info == -10000:
+                    raise RuntimeError(
+                        "LAPACK workspace exceeds the LP64 size limit"
+                    )
+                if info == -10001:
+                    raise MemoryError("could not allocate LAPACK workspace")
+                if info:
+                    raise RuntimeError(
+                        f"LAPACK factorization failed with info={info}"
+                    )
 
             output_tensors = []
             for i in range(len(graph._output_memref)):
                 out_desc = getattr(output_struct, str(i))
                 out = rt.ranked_memref_to_numpy(ctypes.pointer(out_desc))
-                if isinstance(out, np.ndarray) and out.dtype == np.uint16:
-                    out = _bf16_uint16_numpy_to_f32(out)
-                if isinstance(out, np.ndarray):
-                    output_tensors.append(torch.from_numpy(out))
-                else:
-                    output_tensors.append(torch.tensor(out))
+                tensor = (
+                    torch.from_numpy(out)
+                    if isinstance(out, np.ndarray)
+                    else torch.tensor(out)
+                )
+                if graph._output_element_types[i] == "bf16":
+                    tensor = tensor.view(torch.bfloat16)
+                output_tensors.append(tensor)
             return output_tensors
 
         return exec_buddy_graph
