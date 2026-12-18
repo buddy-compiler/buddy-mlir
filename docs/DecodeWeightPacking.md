@@ -241,3 +241,23 @@ runtime, reusing that panel across its 8-row output tiles. Decode separately
 reads its offline-packed weight blob. The logical full-matrix packed shape
 therefore describes Prefill's runtime panel organization, not its input ABI
 or a second persistent Prefill buffer.
+
+## Shared W8A16 packing at graph import
+
+`pack_quantized_matmul_weights(graphs, vecsize)` in the shared frontend
+transform module supports INT8 parameter -> FP16 cast -> per-column scale ->
+matmul chains. It validates all consumers in both graphs before mutation,
+packs each shared parameter once, verifies a round trip, and rebinds both
+parameter lists to the same tensor. The linalg lowering carries
+`buddy.packed_panel` to the dedicated packed GEMV/GEMM passes.
+
+The Kimi importer uses this API before exporting MLIR and weights. Its native
+x86 options are resolved into an effective spec (`weight_pack_panel` and
+`decode_gqa`) used by import and manifest generation. The packed payload is
+shared by prefill and decode; plain exports are retained only as an import
+cache. No generated wrapper MLIR is parsed to discover weight offsets.
+
+This API is separate from the floating-point `decode_pack_vector_size` path
+above. That existing generic configuration continues to reject quantized
+variants; enabling W8A16 requires the matching packed dequant kernels for
+both phases. K3 layout and tuning selection are unchanged.

@@ -1330,6 +1330,10 @@ def matmul_op(
         ],
         cast="cast_signed",
     )
+    if panel := node.kwargs.get("packed_panel"):
+        op.attributes["buddy.packed_panel"] = ir.IntegerAttr.get(
+            ir.IntegerType.get_signless(64), panel
+        )
     linalg.fill_builtin_region(op.operation)
     return op
 

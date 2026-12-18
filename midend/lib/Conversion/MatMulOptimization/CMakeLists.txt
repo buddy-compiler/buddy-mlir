@@ -4,6 +4,7 @@ add_mlir_library(MatMulOptimization
   MatMulVectorization.cpp
   MatMulVectorizationDecode.cpp
   MatMulVectorizationDecodePacked.cpp
+  DequantMatMulVectorizationPacked.cpp
   DequantMatMulVectorizationDecode.cpp
   Int4DequantMatMulVectorizationDecode.cpp
   MatMulParallelVectorization.cpp

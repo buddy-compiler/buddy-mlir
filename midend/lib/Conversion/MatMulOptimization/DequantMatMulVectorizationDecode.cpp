@@ -42,157 +42,19 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
+#include "DequantMatMulUtils.h"
+
 using namespace mlir;
 
 namespace {
 
-struct DequantChain {
-  Value i8Weight;   // Original i8 weight memref
-  Value scale;      // Scale memref (f32)
-  Value dequantBuf; // Intermediate dequantized buffer (to be eliminated)
-  Value castBuf;    // Intermediate cast buffer (to be eliminated)
-  linalg::GenericOp castOp;
-  linalg::GenericOp mulOp;
-  int scaleAxis; // Which axis the scale broadcasts over (non-1 dim)
-};
-
-static bool isSingleSitofpGeneric(linalg::GenericOp op) {
-  if (op.getNumDpsInputs() != 1 || op.getNumDpsInits() != 1)
-    return false;
-  auto &body = op.getRegion().front();
-  if (body.getNumArguments() != 2)
-    return false;
-  auto sitofpOp = dyn_cast<arith::SIToFPOp>(
-      body.getTerminator()->getOperand(0).getDefiningOp());
-  if (!sitofpOp)
-    return false;
-  if (sitofpOp.getOperand() != body.getArgument(0))
-    return false;
-  auto inType = dyn_cast<MemRefType>(op.getInputs()[0].getType());
-  if (!inType)
-    return false;
-  return inType.getElementType().isInteger(8);
-}
-
-static bool isSingleMulfGeneric(linalg::GenericOp op) {
-  if (op.getNumDpsInputs() != 2 || op.getNumDpsInits() != 1)
-    return false;
-  auto &body = op.getRegion().front();
-  if (body.getNumArguments() != 3)
-    return false;
-  auto mulfOp = dyn_cast<arith::MulFOp>(
-      body.getTerminator()->getOperand(0).getDefiningOp());
-  if (!mulfOp)
-    return false;
-  auto lhs = mulfOp.getLhs();
-  auto rhs = mulfOp.getRhs();
-  return (lhs == body.getArgument(0) && rhs == body.getArgument(1)) ||
-         (lhs == body.getArgument(1) && rhs == body.getArgument(0));
-}
-
-static std::optional<DequantChain> findDequantChain(Value matmulB) {
-  // matmulB is the B operand of linalg.matmul (a memref)
-  // We need to find linalg.generic ops that write into this memref.
-  // Pattern: alloc -> cast_generic(i8_weight) -> mul_generic(cast_result,
-  // scale)
-  //          -> matmul uses mul_generic's output
-
-  linalg::GenericOp mulGeneric = nullptr;
-  for (auto *user : matmulB.getUsers()) {
-    auto genOp = dyn_cast<linalg::GenericOp>(user);
-    if (!genOp)
-      continue;
-    // Check if matmulB is one of the outputs of this generic
-    for (auto output : genOp.getDpsInits()) {
-      if (output == matmulB && isSingleMulfGeneric(genOp)) {
-        mulGeneric = genOp;
-        break;
-      }
-    }
-    if (mulGeneric)
-      break;
-  }
-  if (!mulGeneric)
-    return std::nullopt;
-
-  // Identify which input is the cast result and which is the scale
-  Value castResult = mulGeneric.getInputs()[0];
-  Value scaleInput = mulGeneric.getInputs()[1];
-
-  // Find the cast generic that writes to castResult
-  linalg::GenericOp castGeneric = nullptr;
-  for (auto *user : castResult.getUsers()) {
-    auto genOp = dyn_cast<linalg::GenericOp>(user);
-    if (!genOp)
-      continue;
-    for (auto output : genOp.getDpsInits()) {
-      if (output == castResult && isSingleSitofpGeneric(genOp)) {
-        castGeneric = genOp;
-        break;
-      }
-    }
-    if (castGeneric)
-      break;
-  }
-
-  if (!castGeneric) {
-    // Try swapping: maybe scale is input[0] and cast is input[1]
-    std::swap(castResult, scaleInput);
-    for (auto *user : castResult.getUsers()) {
-      auto genOp = dyn_cast<linalg::GenericOp>(user);
-      if (!genOp)
-        continue;
-      for (auto output : genOp.getDpsInits()) {
-        if (output == castResult && isSingleSitofpGeneric(genOp)) {
-          castGeneric = genOp;
-          break;
-        }
-      }
-      if (castGeneric)
-        break;
-    }
-    if (!castGeneric)
-      return std::nullopt;
-  }
-
-  Value i8Weight = castGeneric.getInputs()[0];
-
-  // Determine scale axis by looking at the mul generic's indexing maps
-  auto indexingMaps = mulGeneric.getIndexingMapsArray();
-  // indexingMaps[0] -> first input (cast result or scale)
-  // indexingMaps[1] -> second input
-  // indexingMaps[2] -> output
-  // Find which input corresponds to the scale
-  (void)indexingMaps; // Used for future extension
-
-  // Find the scale axis (the non-broadcasted dimension)
-  auto scaleType = dyn_cast<MemRefType>(scaleInput.getType());
-  int scaleAxis = -1;
-  if (scaleType) {
-    for (int i = 0; i < (int)scaleType.getRank(); i++) {
-      if (scaleType.getDimSize(i) != 1) {
-        scaleAxis = i;
-        break;
-      }
-    }
-  }
-
-  DequantChain chain;
-  chain.i8Weight = i8Weight;
-  chain.scale = scaleInput;
-  chain.dequantBuf = matmulB;
-  chain.castBuf = castResult;
-  chain.castOp = castGeneric;
-  chain.mulOp = mulGeneric;
-  chain.scaleAxis = scaleAxis;
-  return chain;
-}
-
 class DequantMatMulVectorizationDecodePattern : public ConversionPattern {
 public:
-  DequantMatMulVectorizationDecodePattern(MLIRContext *ctx, int64_t vecSize)
+  DequantMatMulVectorizationDecodePattern(MLIRContext *ctx, int64_t vecSize,
+                                          int64_t kBlock,
+                                          int64_t maxBlockColumns)
       : ConversionPattern(linalg::MatmulOp::getOperationName(), 2, ctx),
-        vecSize(vecSize) {}
+        vecSize(vecSize), kBlock(kBlock), maxBlockColumns(maxBlockColumns) {}
 
   LogicalResult
   matchAndRewrite(Operation *op, ArrayRef<Value> /*operands*/,
@@ -225,8 +87,13 @@ public:
     if (!i8Type || !scaleType)
       return failure();
 
-    Type f32Type = cType.getElementType();
-    auto f32VecType = VectorType::get({vecSize}, f32Type);
+    Type outElemType = cType.getElementType();
+    Type accElemType =
+        outElemType.isF16() ? rewriter.getF32Type() : outElemType;
+    auto outVecType = VectorType::get({vecSize}, outElemType);
+    auto accVecType = VectorType::get({vecSize}, accElemType);
+    auto scaleElemType = scaleType.getElementType();
+    auto scaleVecType = VectorType::get({vecSize}, scaleElemType);
     auto i8VecType = VectorType::get({vecSize}, rewriter.getI8Type());
 
     Value c0 = arith::ConstantIndexOp::create(rewriter, loc, 0);
@@ -236,88 +103,209 @@ public:
     Value n = memref::DimOp::create(rewriter, loc, C, c1);
     Value k = memref::DimOp::create(rewriter, loc, A, c1);
 
-    Value zeroF32 = arith::ConstantOp::create(
-        rewriter, loc, f32Type, rewriter.getFloatAttr(f32Type, 0.0));
+    Value packedWeight;
+    auto panel = op->getAttrOfType<IntegerAttr>("buddy.packed_panel");
+    if (panel) {
+      if (!hasExclusivePackedDequant(*chain, op))
+        return failure();
+      if (panel.getInt() != vecSize || i8Type.getRank() != 2 ||
+          !i8Type.hasStaticShape() || i8Type.getDimSize(1) % vecSize)
+        return failure();
+      auto metadata = memref::ExtractStridedMetadataOp::create(rewriter, loc,
+                                                               chain->i8Weight);
+      int64_t size = i8Type.getNumElements();
+      auto flatType = MemRefType::get(
+          {size}, rewriter.getI8Type(),
+          StridedLayoutAttr::get(getContext(), ShapedType::kDynamic, {1}));
+      packedWeight = memref::ReinterpretCastOp::create(
+          rewriter, loc, flatType, metadata.getBaseBuffer(),
+          metadata.getOffset(),
+          ArrayRef<OpFoldResult>{rewriter.getIndexAttr(size)},
+          ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1)});
+    }
+    Value zeroAcc = arith::ConstantOp::create(
+        rewriter, loc, accElemType, rewriter.getFloatAttr(accElemType, 0.0));
     Value zeroVec =
-        vector::BroadcastOp::create(rewriter, loc, f32VecType, zeroF32);
+        vector::BroadcastOp::create(rewriter, loc, accVecType, zeroAcc);
 
     // Determine scale load indices. For scale shape [1, N], the non-1 dim
     // is at axis 1, so we load scale[0, j].
     // For scale shape [K, 1], axis 0 is non-1, we load scale[k, 0].
-    // For w8a32 matmul, scale should be along the N axis (last dim of weight).
+    // For w8a32/w8a16 matmul, scale should be along the N axis (last dim).
     bool scaleAlongN = (chain->scaleAxis == (int)scaleType.getRank() - 1);
 
-    scf::ParallelOp::create(
-        rewriter, loc,
-        /*lowerBounds=*/ValueRange{c0},
-        /*upperBounds=*/ValueRange{n},
-        /*steps=*/ValueRange{step},
-        [&](OpBuilder &builder, Location loc, ValueRange ivs) {
-          Value nIdx = ivs.front();
+    // Blocking K keeps only a small group of weight rows active while the
+    // worker traverses adjacent output vectors. Partial sums stay in the
+    // accumulator type until the full reduction is complete.
+    auto reduce = [&](OpBuilder &builder, Location loc, Value nIdx, Value lo,
+                      Value hi, Value initial) -> Value {
+      auto sumIter = scf::ForOp::create(
+          builder, loc, lo, hi, c1, ValueRange{initial},
+          [&](OpBuilder &builder, Location loc, Value kIdx,
+              ValueRange iterArgs) {
+            Value aElem =
+                memref::LoadOp::create(builder, loc, A, ValueRange{c0, kIdx});
+            if (aElem.getType() != accElemType)
+              aElem = arith::ExtFOp::create(builder, loc, accElemType, aElem);
+            Value aVec =
+                vector::BroadcastOp::create(builder, loc, accVecType, aElem);
 
-          // Inner reduction loop over k, accumulating i8-cast-to-f32 * A
-          auto sumIter = scf::ForOp::create(
-              builder, loc, c0, k, c1, ValueRange{zeroVec},
-              [&](OpBuilder &builder, Location loc, Value kIdx,
-                  ValueRange iterArgs) {
-                // Load activation element A[0, k]
-                Value aElem = memref::LoadOp::create(builder, loc, A,
-                                                     ValueRange{c0, kIdx});
-                Value aVec = vector::BroadcastOp::create(builder, loc,
-                                                         f32VecType, aElem);
-
-                // Load i8 weight vector B_i8[k, j:j+vecSize]
-                Value bI8Vec = vector::LoadOp::create(builder, loc, i8VecType,
-                                                      chain->i8Weight,
-                                                      ValueRange{kIdx, nIdx});
-
-                // Cast i8 -> f32
-                Value bF32Vec =
-                    arith::SIToFPOp::create(builder, loc, f32VecType, bI8Vec);
-
-                // FMA: acc += A[0,k] * (float)B_i8[k,j]
-                Value res = vector::FMAOp::create(builder, loc, aVec, bF32Vec,
-                                                  iterArgs.front());
-
-                scf::YieldOp::create(builder, loc, res);
-              });
-
-          Value accVec = sumIter.getResult(0);
-
-          // Apply per-channel scale: acc * scale[j]
-          // Load scale vector (handling the broadcasting dimension)
-          Value scaleVec;
-          if (scaleAlongN) {
-            // scale shape [1, N] or similar - load along N axis
-            SmallVector<Value> scaleIndices;
-            for (int i = 0; i < (int)scaleType.getRank(); i++) {
-              if (i == chain->scaleAxis)
-                scaleIndices.push_back(nIdx);
-              else
-                scaleIndices.push_back(c0);
+            Value bI8Vec;
+            if (packedWeight) {
+              Value offset = arith::MulIOp::create(builder, loc, nIdx, k);
+              Value row = arith::MulIOp::create(builder, loc, kIdx, step);
+              offset = arith::AddIOp::create(builder, loc, offset, row);
+              bI8Vec = vector::LoadOp::create(builder, loc, i8VecType,
+                                              packedWeight, ValueRange{offset});
+            } else {
+              bI8Vec = vector::LoadOp::create(builder, loc, i8VecType,
+                                              chain->i8Weight,
+                                              ValueRange{kIdx, nIdx});
             }
-            scaleVec = vector::LoadOp::create(builder, loc, f32VecType,
-                                              chain->scale, scaleIndices);
-          } else {
-            // Fallback: load scale as scalar and broadcast
-            SmallVector<Value> scaleIndices(scaleType.getRank(), c0);
-            Value scaleScalar = memref::LoadOp::create(
-                builder, loc, chain->scale, scaleIndices);
-            scaleVec = vector::BroadcastOp::create(builder, loc, f32VecType,
-                                                   scaleScalar);
+            Value bAccVec =
+                arith::SIToFPOp::create(builder, loc, accVecType, bI8Vec);
+
+            Value res = vector::FMAOp::create(builder, loc, aVec, bAccVec,
+                                              iterArgs.front());
+            scf::YieldOp::create(builder, loc, res);
+          });
+      return sumIter.getResult(0);
+    };
+    auto storeResult = [&](OpBuilder &builder, Location loc, Value nIdx,
+                           Value accVec) {
+      // Apply per-channel scale: acc * scale[j]
+      Value scaleVec;
+      if (scaleAlongN) {
+        SmallVector<Value> scaleIndices;
+        for (int i = 0; i < (int)scaleType.getRank(); i++) {
+          if (i == chain->scaleAxis)
+            scaleIndices.push_back(nIdx);
+          else
+            scaleIndices.push_back(c0);
+        }
+        scaleVec = vector::LoadOp::create(builder, loc, scaleVecType,
+                                          chain->scale, scaleIndices);
+      } else {
+        SmallVector<Value> scaleIndices(scaleType.getRank(), c0);
+        Value scaleScalar =
+            memref::LoadOp::create(builder, loc, chain->scale, scaleIndices);
+        scaleVec = vector::BroadcastOp::create(builder, loc, scaleVecType,
+                                               scaleScalar);
+      }
+      if (scaleVecType != accVecType)
+        scaleVec = arith::ExtFOp::create(builder, loc, accVecType, scaleVec);
+
+      Value scaledVec = arith::MulFOp::create(builder, loc, accVec, scaleVec);
+
+      // Add to existing C value (for correctness if C is pre-initialized)
+      Value cVec = vector::LoadOp::create(builder, loc, outVecType, C,
+                                          ValueRange{c0, nIdx});
+      Value cAccVec = cVec;
+      if (outVecType != accVecType)
+        cAccVec = arith::ExtFOp::create(builder, loc, accVecType, cVec);
+      Value resultAcc = arith::AddFOp::create(builder, loc, cAccVec, scaledVec);
+      Value resultVec = resultAcc;
+      if (outVecType != accVecType)
+        resultVec =
+            arith::TruncFOp::create(builder, loc, outVecType, resultAcc);
+
+      vector::StoreOp::create(builder, loc, resultVec, C, ValueRange{c0, nIdx});
+    };
+
+    int64_t tileN = vecSize;
+    int64_t nSize = cType.getDimSize(1);
+    int64_t kSize = aType.getDimSize(1);
+    if (!packedWeight && kBlock > 0 && vecSize <= maxBlockColumns / 2 &&
+        kSize > kBlock && kSize % kBlock == 0 &&
+        !ShapedType::isDynamic(nSize) && nSize % vecSize == 0) {
+      // Leave enough independent blocks for an eight-core decode team.
+      for (int64_t width = vecSize * 2;
+           width <= maxBlockColumns && width <= nSize / 8; width += vecSize)
+        if (nSize % width == 0 && (nSize / width) % 8 == 0)
+          tileN = width;
+    }
+    int64_t packedGroups =
+        packedWeight && nSize >= 2048 && nSize % (vecSize * 4) == 0 ? 4 : 1;
+    if (packedWeight)
+      tileN = vecSize * packedGroups;
+    Value tile = arith::ConstantIndexOp::create(rewriter, loc, tileN);
+    scf::ParallelOp::create(
+        rewriter, loc, ValueRange{c0}, ValueRange{n}, ValueRange{tile},
+        [&](OpBuilder &builder, Location loc, ValueRange ivs) {
+          Value start = ivs.front();
+          if (packedWeight && packedGroups > 1) {
+            SmallVector<Value> columns;
+            for (int64_t i = 0; i < packedGroups; i++) {
+              Value offset =
+                  arith::ConstantIndexOp::create(builder, loc, i * vecSize);
+              columns.push_back(
+                  arith::AddIOp::create(builder, loc, start, offset));
+            }
+            SmallVector<Value> initial(packedGroups, zeroVec);
+            auto sums = scf::ForOp::create(
+                builder, loc, c0, k, c1, initial,
+                [&](OpBuilder &b, Location l, Value ki, ValueRange acc) {
+                  Value x = memref::LoadOp::create(b, l, A, ValueRange{c0, ki});
+                  if (x.getType() != accElemType)
+                    x = arith::ExtFOp::create(b, l, accElemType, x);
+                  Value xv = vector::BroadcastOp::create(b, l, accVecType, x);
+                  SmallVector<Value> next;
+                  for (int64_t i = 0; i < packedGroups; i++) {
+                    Value offset = arith::MulIOp::create(b, l, columns[i], k);
+                    Value row = arith::MulIOp::create(b, l, ki, step);
+                    offset = arith::AddIOp::create(b, l, offset, row);
+                    Value w = vector::LoadOp::create(
+                        b, l, i8VecType, packedWeight, ValueRange{offset});
+                    w = arith::SIToFPOp::create(b, l, accVecType, w);
+                    next.push_back(vector::FMAOp::create(b, l, xv, w, acc[i]));
+                  }
+                  scf::YieldOp::create(b, l, next);
+                });
+            for (int64_t i = 0; i < packedGroups; i++)
+              storeResult(builder, loc, columns[i], sums.getResult(i));
+            return;
+          }
+          if (tileN == vecSize) {
+            storeResult(builder, loc, start,
+                        reduce(builder, loc, start, c0, k, zeroVec));
+            return;
           }
 
-          Value scaledVec =
-              arith::MulFOp::create(builder, loc, accVec, scaleVec);
-
-          // Add to existing C value (for correctness if C is pre-initialized)
-          Value cVec = vector::LoadOp::create(builder, loc, f32VecType, C,
-                                              ValueRange{c0, nIdx});
-          Value resultVec =
-              arith::AddFOp::create(builder, loc, cVec, scaledVec);
-
-          vector::StoreOp::create(builder, loc, resultVec, C,
-                                  ValueRange{c0, nIdx});
+          auto scratchType = MemRefType::get({tileN}, accElemType);
+          Value scratch = memref::AllocOp::create(builder, loc, scratchType);
+          auto forVectors = [&](OpBuilder &b, auto body) {
+            scf::ForOp::create(
+                b, loc, c0, tile, step, ValueRange{},
+                [&](OpBuilder &inner, Location l, Value offset, ValueRange) {
+                  Value col = arith::AddIOp::create(inner, l, start, offset);
+                  body(inner, offset, col);
+                  scf::YieldOp::create(inner, l);
+                });
+          };
+          forVectors(builder, [&](OpBuilder &b, Value offset, Value) {
+            vector::StoreOp::create(b, loc, zeroVec, scratch,
+                                    ValueRange{offset});
+          });
+          Value block = arith::ConstantIndexOp::create(builder, loc, kBlock);
+          scf::ForOp::create(
+              builder, loc, c0, k, block, ValueRange{},
+              [&](OpBuilder &b, Location l, Value lo, ValueRange) {
+                Value hi = arith::AddIOp::create(b, l, lo, block);
+                forVectors(b, [&](OpBuilder &inner, Value offset, Value col) {
+                  Value partial = vector::LoadOp::create(
+                      inner, l, accVecType, scratch, ValueRange{offset});
+                  Value updated = reduce(inner, l, col, lo, hi, partial);
+                  vector::StoreOp::create(inner, l, updated, scratch,
+                                          ValueRange{offset});
+                });
+                scf::YieldOp::create(b, l);
+              });
+          forVectors(builder, [&](OpBuilder &b, Value offset, Value col) {
+            Value acc = vector::LoadOp::create(b, loc, accVecType, scratch,
+                                               ValueRange{offset});
+            storeResult(b, loc, col, acc);
+          });
+          memref::DeallocOp::create(builder, loc, scratch);
         });
 
     rewriter.eraseOp(op);
@@ -367,6 +355,8 @@ public:
 
 private:
   int64_t vecSize;
+  int64_t kBlock;
+  int64_t maxBlockColumns;
 };
 
 class DequantMatMulVectorizationDecodePass
@@ -396,6 +386,11 @@ public:
   void runOnOperation() override {
     MLIRContext *context = &getContext();
     ModuleOp module = getOperation();
+    if (vectorSize <= 0 || kBlock < 0 || maxBlockColumns <= 0) {
+      module.emitError("vector-size and max-block-columns must be positive and "
+                       "k-block nonnegative");
+      return signalPassFailure();
+    }
 
     ConversionTarget target(*context);
     target.addLegalDialect<arith::ArithDialect, memref::MemRefDialect,
@@ -422,11 +417,31 @@ public:
         });
 
     RewritePatternSet patterns(context);
-    patterns.add<DequantMatMulVectorizationDecodePattern>(context, vectorSize);
+    patterns.add<DequantMatMulVectorizationDecodePattern>(
+        context, vectorSize, kBlock, maxBlockColumns);
 
-    if (failed(applyPartialConversion(module, target, std::move(patterns))))
+    if (failed(applyPartialConversion(module, target, std::move(patterns)))) {
       signalPassFailure();
+      return;
+    }
+    module.walk([&](linalg::MatmulOp op) {
+      if (op->hasAttr("buddy.packed_panel")) {
+        op.emitError("unsupported packed INT8 decode matmul");
+        signalPassFailure();
+      }
+    });
   }
+
+  Option<int64_t> maxBlockColumns{
+      *this, "max-block-columns",
+      llvm::cl::desc("Maximum number of accumulator columns per worker tile."),
+      llvm::cl::init(2048)};
+
+  Option<int64_t> kBlock{
+      *this, "k-block",
+      llvm::cl::desc("Rows of INT8 weights to traverse per output-column tile "
+                     "(0 disables blocking)."),
+      llvm::cl::init(0)};
 
   Option<int64_t> vectorSize{
       *this, "vector-size",

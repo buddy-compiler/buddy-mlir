@@ -79,6 +79,7 @@ void registerMatMulVectorizationPass();
 void registerMatMulVectorizationDecodePass();
 void registerMatMulVectorizationDecodePackedPass();
 void registerDequantMatMulVectorizationDecodePass();
+void registerDequantMatMulVectorizationPackedPass();
 void registerInt4DequantMatMulVectorizationDecodePass();
 void registerBatchMatMulVectorizationDecodePass();
 void registerTransposeOptimizationPass();
@@ -158,6 +159,7 @@ void mlir::buddy::registerAllPasses() {
   mlir::buddy::registerMatMulVectorizationDecodePass();
   mlir::buddy::registerMatMulVectorizationDecodePackedPass();
   mlir::buddy::registerDequantMatMulVectorizationDecodePass();
+  mlir::buddy::registerDequantMatMulVectorizationPackedPass();
   mlir::buddy::registerInt4DequantMatMulVectorizationDecodePass();
   mlir::buddy::registerBatchMatMulVectorizationDecodePass();
   mlir::buddy::registerTransposeOptimizationPass();
