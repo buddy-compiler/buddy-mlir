@@ -23,22 +23,26 @@
 # ===---------------------------------------------------------------------------
 
 import contextlib
+import copy
 import ctypes
 import ctypes.util
+import math
 import operator
 import os
 import platform
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 import torch._dynamo as dynamo
-from buddy_mlir import runtime as rt
 from buddy_mlir.execution_engine import ExecutionEngine
 from torch._functorch.aot_autograd import aot_module_simplified
 from torch.fx.experimental.proxy_tensor import make_fx
 
+from ._runtime import _TorchExecution, prepare_runtime_allocators
 from .graph import DeviceType, Graph, NodeType, TensorDType
 from .graph.operation import *
 from .graph.source_meta import extract_source_meta
@@ -992,6 +996,15 @@ class DynamoCompiler:
                     input_nodes.append(node)
                 else:
                     other_nodes.append(node)
+            if return_type == "buddy":
+                # AOT introduces synthetic bases and backward placeholders.
+                # Their order/count is unrelated to the original Dynamo graph.
+                param_nodes = []
+                buffers_nodes = []
+                input_nodes = [n for n in all_nodes if n.op == "placeholder"]
+                other_nodes = [n for n in all_nodes if n.op != "placeholder"]
+                graph._params_ref = []
+                graph._runtime_inputs_ref = _inputs
             gm_nodes = [
                 (NodeType.FakeNode, param_nodes),
                 (NodeType.FakeNode, buffers_nodes),
@@ -1051,59 +1064,38 @@ class DynamoCompiler:
                         )
                     elif gm_node.op == "get_attr":
                         if "_tensor_constant" in gm_node.name:
-                            import re
-
-                            stack_trace = gm_node.meta.get("stack_trace") or ""
-                            match = re.search(
-                                r"torch\.tensor\(([-+]?\d+(\.\d+)?), dtype=[a-zA-Z]+\)",
-                                stack_trace,
+                            from torch._subclasses.fake_tensor import (
+                                FakeTensor,
+                                unset_fake_temporarily,
                             )
-                            value = None
-                            if match:
-                                value = float(match.group(1))
-                            val = gm_node.meta.get("val")
-                            if value is None:
-                                if isinstance(val, torch.Tensor):
-                                    if val.numel() == 1:
-                                        value = val.item()
-                                    else:
-                                        # Dense folded tensor constants appear
-                                        # in LLM masks/positions. Preserve the
-                                        # payload so TTIR lowering can emit a
-                                        # real tensor constant instead of a
-                                        # scalar-only placeholder.
-                                        t = val.detach().cpu().contiguous()
-                                        try:
-                                            if t.dtype == torch.bfloat16:
-                                                value = t.float().numpy()
-                                            else:
-                                                value = t.numpy()
-                                        except (TypeError, RuntimeError):
-                                            if t.dtype == torch.bfloat16:
-                                                value = np.asarray(
-                                                    t.tolist(), dtype=np.float32
-                                                )
-                                            else:
-                                                value = np.asarray(t.tolist())
-                                elif isinstance(val, (int, float)):
-                                    value = val
-                            if value is None:
-                                raise NotImplementedError(
-                                    "Unsupported _tensor_constant format"
-                                )
 
-                            gm_node.insert_arg(len(gm_node.args), value)
-                            val = gm_node.meta.get("val")
-                            node_shape = list(val.shape)
+                            # Metadata contains FakeTensors, not constant data.
+                            # Resolve the actual GraphModule attribute instead.
+                            val = _gm
+                            for component in gm_node.target.split("."):
+                                val = getattr(val, component)
+                            if isinstance(val, FakeTensor):
+                                val = val.constant
+                            if not isinstance(val, torch.Tensor):
+                                raise NotImplementedError(
+                                    "Tensor constant has no concrete payload"
+                                )
+                            with unset_fake_temporarily():
+                                t = val.detach().cpu().contiguous()
+                                value = (
+                                    t.view(torch.int16).numpy().view(np.uint16)
+                                    if t.dtype == torch.bfloat16
+                                    else t.numpy()
+                                )
                             node_dtype = self._torch_dtype_translate(
                                 str(val.dtype)
                             )
                             buddy_node = self._create_node(
                                 "_tensor_constant",
                                 gm_node.name,
-                                gm_node.args,
+                                (value,),
                                 node_users,
-                                node_shape,
+                                list(val.shape),
                                 node_dtype,
                                 node_kwargs=gm_node.kwargs,
                             )
@@ -1155,6 +1147,15 @@ class DynamoCompiler:
                             node_kwargs=gm_node.kwargs,
                         )
                         buddy_node._torch_op = str(gm_node.target.__name__)
+                        if isinstance(buddy_node, AsStridedOp):
+                            source = gm_node.args[0].meta.get("val")
+                            if isinstance(source, torch.Tensor):
+                                buddy_node.tensor_meta["input_stride"] = tuple(
+                                    source.stride()
+                                )
+                                buddy_node.tensor_meta["input_offset"] = (
+                                    source.storage_offset()
+                                )
                         buddy_node._torch_out_kwarg_names = (
                             self._extract_tensor_out_kwarg_names(gm_node.target)
                         )
@@ -1187,11 +1188,54 @@ class DynamoCompiler:
             if return_type == "buddy":
                 exec_list = self._dynamo_run_for_graph(graph)
 
+                output_nodes = next(
+                    n for n in all_nodes if n.op == "output"
+                ).args[0]
+                aliases = {}
+                for index, node in enumerate(output_nodes):
+                    value = node.meta.get("val") if node is not None else None
+                    if isinstance(value, torch.Tensor):
+                        storage = value.untyped_storage()._cdata
+                        aliases.setdefault(storage, []).append(
+                            (index, value.storage_offset())
+                        )
+                alias_groups = [
+                    group for group in aliases.values() if len(group) > 1
+                ]
+
                 def _exec(*args):
-                    outs = exec_list(*args)
-                    if len(outs) == 1:
-                        return outs[0]
-                    return tuple(outs)
+                    outs = iter(exec_list(*args))
+                    # AOT's compiler ABI always returns a sequence, including
+                    # singleton results and None slots in backward graphs.
+                    results = []
+                    for node in output_nodes:
+                        if node is None:
+                            results.append(None)
+                            continue
+                        out = next(outs)
+                        meta = node.meta.get("tensor_meta")
+                        if meta is not None and tuple(out.stride()) != tuple(
+                            meta.stride
+                        ):
+                            # Tensor IR carries logical values; recover the AOT
+                            # output layout before its alias/view replay runs.
+                            layout = torch.empty_strided(
+                                out.shape,
+                                meta.stride,
+                                dtype=out.dtype,
+                                device=out.device,
+                            )
+                            # Expanded dimensions share one stored element.
+                            # Copy each unique slice once, then retain the view.
+                            unique = tuple(
+                                slice(0, 1) if stride == 0 else slice(None)
+                                for stride in meta.stride
+                            )
+                            layout[unique].copy_(out[unique])
+                            out = layout
+                        results.append(out)
+                    _restore_output_aliases(results, alias_groups)
+                    return tuple(results)
 
                 return _exec
             raise ValueError(
@@ -1308,7 +1352,13 @@ class DynamoCompiler:
         self._compile_fx(exported_program.graph_module, list(args))
         return self._imported_graphs
 
-    def _dynamo_run_for_graph(self, graph):
+    def _dynamo_run_for_graph(
+        self,
+        graph,
+        *,
+        matmul_vector_size: int = 32,
+        matmul_vector_type: str = "fixed",
+    ):
         """
         Build an execution callable for a specific Buddy graph.
         """
@@ -1372,7 +1422,12 @@ class DynamoCompiler:
 
             return os.path.join(lib_base_path, "libomp" + lib_extension)
 
-        graph.compile()
+        graph.compile(
+            matmul_vector_size=matmul_vector_size,
+            matmul_vector_type=matmul_vector_type,
+        )
+
+        prepare_runtime_allocators(graph)
 
         # Collect dependency libraries.
         lib_extension = get_lib_extension()
@@ -1416,91 +1471,138 @@ class DynamoCompiler:
             enable_pic=platform.machine().startswith("riscv"),
         )
 
-        def exec_buddy_graph(*args):
-            """
-            Execute a graph using TorchDynamo with the provided input tensors.
+        return _TorchExecution(ee, graph)
 
-            Args:
-                *args: list[torch.Tensor]
-                Input tensors to be passed to the graph's function.
-
-            Returns:
-            list[torch.Tensor]
-                The result of executing the graph, represented as a list of
-                output tensors.
-            """
-
-            def _bf16_tensor_to_numpy_uint16(
-                tensor: torch.Tensor,
-            ) -> np.ndarray:
-                """
-                Convert a CPU bfloat16 tensor to a NumPy uint16 array containing
-                raw BF16 bit patterns (to avoid torch.bfloat16 -> numpy errors).
-                """
-                if tensor.device.type != "cpu":
-                    tensor = tensor.cpu()
-                # BF16 stores the top 16 bits of float32. Casting BF16->F32 is exact.
-                f32 = tensor.to(dtype=torch.float32).contiguous().numpy()
-                u32 = f32.view(np.uint32)
-                return (u32 >> 16).astype(np.uint16, copy=False)
-
-            def _bf16_uint16_numpy_to_f32(npy: np.ndarray) -> np.ndarray:
-                """
-                Convert a NumPy uint16 array (BF16 bit patterns) to float32 NumPy.
-                """
-                u32 = np.asarray(npy, dtype=np.uint32) << 16
-                return u32.view(np.float32)
-
-            def _tensor_to_numpy(tensor: torch.Tensor) -> np.ndarray:
-                if tensor.device.type != "cpu":
-                    tensor = tensor.cpu()
-                tensor = tensor.contiguous()
-                if tensor.dtype == torch.bfloat16:
-                    return _bf16_tensor_to_numpy_uint16(tensor)
-                return tensor.numpy()
-
-            input_arrays = []
-            input_descs = []
-            input_slots = []
-            for tensor in args:
-                npy = _tensor_to_numpy(tensor)
-                npy = np.array(npy, copy=True)
-                input_arrays.append(npy)
-                desc = rt.get_ranked_memref_descriptor(npy)
-                input_descs.append(desc)
-                input_slots.append(ctypes.pointer(ctypes.pointer(desc)))
-
-            output_struct = graph._output_descriptor()
-            output_ptr = ctypes.pointer(output_struct)
-            output_slot = ctypes.pointer(output_ptr)
-
-            ee.invoke(graph._func_name, output_slot, *input_slots)
-
-            output_tensors = []
-            for i in range(len(graph._output_memref)):
-                out_desc = getattr(output_struct, str(i))
-                out = rt.ranked_memref_to_numpy(ctypes.pointer(out_desc))
-                if isinstance(out, np.ndarray) and out.dtype == np.uint16:
-                    out = _bf16_uint16_numpy_to_f32(out)
-                if isinstance(out, np.ndarray):
-                    output_tensors.append(torch.from_numpy(out))
-                else:
-                    output_tensors.append(torch.tensor(out))
-            return output_tensors
-
-        return exec_buddy_graph
-
-    def dynamo_run(self):
+    def dynamo_run(
+        self, *, matmul_vector_size: int = 32, matmul_vector_type: str = "fixed"
+    ):
         """
-        A callable method that wraps around the `exec_buddy_graph` method.
+        Return a callable for the most recently imported graph.
 
-        Returns:
-            exec_buddy_graph: The function of the ahead-of-time compiled module,
-            return for torchdynamo's call.
+        The callable caches JIT argument descriptors per thread and refreshes
+        their input addresses on each invocation.
+
+        matmul_vector_size and matmul_vector_type configure matmul lowering.
+        For example, size 4 with type "scalable" is useful on RVV targets.
+        The caller must ensure the execution target supports scalable vectors.
         """
         # Dynamo's graph break may import more than one graph.
         graph = self._imported_graphs[-1]
-        return self._dynamo_run_for_graph(graph)
+        return self._dynamo_run_for_graph(
+            graph,
+            matmul_vector_size=matmul_vector_size,
+            matmul_vector_type=matmul_vector_type,
+        )
+
+
+def _restore_output_aliases(outputs, groups):
+    """Restore AOT storage relationships lost by value-only tensor lowering."""
+    for group in groups:
+        first = outputs[group[0][0]]
+        if all(torch._C._is_alias_of(first, outputs[i]) for i, _ in group):
+            continue
+        alignment = math.lcm(*(outputs[i].element_size() for i, _ in group))
+        min_byte = min(
+            offset * outputs[i].element_size() for i, offset in group
+        )
+        base_byte = min_byte // alignment * alignment
+        byte_count = 0
+        for index, offset in group:
+            out = outputs[index]
+            size = out.element_size()
+            rebased = offset - base_byte // size
+            span = (
+                1 + sum((n - 1) * s for n, s in zip(out.shape, out.stride()))
+                if out.numel()
+                else 0
+            )
+            byte_count = max(byte_count, (rebased + span) * size)
+        storage = torch.empty(
+            byte_count, dtype=torch.uint8, device=first.device
+        )
+        for index, offset in group:
+            out = outputs[index]
+            size = out.element_size()
+            rebased = offset - base_byte // size
+            base = storage[: byte_count // size * size].view(out.dtype)
+            view = base.as_strided(out.shape, out.stride(), rebased)
+            unique = tuple(
+                slice(0, 1) if stride == 0 else slice(None)
+                for stride in out.stride()
+            )
+            view[unique].copy_(out[unique])
+            outputs[index] = view
+
+
+def _graph_uses_storage_offset(gm):
+    """Return whether lowering depends on absolute input storage offsets."""
+    return any(
+        "as_strided" in str(node.target)
+        for node in gm.graph.nodes
+        if node.op in ("call_function", "call_method")
+    )
+
+
+def _has_symbolic_inputs(example_inputs):
+    """Return whether any placeholder or tensor layout metadata is symbolic."""
+    return any(
+        not isinstance(value, torch.Tensor)
+        or any(
+            isinstance(dim, torch.SymInt)
+            for dim in (*value.shape, *value.stride(), value.storage_offset())
+        )
+        for value in example_inputs
+    )
+
+
+def _specialization_key(args, tensors, *, include_offset=False):
+    """Include layout and alias relationships in the concrete cache key."""
+    aliases = tuple(
+        (i, j)
+        for i, x in enumerate(tensors)
+        for j, y in enumerate(tensors[:i])
+        if torch._C._is_alias_of(x, y)
+    )
+    aliased_tensors = {id(tensors[i]) for pair in aliases for i in pair}
+    return (
+        tuple(
+            (
+                x.shape,
+                x.stride(),
+                (
+                    (x.storage_offset(), x.untyped_storage().nbytes())
+                    if id(x) in aliased_tensors
+                    else (x.storage_offset() if include_offset else None)
+                ),
+                x.dtype,
+                x.device,
+                x.requires_grad,
+            )
+            if isinstance(x, torch.Tensor)
+            else (type(x), x)
+            for x in args
+        )
+        + aliases
+    )
+
+
+def _specialize_graph(gm, args):
+    """Replace scalar placeholders with concrete values in a graph copy."""
+    concrete = torch.fx.GraphModule(gm, copy.deepcopy(gm.graph))
+    placeholders = [n for n in concrete.graph.nodes if n.op == "placeholder"]
+    for node, value in zip(placeholders, args):
+        if isinstance(value, torch.Tensor):
+            continue
+
+        def replace(n, value=value, node=node):
+            return value if n is node else n
+
+        for user in list(node.users):
+            user.args = torch.fx.map_arg(user.args, replace)
+            user.kwargs = torch.fx.map_arg(user.kwargs, replace)
+        concrete.graph.erase_node(node)
+    concrete.recompile()
+    return concrete
 
 
 class TorchCompileBackend:
@@ -1517,6 +1619,35 @@ class TorchCompileBackend:
     def __call__(
         self, gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]
     ):
+        if _has_symbolic_inputs(example_inputs):
+            # The native pipeline has static tensor types. Specialize at the
+            # execution boundary where symbolic inputs have concrete values;
+            # every specialization still compiles and runs through Buddy.
+            cache = OrderedDict()
+            lock = threading.RLock()
+            include_offset = _graph_uses_storage_offset(gm)
+
+            def specialize(*args):
+                tensors = [x for x in args if isinstance(x, torch.Tensor)]
+                key = _specialization_key(
+                    args, tensors, include_offset=include_offset
+                )
+                with lock:
+                    executable = cache.get(key)
+                    if executable is None:
+                        concrete = _specialize_graph(gm, args)
+                        self._compiler._imported_graphs = []
+                        self._compiler._imported_params = {}
+                        executable = self._compiler._compile_fx(
+                            concrete, tensors, return_type="buddy"
+                        )
+                        cache[key] = executable
+                        if len(cache) > 32:
+                            cache.popitem(last=False)
+                    cache.move_to_end(key)
+                return executable(*tensors)
+
+            return specialize
         # Keep per-compile state bounded; torch.compile caches the returned
         # callable per-graph, so this is safe for common use.
         self._compiler._imported_graphs = []
