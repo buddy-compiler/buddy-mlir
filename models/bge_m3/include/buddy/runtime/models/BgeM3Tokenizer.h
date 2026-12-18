@@ -113,6 +113,34 @@ public:
     }
   }
 
+  void encodePair(const std::string &query, const std::string &document,
+                  size_t length, std::vector<int64_t> &ids,
+                  std::vector<int64_t> &mask) const {
+    if (length < 4)
+      throw std::invalid_argument(
+          "XLM-R pair encoding needs four special tokens");
+    auto q = tokenize(query);
+    auto d = tokenize(document);
+    // Match Hugging Face longest_first: with an odd budget, the originally
+    // longer sequence keeps the extra token (the document wins a tie).
+    const size_t budget = length - 4;
+    if (q.size() + d.size() > budget) {
+      const bool queryShorter = q.size() <= d.size();
+      auto &shorter = queryShorter ? q : d;
+      auto &longer = queryShorter ? d : q;
+      shorter.resize(std::min(shorter.size(), budget / 2));
+      longer.resize(budget - shorter.size());
+    }
+    ids.assign(1, bosId_);
+    ids.insert(ids.end(), q.begin(), q.end());
+    ids.insert(ids.end(), {eosId_, eosId_});
+    ids.insert(ids.end(), d.begin(), d.end());
+    ids.push_back(eosId_);
+    mask.assign(ids.size(), 1);
+    ids.resize(length, padId_);
+    mask.resize(length, 0);
+  }
+
 private:
   // Minimal byte trie: piece text (UTF-8 bytes) -> vocab id.
   struct TrieNode {
