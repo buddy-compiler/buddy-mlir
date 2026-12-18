@@ -16,10 +16,12 @@
 
 #include "BuddyServerApp.h"
 
+#include "CompletionTransport.h"
 #include "JsonCodec.h"
 #include "ServerModelPluginHandle.h"
 #include "ServerModelRequest.h"
 #include "SimpleHttpServer.h"
+#include "buddy/runtime/core/GenerationCapabilities.h"
 
 #include "buddy/runtime/core/ModelManifest.h"
 #include "buddy/runtime/core/RaxDependenciesHandle.h"
@@ -46,6 +48,8 @@ using buddy::runtime::MaskedLMResult;
 using buddy::runtime::ModelLoadState;
 using buddy::runtime::ModelStatus;
 using buddy::runtime::TokenizeResult;
+using buddy::server::CompletionEmitContext;
+using buddy::server::emitCompletion;
 using buddy::server::HttpRequest;
 using buddy::server::ResponseWriter;
 using buddy::server::ServerModelError;
@@ -125,6 +129,8 @@ void withJsonErrors(ResponseWriter &writer, Function function) {
     sendError(writer, 400, error.what(), "bad_request");
   } catch (const std::invalid_argument &error) {
     sendError(writer, 400, error.what(), "bad_request");
+  } catch (const buddy::runtime::ModelException &error) {
+    sendError(writer, 400, error.what(), "unsupported_option");
   } catch (const ServerModelError &error) {
     const HttpErrorMapping mapping = mapServerModelError(error.status());
     sendError(writer, mapping.status, error.what(), mapping.type);
@@ -209,66 +215,6 @@ private:
   std::vector<std::pair<std::string, std::string>> attributeValues;
   std::vector<BuddyServerStringPairV1> attributeViews;
 };
-
-struct CompletionEmitContext {
-  ResponseWriter *writer = nullptr;
-  bool chat = false;
-  CompletionResult result;
-  bool gotResult = false;
-};
-
-CompletionChunk
-completionChunkFromAbi(const BuddyServerCompletionChunkV1 &source) {
-  CompletionChunk result;
-  result.id = copyView(source.id);
-  result.model = copyView(source.model);
-  result.delta = copyView(source.delta);
-  result.tokenId = source.tokenId;
-  result.done = source.done != 0;
-  result.finishReason = static_cast<FinishReason>(source.finishReason);
-  result.usage = {source.usage.promptTokens, source.usage.completionTokens,
-                  source.usage.totalTokens};
-  result.timings = {source.timings.prefillMs, source.timings.decodeMs,
-                    source.timings.tokensPerSecond};
-  return result;
-}
-
-CompletionResult
-completionResultFromAbi(const BuddyServerCompletionResultV1 &source) {
-  CompletionResult result;
-  result.id = copyView(source.id);
-  result.model = copyView(source.model);
-  result.content = copyView(source.content);
-  result.finishReason = static_cast<FinishReason>(source.finishReason);
-  result.usage = {source.usage.promptTokens, source.usage.completionTokens,
-                  source.usage.totalTokens};
-  result.timings = {source.timings.prefillMs, source.timings.decodeMs,
-                    source.timings.tokensPerSecond};
-  return result;
-}
-
-BuddyServerEmitResultV1 emitCompletion(void *userData,
-                                       const BuddyServerEventV1 *event) {
-  auto &context = *static_cast<CompletionEmitContext *>(userData);
-  if (!event)
-    return BUDDY_SERVER_EMIT_ERROR;
-  if (event->kind == BUDDY_SERVER_EVENT_FINAL) {
-    context.result = completionResultFromAbi(event->completion);
-    context.gotResult = true;
-    if (context.writer && !context.writer->writeSseData("[DONE]"))
-      return BUDDY_SERVER_EMIT_CANCEL;
-    return BUDDY_SERVER_EMIT_CONTINUE;
-  }
-  if (event->kind != BUDDY_SERVER_EVENT_CHUNK || !context.writer)
-    return BUDDY_SERVER_EMIT_ERROR;
-  const CompletionChunk chunk = completionChunkFromAbi(event->completionChunk);
-  const std::string json = context.chat
-                               ? buddy::server::toOpenAIChatChunkJson(chunk)
-                               : buddy::server::toCompletionChunkJson(chunk);
-  if (!context.writer->writeSseData(json))
-    return BUDDY_SERVER_EMIT_CANCEL;
-  return BUDDY_SERVER_EMIT_CONTINUE;
-}
 
 struct TokenizeEmitContext {
   TokenizeResult result;
@@ -385,13 +331,20 @@ void handleCompletion(ServerModelPluginHandle &model,
       unsupported(writer, "/completion");
       return;
     }
-    const auto decoded = buddy::server::parseCompletionRequest(request.body);
+    const auto caps = model.generationCapabilities();
+    const auto decoded =
+        buddy::server::parseCompletionRequest(request.body, caps);
+    buddy::runtime::validateGenerationCapabilities(
+        decoded.request.sampling, caps, false, !decoded.request.images.empty());
     if (!requireStreamingCapability(model, decoded.stream, writer))
       return;
     ServerModelRequest serverRequest;
     serverRequest.setCompletion(decoded.request, decoded.stream);
-    CompletionEmitContext context{decoded.stream ? &writer : nullptr, false};
-    if (decoded.stream)
+    const bool serving =
+        caps.contract == buddy::runtime::GenerationContract::Serving;
+    CompletionEmitContext context{decoded.stream ? &writer : nullptr, false,
+                                  serving};
+    if (decoded.stream && !serving)
       writer.startSse();
     BuddyServerCallV1 call = makeCall(serverRequest, requestIds.fetch_add(1));
     model.invoke(call, &emitCompletion, &context);
@@ -414,14 +367,20 @@ void handleChat(ServerModelPluginHandle &model, const std::atomic<int> &state,
       unsupported(writer, "/v1/chat/completions");
       return;
     }
+    const auto caps = model.generationCapabilities();
     const auto decoded =
-        buddy::server::parseChatCompletionRequest(request.body);
+        buddy::server::parseChatCompletionRequest(request.body, caps);
+    buddy::runtime::validateGenerationCapabilities(
+        decoded.request.sampling, caps, true, !decoded.request.images.empty());
     if (!requireStreamingCapability(model, decoded.stream, writer))
       return;
     ServerModelRequest serverRequest;
     serverRequest.setChat(decoded.request, decoded.stream);
-    CompletionEmitContext context{decoded.stream ? &writer : nullptr, true};
-    if (decoded.stream)
+    const bool serving =
+        caps.contract == buddy::runtime::GenerationContract::Serving;
+    CompletionEmitContext context{decoded.stream ? &writer : nullptr, true,
+                                  serving, decoded.includeUsage};
+    if (decoded.stream && !serving)
       writer.startSse();
     BuddyServerCallV1 call = makeCall(serverRequest, requestIds.fetch_add(1));
     model.invoke(call, &emitCompletion, &context);

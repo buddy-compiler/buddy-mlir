@@ -109,7 +109,9 @@ std::vector<int> repetitionHistory(const std::vector<int> &history,
   return unique;
 }
 
-void validateSampling(const SamplingParams &sampling) {
+} // namespace
+
+void validateServingSampling(const SamplingParams &sampling) {
   if (sampling.maxNewTokens < -1)
     throw std::invalid_argument(
         "max_tokens: expected -1 or a nonnegative limit");
@@ -133,8 +135,6 @@ void validateSampling(const SamplingParams &sampling) {
       throw std::invalid_argument("stop: empty strings are not supported");
 }
 
-} // namespace
-
 namespace detail {
 
 CompletionResult runServingGenerationImpl(
@@ -145,7 +145,7 @@ CompletionResult runServingGenerationImpl(
     const std::function<void(const std::vector<int> &)> &preparePrefill) {
   if (!source.reset)
     throw std::invalid_argument("serving token source: missing reset callback");
-  validateSampling(sampling);
+  validateServingSampling(sampling);
   if (!codec.encode || !codec.tokenBytes || codec.contextLength <= 0)
     throw std::invalid_argument(
         "serving codec: incomplete encoding configuration");

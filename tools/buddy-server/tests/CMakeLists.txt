@@ -95,6 +95,7 @@ add_dependencies(buddy-server-model-plugin-handle-test
   buddy-server-legacy-model-plugin)
 
 include(${CMAKE_CURRENT_LIST_DIR}/Fixtures.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/DeepSeekServing.cmake)
 
 add_custom_target(check-buddy-server
   COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure -R ^buddy-server

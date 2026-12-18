@@ -44,6 +44,7 @@ struct DecodedCompletionRequest {
 };
 
 struct DecodedChatRequest {
+  bool includeUsage = false;
   buddy::runtime::ChatCompletionRequest request;
   bool stream = false;
 };
@@ -57,8 +58,12 @@ struct DecodedMaskedLMRequest {
 
 DecodedAudioTranscriptionRequest
 parseAudioTranscriptionRequest(const std::string &body);
-DecodedCompletionRequest parseCompletionRequest(const std::string &body);
-DecodedChatRequest parseChatCompletionRequest(const std::string &body);
+DecodedCompletionRequest
+parseCompletionRequest(const std::string &body,
+                       const buddy::runtime::GenerationCapabilities &caps = {});
+DecodedChatRequest parseChatCompletionRequest(
+    const std::string &body,
+    const buddy::runtime::GenerationCapabilities &caps = {});
 DecodedEmbeddingRequest parseEmbeddingRequest(const std::string &body);
 DecodedMaskedLMRequest parseMaskedLMRequest(const std::string &body);
 buddy::runtime::TokenizeRequest parseTokenizeRequest(const std::string &body);
@@ -75,7 +80,11 @@ std::string toJson(const buddy::runtime::TokenizeResult &result,
                    bool countOnly);
 
 std::string toCompletionChunkJson(const buddy::runtime::CompletionChunk &chunk);
-std::string toOpenAIChatChunkJson(const buddy::runtime::CompletionChunk &chunk);
+std::string toOpenAIChatChunkJson(const buddy::runtime::CompletionChunk &chunk,
+                                  bool serving = false);
+std::string toOpenAIChatRoleJson(const buddy::runtime::CompletionChunk &chunk);
+std::string
+toOpenAIChatUsageJson(const buddy::runtime::CompletionResult &result);
 
 std::string errorJson(const std::string &message, const std::string &type,
                       int code);

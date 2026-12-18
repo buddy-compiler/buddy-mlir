@@ -108,6 +108,14 @@ private:
   }
 
   BuddyServerSamplingV1 sampling(const buddy::runtime::SamplingParams &source) {
+    value.generation.structSize = sizeof(value.generation);
+    value.generation.contract = static_cast<uint32_t>(source.contract);
+    value.generation.requestedOptions = source.requestedOptions;
+    value.generation.maxNewTokens = source.maxNewTokens;
+    value.generation.seedPolicy =
+        source.seedPolicy == buddy::runtime::SamplingSeedPolicy::Fixed ? 1u
+                                                                       : 0u;
+    value.generation.fixedSeed = source.fixedSeed;
     BuddyServerSamplingV1 result{};
     result.maxTokens = source.maxTokens;
     result.temperature = source.samplerConfig.temperature;

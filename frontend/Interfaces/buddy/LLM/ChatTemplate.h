@@ -101,6 +101,11 @@ public:
     return result;
   }
 
+  bool supportsRole(const std::string &role) const {
+    return rolePrefixes_.find(role) != rolePrefixes_.end();
+  }
+  bool systemInFirstUser() const { return systemInFirstUser_; }
+
   const std::vector<int> &stopTokenIds() const { return stopTokenIds_; }
   const std::vector<std::string> &stopTokens() const { return stopTokens_; }
   const std::string &bosToken() const { return bosToken_; }

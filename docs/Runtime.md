@@ -218,9 +218,59 @@ validation, text/stop processing, and transport callbacks. They are not HTTP
 end-to-end throughput.
 
 The existing `runGeneration` API continues to provide the CLI's historical
-total-token budget and stdout/JSONL behavior. Production CLI and server entry
-points retain their existing generation paths; `runServingGeneration` is an
-additional library interface.
+total-token budget and stdout/JSONL behavior. Production DeepSeek R1 resident
+completion/chat now use the LLMSession serving overload through the unified
+plugin ABI and HTTP capability negotiation. Other resident adapters keep their
+legacy contract until they advertise the shared serving capabilities. See the
+[server generation contract](../tools/buddy-server/README.md#deepseek-r1-generation-contract)
+for request fields, upgrade rules and streaming behavior.
+
+DeepSeek uses a raw byte codec over the checked-in line-based vocabulary.
+Encoding preserves whitespace and the entire prompt; completion adds an initial
+BOS only when absent, and chat encodes the configured template exactly once.
+Padding logits beyond the decodable vocabulary are excluded from host sampling.
+The vocabulary has no Hugging Face merge ranks, so the codec's deterministic
+longest-score segmentation does not claim Hugging Face tokenizer equivalence.
+
+Serving usage counts the first prediction and EOS/stop tokens. The retained CLI
+`GenerationResult::generatedTokens` instead counts decode calls, excluding the
+first prediction. CLI timings measure prefill/decode execution alone; serving
+timings include host selection. The CLI's budget, stdout/JSONL, repeated-token
+penalties and zero-means-random seed convention remain unchanged.
+
+### Generation-policy consolidation inventory
+
+| Code | Disposition and callers | Concrete consolidation/removal condition |
+| --- | --- | --- |
+| DeepSeek resident callback `runGeneration` call | Removed; completion/chat now share the LLMSession controller overload | Complete in this change |
+| Resident `toUsage`, `toTimings`, `toFinishReason` and hand-built done summary | Removed; no remaining caller | Complete in this change |
+| Resident extra prompt tokenization and adapter-owned sampler | Removed; raw prompt encoded once by controller, sampler created in LLMSession overload | Complete in this change |
+| Budgets, raw string stops, UTF-8 repair, usage, history, seed handling | Delegated to `ServingGeneration.cpp`; no adapter loop | Future serving features belong in shared controller/contracts |
+| ABI FINAL construction in `ServerModelPluginAdapters.h` | Retained for all resident plugins, streaming and non-streaming | Required transport result boundary; must not be removed as a duplicate summary |
+| Callback `runGeneration` overload in `TextGeneration.{h,cpp}` | Retained exported compatibility API; no production in-tree caller after migration; `TextGenerationTest.cpp` exercises it | Under the compatibility disposition of Issue #1021, remove only after downstream caller audit, announced deprecation and equivalent compatibility coverage; do not add serving features here |
+| Bool `runGeneration` overload | Retained for `DeepSeekR1Runner`, `Qwen3VLMoeRunner`, `Qwen3Runner` (present at this baseline), `runInteractiveSession`, and legacy golden tests | Long-term CLI contract; internally consolidate only with equivalent budget/EOS/sampling/stdout/JSONL/execution-option and statistics regressions |
+| Independent `examples/BuddyDeepSeekR1/buddy-deepseek-r1-cli.cpp::runGeneration` | Retained independent example CLI | Same CLI compatibility condition; no server dependency |
+| Llama TT/Qwen3-VL adapter loops | Retained for their own legacy resident contracts; not silently activated by this change | Their separately tracked migrations in Issues #1022/#1023 must advertise capabilities and supply adapter/HTTP regression evidence before removing their loops |
+| Legacy JSON parser and legacy chat SSE branch | Retained for plugins without serving capability, including old V1 binaries | Remove only when support for those plugins/contracts is deprecated and their migrations have landed; frozen V1 and existing server tests protect this path |
+
+Cleanup remains tied to [Issue #1021](https://github.com/buddy-compiler/buddy-mlir/issues/1021),
+[Llama TT #1022](https://github.com/buddy-compiler/buddy-mlir/issues/1022), and
+[Qwen3-VL #1023](https://github.com/buddy-compiler/buddy-mlir/issues/1023).
+No duplicate serving policy remains in the migrated DeepSeek route.
+
+### Reference-code provenance
+
+The raw codec was extracted from [PR #994](https://github.com/buddy-compiler/buddy-mlir/pull/994),
+head `bcf2349b3e2ad662a524dd2b1f5b9d28cc1cde42`, files
+`models/deepseek_r1/DeepSeekR1RawCodec.cpp` and
+`models/deepseek_r1/include/buddy/runtime/models/DeepSeekR1RawCodec.h`.
+Its deterministic segmentation and raw byte mapping are retained. Adaptation
+removes that branch's unavailable detokenize DTO/API and `withPieces` /
+`parseSpecial` request fields; current tokenization supports `addSpecial` and
+`countOnly`, with special-token parsing enabled. No old resident ABI v2 design
+was transplanted: this implementation extends the current unified V1 C ABI.
+The resident integration was compared with that PR, while retaining the current
+production ModelSession factory and the existing compile-time execution seam.
 
 ---
 

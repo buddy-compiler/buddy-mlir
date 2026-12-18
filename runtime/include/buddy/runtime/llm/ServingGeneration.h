@@ -59,6 +59,9 @@ struct ServingTokenSource {
   std::function<bool(int)> validToken;
 };
 
+/// Validate serving sampling scalars and stops without model execution.
+void validateServingSampling(const SamplingParams &sampling);
+
 /// Generate with the serving token budget, stopping, seed, and usage contract.
 /// The adapter merges model/template stop IDs into sampling.stopTokenIds.
 /// Sampling scalars, stop strings, static codec configuration, and required
