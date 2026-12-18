@@ -22,11 +22,13 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -34,6 +36,7 @@
 #include "Dialect/IME/IMEDialect.h"
 #include "Dialect/IME/IMEOps.h"
 #include "llvm/ADT/STLExtras.h"
+#include <numeric>
 
 using namespace mlir;
 using namespace buddy::ime;
@@ -164,17 +167,194 @@ static Value checkGemvStrides(PatternRewriter &rewriter, Location loc,
   return memref::CastOp::create(rewriter, loc, checked, value);
 }
 
+static Value fp16Scale(OpBuilder &builder, Location loc, Value shift) {
+  Value bias = arith::ConstantIntOp::create(builder, loc, 15, 16);
+  Value shiftAmount = arith::ConstantIntOp::create(builder, loc, 10, 16);
+  Value exponent = arith::AddIOp::create(builder, loc, bias, shift);
+  Value bits = arith::ShLIOp::create(builder, loc, exponent, shiftAmount);
+  return arith::BitcastOp::create(builder, loc, builder.getF16Type(), bits);
+}
+
+static Value fp32InverseScale(OpBuilder &builder, Location loc, Value shift) {
+  Value wideShift =
+      arith::ExtUIOp::create(builder, loc, builder.getI32Type(), shift);
+  Value bias = arith::ConstantIntOp::create(builder, loc, 127, 32);
+  Value shiftAmount = arith::ConstantIntOp::create(builder, loc, 23, 32);
+  Value exponent = arith::SubIOp::create(builder, loc, bias, wideShift);
+  Value bits = arith::ShLIOp::create(builder, loc, exponent, shiftAmount);
+  return arith::BitcastOp::create(builder, loc, builder.getF32Type(), bits);
+}
+
+// Normalize one freshly packed panel. The returned inverse scale is zero if
+// an exact FP16 scaling is impossible, in which case the panel is untouched.
+static Value normalizeFP16Panel(OpBuilder &builder, Location loc, Value panel,
+                                Value start, int64_t elements) {
+  // At VLEN 1024, up to four RVV registers let us scan and scale 256 halves
+  // per iteration. All packed panels are an integral number of registers.
+  int64_t lanes = std::gcd(elements, int64_t{256});
+  auto halves = VectorType::get({lanes}, builder.getF16Type());
+  auto bits = VectorType::get({lanes}, builder.getI16Type());
+  auto i16 = [&](int64_t value) {
+    return arith::ConstantIntOp::create(builder, loc, value, 16).getResult();
+  };
+  auto splat = [&](int64_t value) {
+    return arith::ConstantOp::create(
+               builder, loc, bits,
+               DenseElementsAttr::get(bits, builder.getI16IntegerAttr(value)))
+        .getResult();
+  };
+  Value zeroBits = splat(0), minLimit = splat(0x03ff), signMask = splat(0x7fff),
+        one = splat(1);
+  Value end = arith::AddIOp::create(
+      builder, loc, start,
+      arith::ConstantIndexOp::create(builder, loc, elements));
+  Value step = arith::ConstantIndexOp::create(builder, loc, lanes);
+  auto scan = scf::ForOp::create(
+      builder, loc, start, end, step, ValueRange{minLimit, zeroBits},
+      [&](OpBuilder &b, Location loc, Value i, ValueRange range) {
+        Value input = vector::LoadOp::create(b, loc, halves, panel, i);
+        Value raw = arith::BitcastOp::create(b, loc, bits, input);
+        Value magnitude = arith::AndIOp::create(b, loc, raw, signMask);
+        // Subtracting one makes zero wrap above every nonzero magnitude.
+        Value minCandidate = arith::SubIOp::create(b, loc, magnitude, one);
+        Value low = arith::MinUIOp::create(b, loc, range[0], minCandidate);
+        Value high = arith::MaxUIOp::create(b, loc, range[1], magnitude);
+        scf::YieldOp::create(b, loc, ValueRange{low, high});
+      });
+  Value low = vector::ReductionOp::create(
+      builder, loc, vector::CombiningKind::MINUI, scan.getResult(0));
+  low = arith::AddIOp::create(builder, loc, low, i16(1));
+  Value high = vector::ReductionOp::create(
+      builder, loc, vector::CombiningKind::MAXUI, scan.getResult(1));
+  // The minimum is in [1, 0x0400]. The leading zeros in 0x0400 are five.
+  Value zeros = math::CountLeadingZerosOp::create(builder, loc, low);
+  Value shift = arith::SubIOp::create(builder, loc, zeros, i16(5));
+  Value exponent = arith::ShRUIOp::create(builder, loc, high, i16(10));
+  exponent = arith::AddIOp::create(builder, loc, exponent, shift);
+  Value safe = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::ult,
+                                     exponent, i16(31));
+  Value needScale = arith::CmpIOp::create(
+      builder, loc, arith::CmpIPredicate::ne, shift, i16(0));
+  Value scalePanel = arith::AndIOp::create(builder, loc, safe, needScale);
+  Value inverse = fp32InverseScale(builder, loc, shift);
+  Value factor = fp16Scale(builder, loc, shift);
+  scf::IfOp::create(builder, loc, scalePanel, [&](OpBuilder &b, Location loc) {
+    // The exponent check proves the products are representable exactly in
+    // FP16. RVV multiplication supports these FP16 subnormal inputs.
+    Value scale = vector::BroadcastOp::create(b, loc, halves, factor);
+    scf::ForOp::create(b, loc, start, end, step, ValueRange{},
+                       [&](OpBuilder &b, Location loc, Value i, ValueRange) {
+                         Value tile =
+                             vector::LoadOp::create(b, loc, halves, panel, i);
+                         Value scaled =
+                             arith::MulFOp::create(b, loc, tile, scale);
+                         vector::StoreOp::create(b, loc, scaled, panel, i);
+                         scf::YieldOp::create(b, loc);
+                       });
+    scf::YieldOp::create(b, loc);
+  });
+  Value zero = arith::ConstantFloatOp::create(
+      builder, loc, builder.getF32Type(), APFloat(0.f));
+  return arith::SelectOp::create(builder, loc, safe, inverse, zero);
+}
+
+// Widen before multiplying. The zero inverse sentinel denotes an unmodified
+// panel. Reconstruct any other panel exactly in FP32 from its packed copy.
+static void emitWidenedGemmTile(OpBuilder &builder, Location loc, Value c,
+                                Value a, Value b, Value row, Value column,
+                                Value aScale, Value bScale, Value boundK) {
+  auto index = [&](int64_t value) {
+    return arith::ConstantIndexOp::create(builder, loc, value).getResult();
+  };
+  auto f32 = builder.getF32Type();
+  auto halfVector = VectorType::get({32}, builder.getF16Type());
+  auto floatVector = VectorType::get({32}, f32);
+  auto indicesType = VectorType::get({32}, builder.getI32Type());
+  SmallVector<int32_t> offsets;
+  for (int32_t i = 0; i < 32; ++i)
+    offsets.push_back(i * 8);
+  Value offsetsVec = arith::ConstantOp::create(
+      builder, loc, indicesType,
+      DenseIntElementsAttr::get(indicesType, offsets));
+  auto maskType = VectorType::get({32}, builder.getI1Type());
+  Value mask = arith::ConstantOp::create(
+      builder, loc, maskType,
+      DenseElementsAttr::get(maskType, builder.getBoolAttr(true)));
+  Value pad = arith::ConstantOp::create(builder, loc, halfVector,
+                                        builder.getZeroAttr(halfVector));
+  Value zeroF = arith::ConstantFloatOp::create(builder, loc, f32, APFloat(0.f));
+  Value oneF = arith::ConstantFloatOp::create(builder, loc, f32, APFloat(1.f));
+  auto scaleOrOne = [&](Value scale) -> Value {
+    Value noScale = arith::CmpFOp::create(
+        builder, loc, arith::CmpFPredicate::OEQ, scale, zeroF);
+    return arith::SelectOp::create(builder, loc, noScale, oneF, scale);
+  };
+  // Both inverses are powers of two. Applying their product to the widened
+  // B operand is exact in FP32 and lets the eight rows share the work.
+  Value inverse = arith::MulFOp::create(builder, loc, scaleOrOne(aScale),
+                                        scaleOrOne(bScale));
+  Value scaleB =
+      vector::BroadcastOp::create(builder, loc, floatVector, inverse);
+  Value zero = index(0), one = index(1), eight = index(8);
+  Value aBase = arith::MulIOp::create(builder, loc, row, boundK);
+  Value stepA = index(64), stepB = index(256);
+  SmallVector<Value, 8> initial, outputRows, aRowOffsets;
+  for (int64_t r = 0; r < 8; ++r) {
+    Value outputRow = arith::AddIOp::create(builder, loc, row, index(r));
+    outputRows.push_back(outputRow);
+    aRowOffsets.push_back(index(r * 8));
+    Value cTile = vector::LoadOp::create(builder, loc, halfVector, c,
+                                         ValueRange{outputRow, column});
+    initial.push_back(arith::ExtFOp::create(builder, loc, floatVector, cTile,
+                                            arith::FastMathFlagsAttr{}));
+  }
+  auto reduction = scf::ForOp::create(
+      builder, loc, zero, boundK, one, initial,
+      [&](OpBuilder &bld, Location loc, Value k, ValueRange acc) {
+        Value block = arith::DivUIOp::create(bld, loc, k, eight);
+        Value inner = arith::RemUIOp::create(bld, loc, k, eight);
+        Value bIndex = arith::MulIOp::create(bld, loc, block, stepB);
+        bIndex = arith::AddIOp::create(bld, loc, bIndex, inner);
+        Value bVal = vector::GatherOp::create(
+            bld, loc, halfVector, b, ValueRange{bIndex}, offsetsVec, mask, pad);
+        bVal = arith::ExtFOp::create(bld, loc, floatVector, bVal,
+                                     arith::FastMathFlagsAttr{});
+        bVal = arith::MulFOp::create(bld, loc, bVal, scaleB);
+        Value aStep = arith::MulIOp::create(bld, loc, block, stepA);
+        aStep = arith::AddIOp::create(bld, loc, aStep, aBase);
+        aStep = arith::AddIOp::create(bld, loc, aStep, inner);
+        SmallVector<Value, 8> updated;
+        for (int64_t r = 0; r < 8; ++r) {
+          Value aIndex = arith::AddIOp::create(bld, loc, aStep, aRowOffsets[r]);
+          Value aVal = memref::LoadOp::create(bld, loc, a, aIndex);
+          aVal = arith::ExtFOp::create(bld, loc, f32, aVal,
+                                       arith::FastMathFlagsAttr{});
+          aVal = vector::BroadcastOp::create(bld, loc, floatVector, aVal);
+          updated.push_back(
+              vector::FMAOp::create(bld, loc, aVal, bVal, acc[r]));
+        }
+        scf::YieldOp::create(bld, loc, updated);
+      });
+  for (auto [outRow, acc] : llvm::zip(outputRows, reduction.getResults())) {
+    Value result = arith::TruncFOp::create(builder, loc, halfVector, acc);
+    vector::StoreOp::create(builder, loc, result, c,
+                            ValueRange{outRow, column});
+  }
+}
+
 class MatmulToIMELowering : public OpRewritePattern<linalg::MatmulOp> {
 public:
   MatmulToIMELowering(MLIRContext *context, bool k3, StringRef shapes = "",
                       int64_t packedWidth = 0, bool parallelTiles = false,
                       bool verifyFP16 = false, bool a100 = false,
                       bool fastGemv = false, bool fastGemm = false,
-                      int64_t gemmPanelWidth = 32)
+                      int64_t gemmPanelWidth = 32,
+                      bool preserveSubnormals = false)
       : OpRewritePattern(context), k3(k3), shapes(shapes.str()),
         packedWidth(packedWidth), parallelTiles(parallelTiles),
         verifyFP16(verifyFP16), a100(a100), fastGemv(fastGemv),
-        fastGemm(fastGemm), gemmPanelWidth(gemmPanelWidth) {}
+        fastGemm(fastGemm), gemmPanelWidth(gemmPanelWidth),
+        preserveSubnormals(preserveSubnormals) {}
 
   LogicalResult matchAndRewrite(linalg::MatmulOp matmulOp,
                                 PatternRewriter &rewriter) const override {
@@ -285,6 +465,17 @@ public:
                          a100, matmulOp->getParentOfType<func::FuncOp>());
 
     if (fastGemm) {
+      // Set by model export for a verified immutable FP16 RHS. A value of -1
+      // requests widening RVV. Other exponents describe exact powers of two.
+      ArrayRef<int8_t> bExponents;
+      if (preserveSubnormals) {
+        auto attr = matmulOp->getAttrOfType<DenseI8ArrayAttr>(
+            "ime.prefill_b_exponents");
+        if (attr && attr.size() == N / gemmPanelWidth &&
+            llvm::all_of(attr.asArrayRef(),
+                         [](int8_t exp) { return exp >= -1 && exp <= 10; }))
+          bExponents = attr.asArrayRef();
+      }
       auto index = [&](int64_t value) -> Value {
         return arith::ConstantIndexOp::create(rewriter, loc, value);
       };
@@ -292,6 +483,10 @@ public:
       Value boundM = index(M), boundK = index(K), boundN = index(N);
       Value packedA = memref::AllocOp::create(
           rewriter, loc, MemRefType::get({M * K}, AElemType));
+      Value aScales;
+      if (preserveSubnormals)
+        aScales = memref::AllocOp::create(
+            rewriter, loc, MemRefType::get({M / 8}, rewriter.getF32Type()));
       auto packRows =
           scf::ParallelOp::create(rewriter, loc, ValueRange{zero},
                                   ValueRange{boundM}, ValueRange{eight});
@@ -314,8 +509,39 @@ public:
                                  A, ValueRange{sourceRow, kb});
       vector::StoreOp::create(rewriter, loc, vector, packedA,
                               ValueRange{offset});
+      if (preserveSubnormals) {
+        rewriter.setInsertionPointAfter(packK);
+        Value scale =
+            normalizeFP16Panel(rewriter, loc, packedA, rowBase, 8 * K);
+        Value panel = arith::DivUIOp::create(rewriter, loc, row, eight);
+        memref::StoreOp::create(rewriter, loc, scale, aScales, panel);
+      }
       rewriter.setInsertionPointAfter(packRows);
 
+      Value bExponentTable;
+      if (!bExponents.empty() && !llvm::all_of(bExponents, [&](int8_t e) {
+            return e == bExponents.front();
+          })) {
+        auto module = matmulOp->getParentOfType<ModuleOp>();
+        SymbolTable symbols(module);
+        auto tableType =
+            MemRefType::get({N / gemmPanelWidth}, rewriter.getI8Type());
+        memref::GlobalOp global;
+        {
+          OpBuilder::InsertionGuard guard(rewriter);
+          rewriter.setInsertionPointToStart(module.getBody());
+          auto tensorType = RankedTensorType::get(tableType.getShape(),
+                                                  tableType.getElementType());
+          global = memref::GlobalOp::create(
+              rewriter, loc, "__buddy_ime_b_exponents",
+              rewriter.getStringAttr("private"), tableType,
+              DenseIntElementsAttr::get(tensorType, bExponents),
+              /*constant=*/true, /*alignment=*/nullptr);
+          symbols.insert(global);
+        }
+        bExponentTable = memref::GetGlobalOp::create(rewriter, loc, tableType,
+                                                     global.getSymName());
+      }
       auto columns = scf::ParallelOp::create(rewriter, loc, ValueRange{zero},
                                              ValueRange{boundN},
                                              ValueRange{index(gemmPanelWidth)});
@@ -323,16 +549,107 @@ public:
       Value column = columns.getInductionVars()[0];
       Value packedB = memref::AllocOp::create(
           rewriter, loc, MemRefType::get({K * gemmPanelWidth}, BElemType));
-      PackBF16Op::create(rewriter, loc, packedB, B, column,
-                         rewriter.getI64IntegerAttr(K));
+      auto pack = [&](OpBuilder &b, Value factor = {}) {
+        PackBF16Op::create(b, loc, packedB, B, column, b.getI64IntegerAttr(K),
+                           factor);
+      };
+      Value bScale;
+      if (bExponents.empty()) {
+        pack(rewriter);
+        if (preserveSubnormals)
+          bScale = normalizeFP16Panel(rewriter, loc, packedB, zero,
+                                      K * gemmPanelWidth);
+      } else {
+        Value exponent;
+        if (bExponentTable) {
+          Value panel = arith::DivUIOp::create(rewriter, loc, column,
+                                               index(gemmPanelWidth));
+          exponent =
+              memref::LoadOp::create(rewriter, loc, bExponentTable, panel);
+        } else {
+          exponent = arith::ConstantIntOp::create(rewriter, loc,
+                                                  bExponents.front(), 8);
+        }
+        Value exponentZero = arith::ConstantIntOp::create(rewriter, loc, 0, 8);
+        Value shift = arith::ExtUIOp::create(rewriter, loc,
+                                             rewriter.getI16Type(), exponent);
+        auto needsShift = [](int8_t e) { return e > 0; };
+        if (llvm::all_of(bExponents, needsShift)) {
+          pack(rewriter, fp16Scale(rewriter, loc, shift));
+        } else if (llvm::any_of(bExponents, needsShift)) {
+          Value positive = arith::CmpIOp::create(
+              rewriter, loc, arith::CmpIPredicate::sgt, exponent, exponentZero);
+          scf::IfOp::create(
+              rewriter, loc, positive,
+              [&](OpBuilder &b, Location loc) {
+                pack(b, fp16Scale(b, loc, shift));
+                scf::YieldOp::create(b, loc);
+              },
+              [&](OpBuilder &b, Location loc) {
+                pack(b);
+                scf::YieldOp::create(b, loc);
+              });
+        } else {
+          pack(rewriter);
+        }
+        bScale = fp32InverseScale(rewriter, loc, shift);
+        if (llvm::any_of(bExponents, [](int8_t e) { return e < 0; })) {
+          Value safe = arith::CmpIOp::create(
+              rewriter, loc, arith::CmpIPredicate::sge, exponent, exponentZero);
+          Value unset = arith::ConstantFloatOp::create(
+              rewriter, loc, rewriter.getF32Type(), APFloat(0.f));
+          bScale = arith::SelectOp::create(rewriter, loc, safe, bScale, unset);
+        }
+      }
       auto rows = scf::ForOp::create(rewriter, loc, zero, boundM, eight);
       rewriter.setInsertionPointToStart(rows.getBody());
-      GemmF16Op::create(
-          rewriter, loc, C, packedA, packedB, rows.getInductionVar(), column,
-          rewriter.getI64IntegerAttr(K), rewriter.getI64IntegerAttr(N));
+      Value outputRow = rows.getInductionVar();
+      auto emitGemm = [&](OpBuilder &b, Value inverse = {}) {
+        GemmF16Op::create(b, loc, C, packedA, packedB, outputRow, column,
+                          b.getI64IntegerAttr(K), b.getI64IntegerAttr(N),
+                          inverse);
+      };
+      if (preserveSubnormals) {
+        Value panel = arith::DivUIOp::create(rewriter, loc, outputRow, eight);
+        Value aScale = memref::LoadOp::create(rewriter, loc, aScales, panel);
+        Value inverse = arith::MulFOp::create(rewriter, loc, aScale, bScale);
+        auto f32 = rewriter.getF32Type();
+        Value zeroF =
+            arith::ConstantFloatOp::create(rewriter, loc, f32, APFloat(0.f));
+        Value oneF =
+            arith::ConstantFloatOp::create(rewriter, loc, f32, APFloat(1.f));
+        Value unsafe = arith::CmpFOp::create(
+            rewriter, loc, arith::CmpFPredicate::OEQ, inverse, zeroF);
+        scf::IfOp::create(
+            rewriter, loc, unsafe,
+            [&](OpBuilder &b, Location loc) {
+              emitWidenedGemmTile(b, loc, C, packedA, packedB, outputRow,
+                                  column, aScale, bScale, boundK);
+              scf::YieldOp::create(b, loc);
+            },
+            [&](OpBuilder &b, Location loc) {
+              Value neutral = arith::CmpFOp::create(
+                  b, loc, arith::CmpFPredicate::OEQ, inverse, oneF);
+              scf::IfOp::create(
+                  b, loc, neutral,
+                  [&](OpBuilder &b, Location loc) {
+                    emitGemm(b);
+                    scf::YieldOp::create(b, loc);
+                  },
+                  [&](OpBuilder &b, Location loc) {
+                    emitGemm(b, inverse);
+                    scf::YieldOp::create(b, loc);
+                  });
+              scf::YieldOp::create(b, loc);
+            });
+      } else {
+        emitGemm(rewriter);
+      }
       rewriter.setInsertionPointAfter(rows);
       memref::DeallocOp::create(rewriter, loc, packedB);
       rewriter.setInsertionPointAfter(columns);
+      if (preserveSubnormals)
+        memref::DeallocOp::create(rewriter, loc, aScales);
       memref::DeallocOp::create(rewriter, loc, packedA);
       rewriter.eraseOp(matmulOp);
       return success();
@@ -629,6 +946,7 @@ private:
   bool fastGemv;
   bool fastGemm;
   int64_t gemmPanelWidth;
+  bool preserveSubnormals;
 };
 
 class GenericMatmulToIMELowering : public OpRewritePattern<linalg::GenericOp> {
@@ -1581,9 +1899,15 @@ public:
           "Use packed Prefill panels and register-resident 8x32 GEMM"),
       llvm::cl::init(false)};
 
+  Option<bool> a100GemmPreserveSubnormals{
+      *this, "a100-gemm-preserve-subnormals",
+      llvm::cl::desc("Preserve FP16 subnormal inputs of packed A100 GEMM"),
+      llvm::cl::init(false)};
+
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<IMEDialect>();
     registry.insert<linalg::LinalgDialect>();
+    registry.insert<math::MathDialect>();
     registry.insert<scf::SCFDialect>();
     registry.insert<arith::ArithDialect>();
     registry.insert<memref::MemRefDialect>();
@@ -1620,9 +1944,13 @@ void LowerLinalgToIMEPass::runOnOperation() {
         "A100 FP16 kernels require target=k3 and compatible kernel options");
     return signalPassFailure();
   }
-  patterns.add<MatmulToIMELowering>(context, k3, matmulShapes, packedVectorSize,
-                                    parallelTiles, verifyFP16, a100FP16,
-                                    a100Gemv, a100Gemm, gemmPanelWidth);
+  if (a100GemmPreserveSubnormals && !a100Gemm) {
+    module.emitError("a100-gemm-preserve-subnormals requires a100-gemm");
+    return signalPassFailure();
+  }
+  patterns.add<MatmulToIMELowering>(
+      context, k3, matmulShapes, packedVectorSize, parallelTiles, verifyFP16,
+      a100FP16, a100Gemv, a100Gemm, gemmPanelWidth, a100GemmPreserveSubnormals);
   // Selected packed matmuls must not redirect attention or generic operations.
   if (matmulShapes.empty() && packedVectorSize == 0 && !a100FP16) {
     patterns
