@@ -1,0 +1,16 @@
+{
+  "model_family": "colbertv2",
+  "model_id": "colbertv2_f16",
+  "hf_model_path": "colbert-ir/colbertv2.0",
+  "variant": "f16",
+  "params_size": 108989952,
+  "query_maxlen": 32,
+  "doc_maxlen": 180,
+  "dim": 128,
+  "num_hidden_layers": 12,
+  "num_attention_heads": 12,
+  "hidden_size": 768,
+  "vocab_size": 30522,
+  "num_threads": 8,
+  "ime": false
+}
