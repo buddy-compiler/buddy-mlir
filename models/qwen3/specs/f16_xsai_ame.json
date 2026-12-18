@@ -1,0 +1,11 @@
+{
+  "hf_model_path": "Qwen/Qwen3-0.6B",
+  "model_family": "qwen3",
+  "variant": "f16",
+  "max_token_len": 128,
+  "num_threads": 1,
+  "prefill_xsai_ame": true,
+  "weights_override": {
+    "total": 596049984
+  }
+}
