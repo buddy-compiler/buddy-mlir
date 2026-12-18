@@ -86,6 +86,32 @@ struct ModelStatus {
 /// Serving seed policy, independent of the legacy SamplerConfig seed sentinel.
 enum class SamplingSeedPolicy { Random, Fixed };
 
+/// Chosen by the loaded plugin, never by a client JSON switch.
+enum class GenerationContract : uint32_t { Legacy = 0, Serving = 1 };
+
+/// Explicit request presence, including values equal to defaults.
+enum GenerationOption : uint64_t {
+  GenerationBudget = 1ull << 0,
+  GenerationTemperature = 1ull << 1,
+  GenerationTopK = 1ull << 2,
+  GenerationTopP = 1ull << 3,
+  GenerationMinP = 1ull << 4,
+  GenerationRepeatPenalty = 1ull << 5,
+  GenerationRepeatLastN = 1ull << 6,
+  GenerationSeed = 1ull << 7,
+  GenerationStop = 1ull << 8,
+  GenerationStopTokenIds = 1ull << 9,
+};
+constexpr uint64_t HostGenerationOptions = (1ull << 10) - 1;
+
+/// A snapshot of the currently loaded artifact. Empty after failed load.
+struct GenerationCapabilities {
+  GenerationContract contract = GenerationContract::Legacy;
+  uint64_t options = 0;
+  bool chat = false;
+  bool images = false;
+};
+
 /// Request-time sampling and stopping configuration.
 struct SamplingParams {
   /// Maximum total token count, including prompt tokens. A value of 0 means no
@@ -111,13 +137,16 @@ struct SamplingParams {
   SamplingSeedPolicy seedPolicy = SamplingSeedPolicy::Random;
   /// Used only when seedPolicy is Fixed.
   uint32_t fixedSeed = 0;
+
+  /// Transport metadata is appended to preserve existing aggregate field order.
+  GenerationContract contract = GenerationContract::Legacy;
+  uint64_t requestedOptions = 0;
 };
 /// One image supplied with a multimodal request.
 ///
 /// The current Qwen3-VL server path accepts one local file URI/path. `bytes`
 /// is reserved for a future in-memory transport and is intentionally optional.
-/// A resident plugin and buddy-server must be rebuilt together if this DTO is
-/// changed because the resident plugin boundary uses the C++ runtime ABI.
+/// The server plugin boundary transports this DTO through ServerModelABI.h.
 struct ImageInput {
   std::string uri;
   std::string mimeType;

@@ -137,6 +137,10 @@ GenerationResult runGeneration(const std::string &prompt, LLMSession &session,
 /// Run a single generation pass and deliver newly decoded text through
 /// @p callback. Unlike the legacy overload above, this does not write to
 /// stdout; callers own transport formatting such as SSE chunks.
+/// Retained as an exported compatibility API after the DeepSeek resident
+/// migration. New serving code uses runServingGeneration. Removal requires
+/// downstream deprecation review; see docs/Runtime.md for callers
+/// and consolidation conditions.
 GenerationResult runGeneration(const std::string &prompt, LLMSession &session,
                                const std::string &vocabPath, int maxNewTokens,
                                const std::vector<long long> &stopTokenIds,

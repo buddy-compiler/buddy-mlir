@@ -18,6 +18,7 @@
 #define BUDDY_TOOLS_BUDDY_SERVER_SERVERMODELPLUGINHANDLE_H
 
 #include "buddy/runtime/core/ServerModelABI.h"
+#include "buddy/runtime/core/ServingTypes.h"
 
 #include <condition_variable>
 #include <cstdint>
@@ -61,6 +62,7 @@ public:
   void create(const std::string &modelName);
   void load(const BuddyServerLoadArgsV1 &args);
   ServerModelStatus status() const;
+  buddy::runtime::GenerationCapabilities generationCapabilities() const;
   void invoke(const BuddyServerCallV1 &call, BuddyServerEmitFnV1 emit,
               void *userData);
 

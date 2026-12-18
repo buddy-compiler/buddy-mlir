@@ -17,6 +17,7 @@
 #ifndef BUDDY_RUNTIME_CORE_SERVERMODELABI_H
 #define BUDDY_RUNTIME_CORE_SERVERMODELABI_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -189,6 +190,42 @@ typedef struct BuddyServerTranscriptionRequestV1 {
   int32_t maxTokens;
 } BuddyServerTranscriptionRequestV1;
 
+// Optional generation extension. Append-only: never enlarge SamplingV1 or
+// any member of the request union, which would move existing fields.
+#define BUDDY_SERVER_GENERATION_LEGACY 0u
+#define BUDDY_SERVER_GENERATION_SERVING 1u
+
+// Bit assignments shared with SamplingParams::requestedOptions.
+typedef enum BuddyServerGenerationOptionV1 {
+  BUDDY_SERVER_GENERATION_BUDGET = 1ull << 0,
+  BUDDY_SERVER_GENERATION_TEMPERATURE = 1ull << 1,
+  BUDDY_SERVER_GENERATION_TOP_K = 1ull << 2,
+  BUDDY_SERVER_GENERATION_TOP_P = 1ull << 3,
+  BUDDY_SERVER_GENERATION_MIN_P = 1ull << 4,
+  BUDDY_SERVER_GENERATION_REPEAT_PENALTY = 1ull << 5,
+  BUDDY_SERVER_GENERATION_REPEAT_LAST_N = 1ull << 6,
+  BUDDY_SERVER_GENERATION_SEED = 1ull << 7,
+  BUDDY_SERVER_GENERATION_STOP = 1ull << 8,
+  BUDDY_SERVER_GENERATION_STOP_TOKEN_IDS = 1ull << 9
+} BuddyServerGenerationOptionV1;
+
+typedef struct BuddyServerGenerationV1 {
+  uint32_t structSize;
+  uint32_t contract;
+  uint64_t requestedOptions;
+  int32_t maxNewTokens;
+  uint32_t seedPolicy; // 0 = random, 1 = fixed (including zero)
+  uint32_t fixedSeed;
+} BuddyServerGenerationV1;
+
+typedef struct BuddyServerGenerationCapabilitiesV1 {
+  uint32_t structSize;
+  uint32_t contract;
+  uint64_t options;
+  uint32_t chat;
+  uint32_t images;
+} BuddyServerGenerationCapabilitiesV1;
+
 typedef struct BuddyServerRequestV1 {
   uint32_t structSize;
   uint32_t operation;
@@ -201,7 +238,11 @@ typedef struct BuddyServerRequestV1 {
     BuddyServerMaskedLMRequestV1 maskedLM;
     BuddyServerTranscriptionRequestV1 transcription;
   };
+  BuddyServerGenerationV1 generation;
 } BuddyServerRequestV1;
+
+#define BUDDY_SERVER_REQUEST_V1_BASE_SIZE                                      \
+  offsetof(BuddyServerRequestV1, generation)
 
 typedef uint32_t (*BuddyServerCancellationFnV1)(void *userData);
 
@@ -361,7 +402,14 @@ struct BuddyServerModelOpsV1 {
   BuddyServerGetStatusFnV1 getStatus;
   BuddyServerInvokeFnV1 invoke;
   BuddyServerDestroyFnV1 destroy;
+  // Optional, size-gated extension. Query each loaded artifact; do not cache
+  // across load attempts. Missing query selects the legacy request contract.
+  BuddyServerStatusCodeV1 (*getGenerationCapabilities)(
+      void *, BuddyServerGenerationCapabilitiesV1 *, BuddyServerErrorV1 *);
 };
+
+#define BUDDY_SERVER_MODEL_OPS_V1_BASE_SIZE                                    \
+  offsetof(BuddyServerModelOpsV1, getGenerationCapabilities)
 
 typedef struct BuddyServerModelDescriptorV1 {
   uint32_t structSize;

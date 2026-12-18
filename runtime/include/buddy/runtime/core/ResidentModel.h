@@ -53,6 +53,9 @@ public:
   /// Return the current load/runtime status.
   virtual ModelStatus status() const = 0;
 
+  /// Query the loaded artifact; legacy adapters keep their existing contract.
+  virtual GenerationCapabilities generationCapabilities() const { return {}; }
+
   /// Convenience predicate for /health.
   virtual bool isLoaded() const {
     return status().state == ModelLoadState::Ready;

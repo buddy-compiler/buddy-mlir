@@ -27,6 +27,7 @@ _add_test_executable(buddy-legacy-generation-test
 _add_test_executable(buddy-deepseek-resident-model-test
   DeepSeekR1ResidentModelTest.cpp
   ${BUDDY_SOURCE_DIR}/models/deepseek_r1/DeepSeekR1ResidentModel.cpp
+  ${BUDDY_SOURCE_DIR}/models/deepseek_r1/DeepSeekR1RawCodec.cpp
   LINK_LIBS
     buddy_runtime_llm
     LLVMSupport

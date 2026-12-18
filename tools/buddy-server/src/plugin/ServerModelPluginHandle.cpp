@@ -128,7 +128,7 @@ ServerModelPluginHandle::ServerModelPluginHandle(const std::string &path)
     close();
     throwPluginError(path, "server model descriptor has null operations");
   }
-  if (descriptor->ops->structSize < sizeof(BuddyServerModelOpsV1)) {
+  if (descriptor->ops->structSize < BUDDY_SERVER_MODEL_OPS_V1_BASE_SIZE) {
     close();
     throwPluginError(path, "server model operations structSize is too small");
   }
@@ -184,6 +184,11 @@ void ServerModelPluginHandle::create(const std::string &modelName) {
 }
 
 void ServerModelPluginHandle::load(const BuddyServerLoadArgsV1 &args) {
+  acquireCall();
+  struct CallGuard {
+    const ServerModelPluginHandle *owner;
+    ~CallGuard() { owner->releaseCall(); }
+  } guard{this};
   if (!model)
     throw std::logic_error("buddy-server: server model was not created");
   BuddyServerErrorV1 error{};
@@ -215,6 +220,29 @@ ServerModelStatus ServerModelPluginHandle::status() const {
   result.message = copyView(abiStatus.message);
   result.contextLength = abiStatus.contextLength;
   return result;
+}
+
+buddy::runtime::GenerationCapabilities
+ServerModelPluginHandle::generationCapabilities() const {
+  acquireCall();
+  struct CallGuard {
+    const ServerModelPluginHandle *owner;
+    ~CallGuard() { owner->releaseCall(); }
+  } guard{this};
+  if (!model)
+    throw std::logic_error("buddy-server: server model was not created");
+  if (descriptor->ops->structSize < sizeof(BuddyServerModelOpsV1) ||
+      !descriptor->ops->getGenerationCapabilities)
+    return {};
+  BuddyServerGenerationCapabilitiesV1 caps{};
+  caps.structSize = sizeof(caps);
+  BuddyServerErrorV1 error{};
+  checkError(error,
+             descriptor->ops->getGenerationCapabilities(model, &caps, &error));
+  if (caps.contract > BUDDY_SERVER_GENERATION_SERVING)
+    throw std::runtime_error("unsupported plugin generation contract");
+  return {static_cast<buddy::runtime::GenerationContract>(caps.contract),
+          caps.options, caps.chat != 0, caps.images != 0};
 }
 
 void ServerModelPluginHandle::invoke(const BuddyServerCallV1 &call,

@@ -307,6 +307,27 @@ template <typename Factory> class ResidentServerModelAdapter {
     }
   }
 
+  static BuddyServerStatusCodeV1
+  getGenerationCapabilities(void *value,
+                            BuddyServerGenerationCapabilitiesV1 *caps,
+                            BuddyServerErrorV1 *error) {
+    clearError(error);
+    if (!caps || caps->structSize < sizeof(*caps))
+      return setError(error, BUDDY_SERVER_STATUS_INVALID_ARGUMENT,
+                      "generation capabilities output is too small");
+    try {
+      const auto source = object(value)->model->generationCapabilities();
+      caps->contract = static_cast<uint32_t>(source.contract);
+      caps->options = source.options;
+      caps->chat = source.chat ? 1u : 0u;
+      caps->images = source.images ? 1u : 0u;
+      return BUDDY_SERVER_STATUS_OK;
+    } catch (...) {
+      return setExceptionError(error, BUDDY_SERVER_STATUS_MODEL_ERROR,
+                               "generation capability query failed");
+    }
+  }
+
   static BuddyServerStatusCodeV1 invoke(void *value,
                                         const BuddyServerCallV1 *call,
                                         BuddyServerEmitFnV1 emit, void *data,
@@ -319,10 +340,17 @@ template <typename Factory> class ResidentServerModelAdapter {
       return BUDDY_SERVER_STATUS_CANCELLED;
     try {
       const BuddyServerRequestV1 &request = *call->request;
+      if (request.structSize < BUDDY_SERVER_REQUEST_V1_BASE_SIZE)
+        throw std::invalid_argument("server request is too small");
       switch (request.operation) {
       case BUDDY_SERVER_OPERATION_COMPLETION: {
-        const CompletionRequest decoded = completion(request.completion);
-        if (request.completion.stream) {
+        CompletionRequest decoded = completion(request.completion);
+        generation(request, decoded.sampling);
+        validateGenerationCapabilities(
+            decoded.sampling, object(value)->model->generationCapabilities(),
+            false, !decoded.images.empty());
+        if (request.completion.stream ||
+            decoded.sampling.contract == GenerationContract::Serving) {
           bool wasCancelled = false;
           const CompletionResult result = object(value)->model->completeStream(
               decoded, [&](const CompletionChunk &chunk) {
@@ -330,6 +358,8 @@ template <typename Factory> class ResidentServerModelAdapter {
                   wasCancelled = true;
                   return false;
                 }
+                if (!request.completion.stream)
+                  return true;
                 BuddyServerEventV1 event = completionChunkEvent(chunk);
                 if (emit(data, &event) != BUDDY_SERVER_EMIT_CONTINUE) {
                   wasCancelled = true;
@@ -354,8 +384,17 @@ template <typename Factory> class ResidentServerModelAdapter {
         return BUDDY_SERVER_STATUS_OK;
       }
       case BUDDY_SERVER_OPERATION_CHAT: {
-        const ChatCompletionRequest decoded = chat(request.chat);
-        if (request.chat.stream) {
+        ChatCompletionRequest decoded = chat(request.chat);
+        generation(request, decoded.sampling);
+        const bool hasImages =
+            !decoded.images.empty() ||
+            std::any_of(decoded.messages.begin(), decoded.messages.end(),
+                        [](const ChatMessage &m) { return !m.images.empty(); });
+        validateGenerationCapabilities(
+            decoded.sampling, object(value)->model->generationCapabilities(),
+            true, hasImages);
+        if (request.chat.stream ||
+            decoded.sampling.contract == GenerationContract::Serving) {
           bool wasCancelled = false;
           const CompletionResult result = object(value)->model->chatStream(
               decoded, [&](const CompletionChunk &chunk) {
@@ -363,6 +402,8 @@ template <typename Factory> class ResidentServerModelAdapter {
                   wasCancelled = true;
                   return false;
                 }
+                if (!request.chat.stream)
+                  return true;
                 BuddyServerEventV1 event = completionChunkEvent(chunk);
                 event.operation = BUDDY_SERVER_OPERATION_CHAT;
                 if (emit(data, &event) != BUDDY_SERVER_EMIT_CONTINUE) {
@@ -415,7 +456,8 @@ public:
         &load,
         &getStatus,
         &invoke,
-        &destroy};
+        &destroy,
+        &getGenerationCapabilities};
     return &value;
   }
 };

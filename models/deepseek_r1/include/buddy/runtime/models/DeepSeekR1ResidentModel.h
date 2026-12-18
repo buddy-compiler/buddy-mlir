@@ -39,6 +39,7 @@ public:
 
   void load(const ResidentModelConfig &cfg) override;
   ModelStatus status() const override;
+  GenerationCapabilities generationCapabilities() const override;
   std::string renderChat(const ChatCompletionRequest &request) override;
   TokenizeResult tokenize(const TokenizeRequest &request) override;
   CompletionResult complete(const CompletionRequest &request) override;

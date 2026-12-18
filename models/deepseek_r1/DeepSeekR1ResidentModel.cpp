@@ -16,13 +16,11 @@
 
 #include "buddy/runtime/models/DeepSeekR1ResidentModel.h"
 
-#include "buddy/Core/Container.h"
 #include "buddy/LLM/ChatTemplate.h"
-#include "buddy/LLM/DefaultChatTemplates.h"
-#include "buddy/LLM/TextContainer.h"
 #include "buddy/runtime/core/ModelError.h"
 #include "buddy/runtime/core/ModelManifest.h"
-#include "buddy/runtime/llm/TextGeneration.h"
+#include "buddy/runtime/llm/ServingGeneration.h"
+#include "buddy/runtime/models/DeepSeekR1RawCodec.h"
 #include "buddy/runtime/models/ModelSession.h"
 
 #include <algorithm>
@@ -39,37 +37,6 @@ namespace buddy {
 namespace runtime {
 
 namespace {
-
-using buddy::Text;
-
-static constexpr int kEosToken = 151643; // <|end▁of▁sentence|>
-static constexpr int kEotToken = 151647; // <|EOT|>
-
-FinishReason toFinishReason(const GenerationResult &result) {
-  if (result.cancelled)
-    return FinishReason::Cancelled;
-  if (result.hitTokenLimit)
-    return FinishReason::Length;
-  return FinishReason::Stop;
-}
-
-CompletionTimings toTimings(const GenerationResult &result) {
-  CompletionTimings timings;
-  timings.prefillMs = result.prefillSecs * 1000.0;
-  timings.decodeMs = result.decodeSecs * 1000.0;
-  timings.tokensPerSecond = result.decodeSecs > 0.0
-                                ? result.generatedTokens / result.decodeSecs
-                                : 0.0;
-  return timings;
-}
-
-CompletionUsage toUsage(int promptTokens, const GenerationResult &result) {
-  CompletionUsage usage;
-  usage.promptTokens = promptTokens;
-  usage.completionTokens = result.generatedTokens;
-  usage.totalTokens = usage.promptTokens + usage.completionTokens;
-  return usage;
-}
 
 std::string nextCompletionId() {
   static std::atomic<unsigned long long> nextId{1};
@@ -107,6 +74,9 @@ public:
     } catch (const std::exception &ex) {
       session.reset();
       chatTemplate.reset();
+      rawCodec.reset();
+      stopTokenIds.clear();
+      defaultStopStrings.clear();
       loaded = false;
       statusValue.state = ModelLoadState::Error;
       statusValue.message = ex.what();
@@ -117,6 +87,14 @@ public:
   ModelStatus status() const {
     std::lock_guard<std::mutex> lock(mutex);
     return statusValue;
+  }
+
+  GenerationCapabilities generationCapabilities() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!loaded)
+      return {};
+    return {GenerationContract::Serving, HostGenerationOptions,
+            static_cast<bool>(chatTemplate)};
   }
 
   std::string renderChat(const ChatCompletionRequest &request) {
@@ -148,18 +126,19 @@ public:
 
   CompletionResult chatStream(const ChatCompletionRequest &request,
                               const CompletionStreamCallback &callback) {
+    std::lock_guard<std::mutex> lock(mutex);
+    ensureLoadedUnlocked();
     CompletionRequest completion;
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      ensureLoadedUnlocked();
-      completion.prompt = renderChatUnlocked(request);
-      completion.sampling = request.sampling;
-    }
-    return completeStream(completion, callback);
+    completion.prompt = renderChatUnlocked(request);
+    completion.sampling = request.sampling;
+    // Rendering and generation share the lock: a reload cannot change the
+    // template/session between them. The template alone supplies chat BOS.
+    return completeStreamUnlocked(completion, callback, false);
   }
 
 private:
   void loadUnlocked(const ResidentModelConfig &cfg) {
+    loaded = false;
     std::vector<std::string> resolvedWeightPaths;
 
     if (!cfg.raxPath.empty()) {
@@ -197,11 +176,24 @@ private:
 
     session->loadWeights(resolvedWeightPaths);
 
-    stopTokenIds = {kEosToken, kEotToken};
+    rawCodec = std::make_unique<DeepSeekR1RawCodec>(vocabPath);
+    if (rawCodec->tokenId("<|begin▁of▁sentence|>") < 0)
+      throw std::invalid_argument("DeepSeek vocabulary has no BOS token");
+    if (rawCodec->vocabSize() > session->vocabSize())
+      throw std::invalid_argument("DeepSeek vocabulary exceeds session logits");
+    stopTokenIds.clear();
+    for (const char *piece : {"<|end▁of▁sentence|>", "<|EOT|>"}) {
+      const int id = rawCodec->tokenId(piece);
+      if (id >= 0)
+        stopTokenIds.push_back(id);
+    }
+    defaultStopStrings.clear();
     if (!cfg.chatTemplatePath.empty()) {
       chatTemplate = std::make_unique<buddy::ChatTemplate>(
           buddy::ChatTemplate::fromFile(cfg.chatTemplatePath));
+      defaultStopStrings = chatTemplate->stopTokens();
       for (int id : chatTemplate->stopTokenIds()) {
+        (void)rawCodec->tokenBytes(id);
         const auto value = static_cast<long long>(id);
         if (std::find(stopTokenIds.begin(), stopTokenIds.end(), value) ==
             stopTokenIds.end())
@@ -210,15 +202,6 @@ private:
     } else {
       chatTemplate.reset();
     }
-
-    codec.tokenize = [useDefaultTemplate = !chatTemplate](
-                         Text<size_t, 2> &t, const std::string &vocab) {
-      t.tokenizeDeepSeekR1(vocab, BUDDY_DSR1_MAX_TOKEN_LEN);
-      if (useDefaultTemplate)
-        applyDefaultDeepSeekR1Template(t);
-    };
-    codec.detokenize = [](Text<size_t, 2> &t) { return t.revertDeepSeekR1(); };
-    codec.maxTokenLen = BUDDY_DSR1_MAX_TOKEN_LEN;
 
     statusValue.contextLength = BUDDY_DSR1_MAX_TOKEN_LEN;
     loaded = true;
@@ -236,13 +219,28 @@ private:
           ModelErrorCode::NotSupported,
           "DeepSeekR1ResidentModel: chat template is not configured");
 
+    if (!request.images.empty())
+      throw std::invalid_argument("DeepSeek does not support images");
     std::vector<buddy::Message> messages;
     messages.reserve(request.messages.empty() ? 1 : request.messages.size());
 
     if (!request.messages.empty()) {
-      for (const ChatMessage &msg : request.messages)
+      for (size_t index = 0; index < request.messages.size(); ++index) {
+        const ChatMessage &msg = request.messages[index];
+        if (!chatTemplate->supportsRole(msg.role))
+          throw std::invalid_argument("unsupported chat role: " + msg.role);
+        if (msg.role == "system" && chatTemplate->systemInFirstUser() &&
+            (index != 0 || request.messages.size() < 2 ||
+             request.messages[1].role != "user"))
+          throw std::invalid_argument("this template requires a leading system "
+                                      "message followed by user");
+        if (!msg.images.empty())
+          throw std::invalid_argument("DeepSeek does not support images");
         messages.push_back({msg.role, msg.content});
+      }
     } else {
+      if (!chatTemplate->supportsRole("user"))
+        throw std::invalid_argument("template does not support the user role");
       messages.push_back({"user", request.input});
     }
 
@@ -250,67 +248,41 @@ private:
   }
 
   TokenizeResult tokenizeUnlocked(const TokenizeRequest &request) const {
-    Text<size_t, 2> tokens(request.content);
-    if (request.addSpecial)
-      codec.tokenize(tokens, vocabPath);
-    else
-      tokens.tokenizeDeepSeekR1(vocabPath, BUDDY_DSR1_MAX_TOKEN_LEN);
-
-    TokenizeResult result;
-    result.count = tokens.getTokenCnt();
-    if (!request.countOnly) {
-      result.tokens.reserve(result.count);
-      for (std::size_t i = 0; i < result.count; ++i)
-        result.tokens.push_back(static_cast<int>(tokens.getData()[i]));
-    }
-    return result;
+    return rawCodec->tokenize(request);
   }
 
   CompletionResult
   completeStreamUnlocked(const CompletionRequest &request,
-                         const CompletionStreamCallback &callback) {
+                         const CompletionStreamCallback &callback,
+                         bool addSpecial = true) {
+    if (!request.images.empty())
+      throw std::invalid_argument("DeepSeek does not support images");
+    if (request.sampling.requestedOptions & ~HostGenerationOptions)
+      throw std::invalid_argument("unsupported generation option");
     const std::string id = nextCompletionId();
-    Text<size_t, 2> inputTokens(request.prompt);
-    codec.tokenize(inputTokens, vocabPath);
-    const int promptTokens = static_cast<int>(inputTokens.getTokenCnt());
-    buddy::Sampler sampler(request.sampling.samplerConfig);
-    const std::vector<long long> effectiveStopTokenIds =
-        mergeStopTokenIds(stopTokenIds, request.sampling.stopTokenIds);
-
-    GenerationResult generation = runGeneration(
-        request.prompt, *session, vocabPath, request.sampling.maxTokens,
-        effectiveStopTokenIds, sampler, codec, /*suppress=*/true,
-        [&](const GenerationChunk &chunk) {
-          if (!callback)
-            return true;
-
-          CompletionChunk out;
+    SamplingParams sampling = request.sampling;
+    sampling.stopTokenIds =
+        mergeStopTokenIds(stopTokenIds, sampling.stopTokenIds);
+    sampling.stop.insert(sampling.stop.end(), defaultStopStrings.begin(),
+                         defaultStopStrings.end());
+    ServingTextCodec codec;
+    codec.contextLength = statusValue.contextLength;
+    codec.vocabSize = rawCodec->vocabSize();
+    codec.encode = [&](const std::string &prompt) {
+      return rawCodec->encode(prompt, addSpecial);
+    };
+    codec.tokenBytes = [&](int token) { return rawCodec->tokenBytes(token); };
+    CompletionResult result = runServingGeneration(
+        request.prompt, *session, sampling, codec,
+        callback ? CompletionStreamCallback([&](const CompletionChunk &chunk) {
+          CompletionChunk out = chunk;
           out.id = id;
           out.model = statusValue.modelName;
-          out.delta = chunk.delta;
-          out.tokenId = chunk.tokenId;
           return callback(out);
-        });
-
-    CompletionResult result;
+        })
+                 : CompletionStreamCallback{});
     result.id = id;
     result.model = statusValue.modelName;
-    result.content = std::move(generation.text);
-    result.finishReason = toFinishReason(generation);
-    result.usage = toUsage(promptTokens, generation);
-    result.timings = toTimings(generation);
-
-    if (callback) {
-      CompletionChunk done;
-      done.id = result.id;
-      done.model = result.model;
-      done.done = true;
-      done.finishReason = result.finishReason;
-      done.usage = result.usage;
-      done.timings = result.timings;
-      (void)callback(done);
-    }
-
     return result;
   }
 
@@ -320,7 +292,8 @@ private:
   std::unique_ptr<ModelSession> session;
   std::unique_ptr<buddy::ChatTemplate> chatTemplate;
   std::string vocabPath;
-  TextCodec codec;
+  std::unique_ptr<DeepSeekR1RawCodec> rawCodec;
+  std::vector<std::string> defaultStopStrings;
   std::vector<long long> stopTokenIds;
 };
 
@@ -334,6 +307,10 @@ void DeepSeekR1ResidentModel::load(const ResidentModelConfig &cfg) {
 }
 
 ModelStatus DeepSeekR1ResidentModel::status() const { return impl->status(); }
+
+GenerationCapabilities DeepSeekR1ResidentModel::generationCapabilities() const {
+  return impl->generationCapabilities();
+}
 
 std::string
 DeepSeekR1ResidentModel::renderChat(const ChatCompletionRequest &request) {
