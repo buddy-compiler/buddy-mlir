@@ -61,13 +61,14 @@ public:
                                             int64_t vfParam,
                                             int64_t unrollParam,
                                             int64_t nTileParam)
-      : ConversionPattern(linalg::MatmulTransposeBOp::getOperationName(), 1,
-                          context),
+      : ConversionPattern(linalg::MatmulOp::getOperationName(), 1, context),
         vf(vfParam), unroll(unrollParam), nTile(nTileParam) {}
 
   LogicalResult
   matchAndRewrite(Operation *op, ArrayRef<Value> /*operands*/,
                   ConversionPatternRewriter &rewriter) const override {
+    if (!isa<linalg::MatmulTransposeBOp>(op))
+      return failure();
     Location loc = op->getLoc();
 
     Value A = op->getOperand(0); // [M, K]
@@ -833,26 +834,26 @@ void MatMulTransposeBVecDecodePass::runOnOperation() {
 
   target.addLegalOp<ModuleOp, func::FuncOp, func::ReturnOp, func::CallOp>();
 
-  // This pass supports MxK x NxK -> MxN f32/f16 memref shapes and rewrites
-  // linalg.matmul_transpose_b into explicit vector/scf/memref operations.
-  target.addDynamicallyLegalOp<linalg::MatmulTransposeBOp>(
-      [](linalg::MatmulTransposeBOp op) {
-        if (!op.hasPureBufferSemantics())
-          return true;
-        auto aTy = dyn_cast<MemRefType>(op.getInputs()[0].getType());
-        auto bTy = dyn_cast<MemRefType>(op.getInputs()[1].getType());
-        auto cTy = dyn_cast<MemRefType>(op.getOutputs()[0].getType());
-        if (!aTy || !bTy || !cTy || aTy.getRank() != 2 || bTy.getRank() != 2 ||
-            cTy.getRank() != 2)
-          return true;
-        if (!aTy.isLastDimUnitStride() || !bTy.isLastDimUnitStride())
-          return true;
-        Type elemTy = aTy.getElementType();
-        if ((!isa<Float32Type>(elemTy) && !isa<Float16Type>(elemTy)) ||
-            bTy.getElementType() != elemTy || cTy.getElementType() != elemTy)
-          return true;
-        return false;
-      });
+  // Transpose-B shares the linalg.matmul operation name. Check its indexing
+  // maps before making the operation illegal for conversion.
+  target.addDynamicallyLegalOp<linalg::MatmulOp>([](linalg::MatmulOp op) {
+    if (!isa<linalg::MatmulTransposeBOp>(op.getOperation()) ||
+        !op.hasPureBufferSemantics())
+      return true;
+    auto aTy = dyn_cast<MemRefType>(op.getInputs()[0].getType());
+    auto bTy = dyn_cast<MemRefType>(op.getInputs()[1].getType());
+    auto cTy = dyn_cast<MemRefType>(op.getOutputs()[0].getType());
+    if (!aTy || !bTy || !cTy || aTy.getRank() != 2 || bTy.getRank() != 2 ||
+        cTy.getRank() != 2)
+      return true;
+    if (!aTy.isLastDimUnitStride() || !bTy.isLastDimUnitStride())
+      return true;
+    Type elemTy = aTy.getElementType();
+    if ((!isa<Float32Type>(elemTy) && !isa<Float16Type>(elemTy)) ||
+        bTy.getElementType() != elemTy || cTy.getElementType() != elemTy)
+      return true;
+    return false;
+  });
 
   RewritePatternSet patterns(context);
   patterns.add<MatMulTransposeBVecDecodePattern>(

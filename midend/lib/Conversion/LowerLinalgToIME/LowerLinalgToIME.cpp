@@ -1845,16 +1845,17 @@ public:
 } // namespace
 
 class MatmulTransposeBFastGemmLowering
-    : public OpRewritePattern<linalg::MatmulTransposeBOp> {
+    : public OpRewritePattern<linalg::MatmulOp> {
 public:
   MatmulTransposeBFastGemmLowering(MLIRContext *context, StringRef shapes,
                                    bool verifyFP16)
       : OpRewritePattern(context), shapes(shapes.str()),
         verifyFP16(verifyFP16) {}
 
-  LogicalResult matchAndRewrite(linalg::MatmulTransposeBOp op,
+  LogicalResult matchAndRewrite(linalg::MatmulOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!op.hasPureBufferSemantics())
+    if (!isa<linalg::MatmulTransposeBOp>(op.getOperation()) ||
+        !op.hasPureBufferSemantics())
       return failure();
     Value A = op.getInputs()[0];
     Value B = op.getInputs()[1];
