@@ -885,6 +885,12 @@ struct FuseMatMulTransposeBPattern : public OpRewritePattern<linalg::MatmulOp> {
     Value A = matmulOp.getInputs()[0];
     Value B = matmulOp.getInputs()[1];
     Value C = matmulOp.getOutputs()[0];
+    // Rebuilding a matmul with the default cast would change unsigned
+    // integer widening. Only fuse the supported floating-point products.
+    Type elemTy = cast<ShapedType>(A.getType()).getElementType();
+    if ((!elemTy.isF16() && !elemTy.isF32()) ||
+        cast<ShapedType>(B.getType()).getElementType() != elemTy)
+      return failure();
     auto transposeOp = B.getDefiningOp<linalg::TransposeOp>();
     if (!transposeOp || !B.hasOneUse())
       return failure();

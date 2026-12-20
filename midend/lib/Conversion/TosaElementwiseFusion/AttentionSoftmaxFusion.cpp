@@ -76,7 +76,9 @@ struct FoldAddZeroTensorPattern : public OpRewritePattern<linalg::GenericOp> {
         !isPureParallelGeneric(op))
       return failure();
     auto addOp = dyn_cast_or_null<arith::AddFOp>(getSingleBodyOp(op));
-    if (!addOp)
+    // Adding +0.0 to -0.0 changes its sign under default rounding.
+    if (!addOp ||
+        !bitEnumContainsAll(addOp.getFastmath(), arith::FastMathFlags::nsz))
       return failure();
     Block *body = op.getBody();
     Value arg0 = body->getArgument(0);

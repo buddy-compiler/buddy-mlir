@@ -164,6 +164,11 @@ static Value checkGemvStrides(PatternRewriter &rewriter, Location loc,
   return memref::CastOp::create(rewriter, loc, checked, value);
 }
 
+// At least one full output tile and a nonempty reduction are required.
+static bool canTileA100Gemm(int64_t M, int64_t K, int64_t N) {
+  return M >= 8 && K > 0 && K % 8 == 0 && N >= 32;
+}
+
 static bool isRowMajor2D(MemRefType ty, int64_t N) {
   if (!ty.hasStaticShape() || ty.getRank() != 2)
     return false;
@@ -571,11 +576,16 @@ public:
     if (packedWidth && (M != 1 || N % packedWidth != 0))
       return rewriter.notifyMatchFailure(
           matmulOp, "packed IME requires M=1 and N divisible by packed width");
-    if (fastGemm && (!a100 || !isFloatMatmul || !CElemType.isF16() || M < 8 ||
-                     K % 8 || N % 32 || !AType.getLayout().isIdentity() ||
-                     !CType.getLayout().isIdentity() || packedWidth))
+    // PackBF16 and GemmF16 also require static B and C descriptors.
+    if (fastGemm &&
+        (!a100 || !isFloatMatmul || !CElemType.isF16() || packedWidth ||
+         !canTileA100Gemm(M, K, N) || N % 32 ||
+         !AType.getLayout().isIdentity() || BShape[0] != K ||
+         !BType.isStrided() || CType.getShape() != ArrayRef<int64_t>{M, N} ||
+         !CType.getLayout().isIdentity()))
       return rewriter.notifyMatchFailure(
-          matmulOp, "A100 GEMM requires contiguous FP16 A/C, M>=8, K%8=N%32=0");
+          matmulOp, "A100 GEMM requires static FP16 matrices, contiguous A/C, "
+                    "M>=8, positive K%8=0 and positive N%32=0");
     if (verifyFP16 && isFloatMatmul)
       insertFP16IMECheck(rewriter, loc, matmulOp->getParentOfType<ModuleOp>(),
                          a100, matmulOp->getParentOfType<func::FuncOp>());
@@ -1877,7 +1887,7 @@ public:
     if (BType.getDimSize(1) != K || CType.getDimSize(0) != M ||
         CType.getDimSize(1) != N)
       return failure();
-    if (M < 8 || K % 8 != 0 || N < 32 || !isRowMajor2D(CType, N))
+    if (!canTileA100Gemm(M, K, N) || !isRowMajor2D(CType, N))
       return failure();
     if (!shapes.empty()) {
       SmallVector<StringRef> selected;
@@ -1933,7 +1943,7 @@ public:
         CType.getDimSize(0) != Batch || CType.getDimSize(1) != M ||
         CType.getDimSize(2) != N)
       return failure();
-    if (Batch < 1 || M < 8 || K % 8 != 0 || N < 32)
+    if (Batch < 1 || !canTileA100Gemm(M, K, N))
       return failure();
     SmallVector<int64_t> aStrides, bStrides, cStrides;
     int64_t aOff, bOff, cOff;
@@ -2039,7 +2049,7 @@ public:
     int64_t OW = outTy.getDimSize(2);
     int64_t K = IC * KW;
     if (N != 1 || fltTy.getDimSize(1) != IC || outTy.getDimSize(0) != 1 ||
-        outTy.getDimSize(1) != OC || OW < 8 || K % 8 != 0 || OC < 32)
+        outTy.getDimSize(1) != OC || !canTileA100Gemm(OW, K, OC))
       return failure();
 
     Location loc = op.getLoc();

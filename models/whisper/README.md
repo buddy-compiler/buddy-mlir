@@ -81,14 +81,15 @@ Start the server with a Whisper package. The server discovers
 ```
 
 The endpoint accepts JSON containing a path on the server machine.
+The optional `model` field must match the loaded model. Use `whisper_base`
+for the default package or `whisper_base_f16_k3` for the K3 package.
 The server defaults to 64 decoding steps when the request omits `max_tokens`.
 Set `max_tokens` to 447 to allow the full decoder context for this variant.
 
 ```bash
 curl http://127.0.0.1:8080/v1/audio/transcriptions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"whisper_base","file":"/absolute/path/to/audio.wav",'\
-'"max_tokens":64}'
+  -d '{"file":"/absolute/path/to/audio.wav","max_tokens":64}'
 ```
 
 The response contains OpenAI-compatible `text` plus Buddy extensions:
