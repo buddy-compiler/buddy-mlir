@@ -46,10 +46,22 @@ if [[ "${BUDDY_WHISPER_PIPELINE:-default}" != "single_forward" ]]; then
   exit 0
 fi
 
-use_ime="${BUDDY_SINGLE_FORWARD_IME:-OFF}"
-
+# Only Whisper knows which stages need IME GEMMs and which use decode GEMVs.
+stage="${IN##*/}"
+pre_buf_opts=()
+fusion_opts=()
+post_buf_opts=()
+ime_opts=()
+decode_tb_opts=()
+batch_opts=(-batchmatmul-optimize)
+affine_fusion_opts=(-affine-loop-fusion)
 a100_llc_attrs=()
-if [[ "$use_ime" == ON || "${BUDDY_SINGLE_FORWARD_DECODE_TB:-OFF}" == ON ]]; then
+if [[ "$stage" == kv_step_subgraph.mlir ]]; then
+  # Static cache views can have a non-unit inner stride.
+  batch_opts=()
+fi
+if [[ "${BUDDY_WHISPER_IME:-OFF}" == ON && "$stage" != *_forward.mlir &&
+      "$stage" != decoder_subgraph.mlir ]]; then
   codegen_dir="$(dirname "$0")/../../../tools/buddy-codegen"
   a100_out="$("${PYTHON:-python3}" -c '
 import sys
@@ -61,60 +73,23 @@ except ValueError as e:
     sys.exit(f"lower_to_obj.sh: {e}")
 ' "$codegen_dir" "${LLC_ATTRS[@]}")"
   mapfile -t a100_llc_attrs <<< "$a100_out"
-fi
-
-pre_buf_opts=()
-if [[ "${BUDDY_SINGLE_FORWARD_FUSE_TB:-OFF}" == ON ]]; then
-  pre_buf_opts+=(-fuse-attention-softmax)
-fi
-if [[ "${BUDDY_SINGLE_FORWARD_ELIM_ZERO:-OFF}" == ON ]]; then
-  pre_buf_opts+=(-eliminate-large-zero-constants)
-fi
-if [[ "${BUDDY_SINGLE_FORWARD_FUSE_TB:-OFF}" == ON ]]; then
-  pre_buf_opts+=(-fuse-matmul-transpose-b)
-fi
-
-post_buf_opts=()
-if [[ "${BUDDY_SINGLE_FORWARD_ELIM_COPY:-OFF}" == ON ]]; then
-  post_buf_opts+=(-eliminate-memref-copy)
-fi
-
-ime_opts=()
-if [[ "$use_ime" == ON ]]; then
-  ime_pass='-lower-linalg-to-ime=target=k3 a100-fp16=true a100-gemm=true verify-fp16=true'
-  ime_opts=(
-    -expand-strided-metadata
-    -assume-tight-memref-layout
-    -staticize-memref-layout
-    -lower-vector-softmax-erf
-    -approximate-vector-exp
-    "$ime_pass"
-    -lower-ime=target=k3
-    -expand-strided-metadata
-  )
-elif [[ "${BUDDY_SINGLE_FORWARD_DECODE_TB:-OFF}" == ON ]]; then
-  ime_opts=(
-    -expand-strided-metadata
-    -assume-tight-memref-layout
-    -staticize-memref-layout
-    -lower-vector-softmax-erf
-    -approximate-vector-exp
-  )
-fi
-
-decode_tb_opts=()
-if [[ "${BUDDY_SINGLE_FORWARD_DECODE_TB:-OFF}" == ON ]]; then
-  decode_tb_opts+=(-matmul-transpose-b-vectorization-decode="vector-size=32 unroll=4 n-tile=4")
-fi
-
-batch_opts=(-batchmatmul-optimize)
-if [[ "${BUDDY_SINGLE_FORWARD_SKIP_BATCH:-OFF}" == ON ]]; then
-  batch_opts=()
-fi
-
-affine_fusion_opts=(-affine-loop-fusion)
-if [[ "${BUDDY_SINGLE_FORWARD_SKIP_AFFINE_FUSION:-OFF}" == ON ]]; then
-  affine_fusion_opts=()
+  if [[ "${BUDDY_WHISPER_KV:-OFF}" == ON ]]; then
+    # Affine loop fusion can change values in the cached encoder and decoder.
+    affine_fusion_opts=()
+    pre_buf_opts=(-fuse-attention-softmax -eliminate-large-zero-constants
+                  -fuse-matmul-transpose-b)
+    fusion_opts=(-fuse-prefill-elementwise)
+  fi
+  ime_opts=(-expand-strided-metadata -assume-tight-memref-layout
+            -lower-vector-softmax-erf=approximate-erf=true -approximate-vector-exp)
+  if [[ "$stage" != kv_step_subgraph.mlir ]]; then
+    ime_opts+=("-lower-linalg-to-ime=target=k3 a100-fp16=true a100-gemm=true verify-fp16=true"
+               -lower-ime=target=k3 -expand-strided-metadata)
+  fi
+  if [[ "$stage" == kv_*_subgraph.mlir ]]; then
+    post_buf_opts=(-eliminate-memref-copy)
+    decode_tb_opts+=("-matmul-transpose-b-vectorization-decode=vector-size=32 unroll=4 n-tile=4")
+  fi
 fi
 
 "$LLVM_BIN/mlir-opt" "$IN" \
@@ -125,6 +100,7 @@ fi
       -arith-expand \
       -eliminate-empty-tensors \
       -convert-elementwise-to-linalg \
+      "${fusion_opts[@]}" \
       -empty-tensor-to-alloc-tensor \
       -one-shot-bufferize=bufferize-function-boundaries \
       -ownership-based-buffer-deallocation \

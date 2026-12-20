@@ -1,4 +1,4 @@
-//===- AttentionSoftmaxFusion.cpp - Attention softmax and GELU -------===//
+//===- AttentionSoftmaxFusion.cpp - Attention softmax and erf -------===//
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -23,11 +23,10 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
-
-#include <cmath>
-#include <limits>
 
 using namespace mlir;
 
@@ -71,44 +70,6 @@ static Operation *getSingleBodyOp(linalg::GenericOp op) {
   return &front;
 }
 
-// Match an f16 clamp generic: min(x, +65504) then max(..., -65504).
-static bool isF16FiniteClamp(linalg::GenericOp op, Value &src) {
-  if (!op || !op.hasPureTensorSemantics() || op.getNumDpsInputs() != 1 ||
-      op.getNumDpsInits() != 1 || !isPureParallelGeneric(op))
-    return false;
-  auto maps = op.getIndexingMapsArray();
-  if (maps.size() != 2 || !maps[0].isIdentity() || !maps[1].isIdentity())
-    return false;
-  Block *body = op.getBody();
-  if (!body || body->getOperations().size() != 3)
-    return false;
-  auto yield = dyn_cast<linalg::YieldOp>(body->getTerminator());
-  if (!yield || yield.getNumOperands() != 1)
-    return false;
-  auto it = body->begin();
-  auto minOp = dyn_cast<arith::MinimumFOp>(&*it++);
-  auto maxOp = dyn_cast<arith::MaximumFOp>(&*it++);
-  if (!minOp || !maxOp || yield.getOperand(0) != maxOp.getResult())
-    return false;
-  if (minOp.getLhs() != body->getArgument(0) ||
-      maxOp.getLhs() != minOp.getResult())
-    return false;
-  auto hiCst = minOp.getRhs().getDefiningOp<arith::ConstantOp>();
-  auto loCst = maxOp.getRhs().getDefiningOp<arith::ConstantOp>();
-  if (!hiCst || !loCst)
-    return false;
-  auto hiAttr = dyn_cast<FloatAttr>(hiCst.getValue());
-  auto loAttr = dyn_cast<FloatAttr>(loCst.getValue());
-  if (!hiAttr || !loAttr || !hiAttr.getType().isF16() ||
-      !loAttr.getType().isF16())
-    return false;
-  if (hiAttr.getValueAsDouble() != 65504.0 ||
-      loAttr.getValueAsDouble() != -65504.0)
-    return false;
-  src = op.getDpsInputs()[0];
-  return true;
-}
-
 // Fold elementwise addf with a broadcast zero constant tensor: add(x, 0) -> x.
 struct FoldAddZeroTensorPattern : public OpRewritePattern<linalg::GenericOp> {
   using OpRewritePattern::OpRewritePattern;
@@ -148,6 +109,46 @@ struct FoldAddZeroTensorPattern : public OpRewritePattern<linalg::GenericOp> {
     return failure();
   }
 };
+
+// Check the reduction's actual SSA operands and yielded value, not only
+// its opcode. A non-neutral seed changes the softmax denominator.
+static bool combinesBothArgs(Operation *op, Block *body) {
+  return (op->getOperand(0) == body->getArgument(0) &&
+          op->getOperand(1) == body->getArgument(1)) ||
+         (op->getOperand(0) == body->getArgument(1) &&
+          op->getOperand(1) == body->getArgument(0));
+}
+
+static bool matchesReduction(linalg::ReduceOp op, bool isMax) {
+  if (!op || !op.hasPureTensorSemantics() || op.getNumDpsInputs() != 1 ||
+      op.getNumDpsInits() != 1)
+    return false;
+  Block *body = op.getBody();
+  if (body->getOperations().size() != 2)
+    return false;
+  Operation &combine = body->front();
+  if (!(isMax ? isa<arith::MaximumFOp>(combine)
+              : isa<arith::AddFOp>(combine)) ||
+      !combinesBothArgs(&combine, body) ||
+      body->getTerminator()->getOperand(0) != combine.getResult(0))
+    return false;
+
+  Value init = op.getDpsInits()[0];
+  if (auto fill = init.getDefiningOp<linalg::FillOp>())
+    init = fill.getInputs()[0];
+  APFloat seed(0.0f);
+  if (!matchPattern(init, m_ConstantFloat(&seed)))
+    return false;
+  if (!isMax)
+    return seed.isZero();
+  // TOSA uses the lowest finite value, including for masked rows.
+  return seed.isNegative() && (seed.isInfinity() || seed.isLargest());
+}
+
+static bool hasIdentityMaps(linalg::GenericOp op) {
+  return llvm::all_of(op.getIndexingMapsArray(),
+                      [](AffineMap map) { return map.isIdentity(); });
+}
 
 // Match PyTorch/TOSA decomposed softmax:
 //   max  = reduce_max(x, dim=last)
@@ -218,7 +219,8 @@ struct FoldLogSoftmaxExpPattern : public OpRewritePattern<math::ExpOp> {
         lseOp.getNumDpsInputs() != 2 || !isPureParallelGeneric(lseOp))
       return failure();
     auto lseAdd = dyn_cast_or_null<arith::AddFOp>(getSingleBodyOp(lseOp));
-    if (!lseAdd)
+    if (!lseAdd || !combinesBothArgs(lseAdd, lseOp.getBody()) ||
+        !hasIdentityMaps(lseOp))
       return failure();
     Value lseIn0 = lseOp.getDpsInputs()[0];
     Value lseIn1 = lseOp.getDpsInputs()[1];
@@ -229,7 +231,8 @@ struct FoldLogSoftmaxExpPattern : public OpRewritePattern<math::ExpOp> {
           logOp.getNumDpsInputs() != 1 || !isPureParallelGeneric(logOp))
         return false;
       auto log = dyn_cast_or_null<math::LogOp>(getSingleBodyOp(logOp));
-      if (!log || log.getOperand() != logOp.getBody()->getArgument(0))
+      if (!log || !hasIdentityMaps(logOp) ||
+          log.getOperand() != logOp.getBody()->getArgument(0))
         return false;
       sumExpOut = logOp.getDpsInputs()[0];
       return true;
@@ -249,14 +252,9 @@ struct FoldLogSoftmaxExpPattern : public OpRewritePattern<math::ExpOp> {
     if (!sumExpandOp)
       return failure();
     auto sumRedOp = sumExpandOp.getSrc().getDefiningOp<linalg::ReduceOp>();
-    if (!sumRedOp || sumRedOp.getNumDpsInputs() != 1 ||
+    if (!matchesReduction(sumRedOp, /*isMax=*/false) ||
         sumRedOp.getDimensions() != ArrayRef<int64_t>{lastDim})
       return failure();
-    Block *sumBody = sumRedOp.getBody();
-    if (!sumBody || sumBody->getOperations().size() != 2 ||
-        !isa<arith::AddFOp>(sumBody->front()))
-      return failure();
-
     // 4. exp1 = math.exp(sub1(x, maxExp))
     auto exp1Op = sumRedOp.getDpsInputs()[0].getDefiningOp<math::ExpOp>();
     if (!exp1Op)
@@ -272,178 +270,17 @@ struct FoldLogSoftmaxExpPattern : public OpRewritePattern<math::ExpOp> {
     if (!maxExpandOp)
       return failure();
     auto maxRedOp = maxExpandOp.getSrc().getDefiningOp<linalg::ReduceOp>();
-    if (!maxRedOp || maxRedOp.getNumDpsInputs() != 1 ||
+    if (!matchesReduction(maxRedOp, /*isMax=*/true) ||
         maxRedOp.getDpsInputs()[0] != x ||
         maxRedOp.getDimensions() != ArrayRef<int64_t>{lastDim})
       return failure();
-    Block *maxBody = maxRedOp.getBody();
-    if (!maxBody || maxBody->getOperations().size() != 2 ||
-        !isa<arith::MaximumFOp>(maxBody->front()))
-      return failure();
-
-    // Optional: look through f16 [-65504, 65504] clamp feeding x when all uses
-    // of x stay inside this softmax chain (our f16 softmax clamps in f32).
-    Value softmaxInput = x;
-    if (elemTy.isF16()) {
-      if (auto clampOp = x.getDefiningOp<linalg::GenericOp>()) {
-        Value preClamp;
-        if (isF16FiniteClamp(clampOp, preClamp) &&
-            preClamp.getType() == resTy) {
-          bool onlySoftmaxUses = llvm::all_of(x.getUsers(), [&](Operation *u) {
-            return u == maxRedOp || u == sub1Op || u == sub2Op;
-          });
-          if (onlySoftmaxUses)
-            softmaxInput = preClamp;
-        }
-      }
-    }
-
     Location loc = exp2Op.getLoc();
     Value emptyOut =
         tensor::EmptyOp::create(rewriter, loc, resTy.getShape(), elemTy);
     auto softmax =
-        linalg::SoftmaxOp::create(rewriter, loc, TypeRange{resTy}, softmaxInput,
-                                  emptyOut, static_cast<uint64_t>(lastDim));
+        linalg::SoftmaxOp::create(rewriter, loc, TypeRange{resTy}, x, emptyOut,
+                                  static_cast<uint64_t>(lastDim));
     rewriter.replaceOp(exp2Op, softmax.getResults());
-    return success();
-  }
-};
-
-static bool isSplatConst(Value v, double expected) {
-  auto matchScalar = [&](Value x) -> bool {
-    auto cst = x.getDefiningOp<arith::ConstantOp>();
-    if (!cst)
-      return false;
-    if (auto fa = dyn_cast<FloatAttr>(cst.getValue()))
-      return std::abs(fa.getValueAsDouble() - expected) < 1e-4;
-    return false;
-  };
-  if (auto cst = v.getDefiningOp<arith::ConstantOp>()) {
-    auto dense = dyn_cast<DenseElementsAttr>(cst.getValue());
-    return dense && dense.isSplat() && isa<FloatType>(dense.getElementType()) &&
-           std::abs(dense.getSplatValue<APFloat>().convertToDouble() -
-                    expected) < 1e-4;
-  }
-  if (auto fill = v.getDefiningOp<linalg::FillOp>())
-    return matchScalar(fill.getInputs()[0]);
-  return false;
-}
-
-// Match generic { out = mulf(in0, const c) } with in0 identity-mapped.
-static bool matchScaleGeneric(Value v, double c, Value &src) {
-  auto g = v.getDefiningOp<linalg::GenericOp>();
-  if (!g || !g.hasPureTensorSemantics() || g.getNumDpsInputs() != 2 ||
-      !isPureParallelGeneric(g))
-    return false;
-  auto mul = dyn_cast_or_null<arith::MulFOp>(getSingleBodyOp(g));
-  if (!mul)
-    return false;
-  Block *body = g.getBody();
-  Value a0 = body->getArgument(0), a1 = body->getArgument(1);
-  if (!((mul.getLhs() == a0 && mul.getRhs() == a1) ||
-        (mul.getLhs() == a1 && mul.getRhs() == a0)))
-    return false;
-  auto maps = g.getIndexingMapsArray();
-  if (!maps[0].isIdentity() || !maps[2].isIdentity())
-    return false;
-  if (!isSplatConst(g.getDpsInputs()[1], c))
-    return false;
-  src = g.getDpsInputs()[0];
-  return true;
-}
-
-// Fuse the decomposed exact GELU
-//   trunc_f16( (x_f32*0.5) * (erf(x_f32*0.70710677) + 1) ), x_f32 = ext(x_f16)
-// into one elementwise generic that keeps the intermediate in registers.
-struct FuseGeluPattern : public OpRewritePattern<linalg::GenericOp> {
-  using OpRewritePattern::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(linalg::GenericOp truncOp,
-                                PatternRewriter &rewriter) const override {
-    if (!truncOp.hasPureTensorSemantics() || truncOp.getNumDpsInputs() != 1 ||
-        truncOp.getNumResults() != 1 || !isPureParallelGeneric(truncOp))
-      return failure();
-    auto trunc = dyn_cast_or_null<arith::TruncFOp>(getSingleBodyOp(truncOp));
-    auto outTy = dyn_cast<RankedTensorType>(truncOp.getResult(0).getType());
-    if (!trunc || !outTy || !outTy.hasStaticShape() ||
-        !outTy.getElementType().isF16() ||
-        !truncOp.getIndexingMapsArray()[0].isIdentity())
-      return failure();
-    auto mulOut = truncOp.getDpsInputs()[0].getDefiningOp<linalg::GenericOp>();
-    if (!mulOut || mulOut.getNumDpsInputs() != 2 ||
-        !isPureParallelGeneric(mulOut) ||
-        !isa_and_nonnull<arith::MulFOp>(getSingleBodyOp(mulOut)))
-      return failure();
-    auto mmaps = mulOut.getIndexingMapsArray();
-    if (!mmaps[0].isIdentity() || !mmaps[1].isIdentity())
-      return failure();
-
-    Value extX;
-    auto tryOrder = [&](Value halfV, Value plus1V) -> bool {
-      Value srcHalf;
-      if (!matchScaleGeneric(halfV, 0.5, srcHalf))
-        return false;
-      auto add = plus1V.getDefiningOp<linalg::GenericOp>();
-      if (!add || add.getNumDpsInputs() != 2 || !isPureParallelGeneric(add) ||
-          !isa_and_nonnull<arith::AddFOp>(getSingleBodyOp(add)))
-        return false;
-      auto amaps = add.getIndexingMapsArray();
-      if (!amaps[0].isIdentity() || !amaps[1].isIdentity())
-        return false;
-      Value erfV;
-      if (isSplatConst(add.getDpsInputs()[1], 1.0))
-        erfV = add.getDpsInputs()[0];
-      else if (isSplatConst(add.getDpsInputs()[0], 1.0))
-        erfV = add.getDpsInputs()[1];
-      else
-        return false;
-      auto erf = erfV.getDefiningOp<math::ErfOp>();
-      if (!erf)
-        return false;
-      Value srcScaled;
-      if (!matchScaleGeneric(erf.getOperand(), 0.70710677, srcScaled) ||
-          srcScaled != srcHalf)
-        return false;
-      extX = srcHalf;
-      return true;
-    };
-    Value m0 = mulOut.getDpsInputs()[0], m1 = mulOut.getDpsInputs()[1];
-    if (!tryOrder(m0, m1) && !tryOrder(m1, m0))
-      return failure();
-
-    auto ext = extX.getDefiningOp<linalg::GenericOp>();
-    if (!ext || ext.getNumDpsInputs() != 1 || !isPureParallelGeneric(ext) ||
-        !isa_and_nonnull<arith::ExtFOp>(getSingleBodyOp(ext)) ||
-        !ext.getIndexingMapsArray()[0].isIdentity())
-      return failure();
-    Value srcF16 = ext.getDpsInputs()[0];
-    if (srcF16.getType() != outTy)
-      return failure();
-
-    Location loc = truncOp.getLoc();
-    int64_t rank = outTy.getRank();
-    Value empty = tensor::EmptyOp::create(rewriter, loc, outTy.getShape(),
-                                          rewriter.getF16Type());
-    SmallVector<AffineMap> maps(2, rewriter.getMultiDimIdentityMap(rank));
-    SmallVector<utils::IteratorType> iters(rank, utils::IteratorType::parallel);
-    auto fused = linalg::GenericOp::create(
-        rewriter, loc, TypeRange{outTy}, ValueRange{srcF16}, ValueRange{empty},
-        maps, iters, [&](OpBuilder &b, Location l, ValueRange args) {
-          FloatType f32 = b.getF32Type();
-          Value half = arith::ConstantFloatOp::create(b, l, f32, APFloat(0.5f));
-          Value inv =
-              arith::ConstantFloatOp::create(b, l, f32, APFloat(0.70710677f));
-          Value one = arith::ConstantFloatOp::create(b, l, f32, APFloat(1.0f));
-          Value x = arith::ExtFOp::create(b, l, f32, args[0]);
-          Value h = arith::MulFOp::create(b, l, x, half);
-          Value sc = arith::MulFOp::create(b, l, x, inv);
-          Value e = math::ErfOp::create(b, l, sc);
-          Value p1 = arith::AddFOp::create(b, l, e, one);
-          Value pr = arith::MulFOp::create(b, l, h, p1);
-          Value o = arith::TruncFOp::create(b, l, b.getF16Type(), pr);
-          linalg::YieldOp::create(b, l, o);
-        });
-    rewriter.replaceOp(truncOp, fused.getResults());
     return success();
   }
 };
@@ -464,8 +301,8 @@ public:
   }
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    patterns.add<FoldAddZeroTensorPattern, FoldLogSoftmaxExpPattern,
-                 FuseGeluPattern>(&getContext());
+    patterns.add<FoldAddZeroTensorPattern, FoldLogSoftmaxExpPattern>(
+        &getContext());
     GreedyRewriteConfig config;
     config.setUseTopDownTraversal(true);
     if (failed(
@@ -556,10 +393,6 @@ struct LowerSoftmaxToVectorPattern
     Value fNegInf = arith::ConstantFloatOp::create(
         rewriter, loc, rewriter.getF32Type(),
         APFloat::getInf(APFloat::IEEEsingle(), /*Negative=*/true));
-    Value fClampLo = arith::ConstantFloatOp::create(
-        rewriter, loc, rewriter.getF32Type(), APFloat(-65504.0f));
-    Value fClampHi = arith::ConstantFloatOp::create(
-        rewriter, loc, rewriter.getF32Type(), APFloat(65504.0f));
     Value elemZero = arith::ConstantOp::create(rewriter, loc, elemTy,
                                                rewriter.getZeroAttr(elemTy));
 
@@ -571,10 +404,6 @@ struct LowerSoftmaxToVectorPattern
         vector::BroadcastOp::create(rewriter, loc, f32VecTy, fZero);
     Value vNegInf =
         vector::BroadcastOp::create(rewriter, loc, f32VecTy, fNegInf);
-    Value vClampLo =
-        vector::BroadcastOp::create(rewriter, loc, f32VecTy, fClampLo);
-    Value vClampHi =
-        vector::BroadcastOp::create(rewriter, loc, f32VecTy, fClampHi);
     Value vZeroElem =
         vector::BroadcastOp::create(rewriter, loc, loadVecTy, elemZero);
 
@@ -583,7 +412,7 @@ struct LowerSoftmaxToVectorPattern
       Value buf =
           memref::AllocaOp::create(b, l, MemRefType::get({bufSize}, f32Ty));
 
-      // Pass 1: Load row into L1 stack buffer (clamping f16 infs in f32) + max.
+      // Pass 1: Load row into L1 stack buffer + max.
       Value rowMax;
       if (mainN > 0) {
         auto maxFor = scf::ForOp::create(
@@ -595,10 +424,6 @@ struct LowerSoftmaxToVectorPattern
               Value vf =
                   isF16 ? Value(arith::ExtFOp::create(fb, fl, f32VecTy, raw))
                         : raw;
-              if (isF16) {
-                vf = arith::MinNumFOp::create(fb, fl, vf, vClampHi);
-                vf = arith::MaxNumFOp::create(fb, fl, vf, vClampLo);
-              }
               vector::StoreOp::create(fb, fl, vf, buf, ValueRange{k});
               Value vmax = arith::MaxNumFOp::create(fb, fl, it[0], vf);
               scf::YieldOp::create(fb, fl, vmax);
@@ -619,10 +444,6 @@ struct LowerSoftmaxToVectorPattern
                                                  tailMask, vZeroElem);
         Value vf =
             isF16 ? Value(arith::ExtFOp::create(b, l, f32VecTy, raw)) : raw;
-        if (isF16) {
-          vf = arith::MinNumFOp::create(b, l, vf, vClampHi);
-          vf = arith::MaxNumFOp::create(b, l, vf, vClampLo);
-        }
         Value maskedForMax =
             arith::SelectOp::create(b, l, tailMask, vf, vNegInf);
         vector::StoreOp::create(b, l, maskedForMax, buf, ValueRange{cMainN});
@@ -710,11 +531,9 @@ struct LowerSoftmaxToVectorPattern
   }
 };
 
-// Lower contiguous FP32 linalg.generic containing a single math.erf into a
-// parallel vector<32xf32> loop (so VectorExpApproximationPass can lower it to
-// pure RVV polynomial instructions).
-struct LowerGenericErfToVectorPattern
-    : public OpRewritePattern<linalg::GenericOp> {
+// Vectorize the actual scalar computation produced by elementwise fusion.
+// In particular, never infer a GELU formula from the presence of math.erf.
+struct LowerUnaryToVectorPattern : public OpRewritePattern<linalg::GenericOp> {
   using OpRewritePattern::OpRewritePattern;
 
   LogicalResult matchAndRewrite(linalg::GenericOp op,
@@ -722,11 +541,25 @@ struct LowerGenericErfToVectorPattern
     if (!op.hasPureBufferSemantics() || op.getNumDpsInputs() != 1 ||
         op.getNumDpsInits() != 1 || !isPureParallelGeneric(op))
       return failure();
-    auto erfOp = dyn_cast_or_null<math::ErfOp>(getSingleBodyOp(op));
-    if (!erfOp || erfOp.getOperand() != op.getBody()->getArgument(0))
+    Block *body = op.getBody();
+    if (!hasIdentityMaps(op) || !body->getArgument(1).use_empty() ||
+        body->getTerminator()->getOperand(0).getParentBlock() != body)
       return failure();
-    auto maps = op.getIndexingMapsArray();
-    if (maps.size() != 2 || !maps[0].isIdentity() || !maps[1].isIdentity())
+    bool hasErfOrClamp = false;
+    for (Operation &scalar : body->without_terminator()) {
+      if (!isa<arith::ExtFOp, arith::TruncFOp, arith::MulFOp, arith::AddFOp,
+               arith::MinimumFOp, arith::MaximumFOp, math::ErfOp>(scalar))
+        return failure();
+      if (llvm::any_of(scalar.getOperandTypes(),
+                       [](Type ty) { return !ty.isF16() && !ty.isF32(); }))
+        return failure();
+      Type ty = scalar.getResult(0).getType();
+      if (!ty.isF16() && !ty.isF32())
+        return failure();
+      hasErfOrClamp |=
+          isa<math::ErfOp, arith::MinimumFOp, arith::MaximumFOp>(scalar);
+    }
+    if (!hasErfOrClamp)
       return failure();
 
     Value input = op.getDpsInputs()[0];
@@ -735,16 +568,19 @@ struct LowerGenericErfToVectorPattern
     auto outTy = dyn_cast<MemRefType>(output.getType());
     if (!inTy || !outTy || !inTy.hasStaticShape() || !outTy.hasStaticShape())
       return failure();
-    if (!inTy.getElementType().isF32() || !outTy.getElementType().isF32() ||
-        inTy.getShape() != outTy.getShape())
+    Type elemTy = inTy.getElementType();
+    if ((!elemTy.isF32() && !elemTy.isF16()) ||
+        elemTy != outTy.getElementType() || inTy.getShape() != outTy.getShape())
       return failure();
     if (!isUnitTrailingStride(inTy) || !isUnitTrailingStride(outTy))
       return failure();
 
     ArrayRef<int64_t> shape = inTy.getShape();
     int64_t rank = shape.size();
+    if (rank < 2)
+      return failure();
     int64_t N = shape.back();
-    if (rank < 2 || N < 32)
+    if (N < 32)
       return failure();
     int64_t outerRows = 1;
     for (int64_t d = 0; d < rank - 1; ++d)
@@ -755,17 +591,30 @@ struct LowerGenericErfToVectorPattern
     int64_t tailN = N - mainN;
 
     Location loc = op.getLoc();
-    Type f32Ty = rewriter.getF32Type();
-    auto vecTy = VectorType::get({VF}, f32Ty);
+    auto vecTy = VectorType::get({VF}, elemTy);
     auto maskTy = VectorType::get({VF}, rewriter.getI1Type());
     Value c0 = arith::ConstantIndexOp::create(rewriter, loc, 0);
     Value c1 = arith::ConstantIndexOp::create(rewriter, loc, 1);
     Value cVF = arith::ConstantIndexOp::create(rewriter, loc, VF);
     Value cOuter = arith::ConstantIndexOp::create(rewriter, loc, outerRows);
     Value cMainN = arith::ConstantIndexOp::create(rewriter, loc, mainN);
-    Value fZero = arith::ConstantFloatOp::create(
-        rewriter, loc, rewriter.getF32Type(), APFloat(0.0f));
-    Value vZero = vector::BroadcastOp::create(rewriter, loc, vecTy, fZero);
+    auto compute = [&](OpBuilder &b, Location l, Value inputVec) {
+      IRMapping mapping;
+      mapping.map(body->getArgument(0), inputVec);
+      for (Operation &scalar : body->without_terminator()) {
+        for (Value v : scalar.getOperands()) {
+          if (!mapping.contains(v))
+            mapping.map(v, vector::BroadcastOp::create(
+                               b, l, VectorType::get({VF}, v.getType()), v)
+                               .getResult());
+        }
+        Operation *vec = scalar.clone(mapping);
+        vec->getResult(0).setType(
+            VectorType::get({VF}, scalar.getResult(0).getType()));
+        b.insert(vec);
+      }
+      return mapping.lookup(body->getTerminator()->getOperand(0));
+    };
 
     auto emitRow = [&](OpBuilder &b, Location l, Value rowIdx) {
       SmallVector<Value> outer = outerIndices(b, l, shape, rowIdx);
@@ -774,7 +623,7 @@ struct LowerGenericErfToVectorPattern
                            auto idxs = withCol(outer, k);
                            Value v = vector::LoadOp::create(fb, fl, vecTy,
                                                             input, idxs);
-                           Value r = math::ErfOp::create(fb, fl, v);
+                           Value r = compute(fb, fl, v);
                            vector::StoreOp::create(fb, fl, r, output, idxs);
                            scf::YieldOp::create(fb, fl);
                          });
@@ -783,9 +632,11 @@ struct LowerGenericErfToVectorPattern
             b, l, maskTy,
             ValueRange{arith::ConstantIndexOp::create(b, l, tailN)});
         auto idxs = withCol(outer, cMainN);
+        Value vZero =
+            arith::ConstantOp::create(b, l, vecTy, b.getZeroAttr(vecTy));
         Value v =
             vector::MaskedLoadOp::create(b, l, vecTy, input, idxs, mask, vZero);
-        Value r = math::ErfOp::create(b, l, v);
+        Value r = compute(b, l, v);
         vector::MaskedStoreOp::create(b, l, output, idxs, mask, r);
       }
     };
@@ -805,117 +656,17 @@ struct LowerGenericErfToVectorPattern
   }
 };
 
-// Lower a bufferized fused-GELU generic (f16 in/out) to RVV vector loops.
-struct LowerFusedGeluToVectorPattern
-    : public OpRewritePattern<linalg::GenericOp> {
-  using OpRewritePattern::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(linalg::GenericOp op,
-                                PatternRewriter &rewriter) const override {
-    if (!op.hasPureBufferSemantics() || op.getNumDpsInputs() != 1 ||
-        op.getNumDpsInits() != 1 || !isPureParallelGeneric(op))
-      return failure();
-    Block *body = op.getBody();
-    if (body->getOperations().size() != 11) // 3 consts + 7 ops + yield
-      return failure();
-    bool hasErf = false;
-    for (Operation &o : *body)
-      hasErf |= isa<math::ErfOp>(o);
-    if (!hasErf)
-      return failure();
-    auto maps = op.getIndexingMapsArray();
-    if (maps.size() != 2 || !maps[0].isIdentity() || !maps[1].isIdentity())
-      return failure();
-    Value input = op.getDpsInputs()[0];
-    Value output = op.getDpsInits()[0];
-    auto inTy = dyn_cast<MemRefType>(input.getType());
-    auto outTy = dyn_cast<MemRefType>(output.getType());
-    if (!inTy || !outTy || !inTy.hasStaticShape() || !outTy.hasStaticShape() ||
-        !inTy.getElementType().isF16() || !outTy.getElementType().isF16() ||
-        inTy.getShape() != outTy.getShape() || !isUnitTrailingStride(inTy) ||
-        !isUnitTrailingStride(outTy))
-      return failure();
-
-    ArrayRef<int64_t> shape = inTy.getShape();
-    int64_t rank = shape.size();
-    int64_t N = shape.back();
-    if (rank < 2 || N < 32)
-      return failure();
-    int64_t outerRows = 1;
-    for (int64_t d = 0; d < rank - 1; ++d)
-      outerRows *= shape[d];
-    constexpr int64_t VF = 32;
-    int64_t mainN = (N / VF) * VF, tailN = N - mainN;
-
-    Location loc = op.getLoc();
-    FloatType f32Ty = rewriter.getF32Type(), f16Ty = rewriter.getF16Type();
-    auto f16Vec = VectorType::get({VF}, f16Ty);
-    auto f32Vec = VectorType::get({VF}, f32Ty);
-    auto maskTy = VectorType::get({VF}, rewriter.getI1Type());
-    Value c0 = arith::ConstantIndexOp::create(rewriter, loc, 0);
-    Value c1 = arith::ConstantIndexOp::create(rewriter, loc, 1);
-    Value cVF = arith::ConstantIndexOp::create(rewriter, loc, VF);
-    Value cOuter = arith::ConstantIndexOp::create(rewriter, loc, outerRows);
-    Value cMainN = arith::ConstantIndexOp::create(rewriter, loc, mainN);
-    auto splat = [&](float v) {
-      Value s =
-          arith::ConstantFloatOp::create(rewriter, loc, f32Ty, APFloat(v));
-      return vector::BroadcastOp::create(rewriter, loc, f32Vec, s).getResult();
-    };
-    Value vHalf = splat(0.5f), vInv = splat(0.70710677f), vOne = splat(1.0f);
-    Value hZero = arith::ConstantOp::create(rewriter, loc, f16Ty,
-                                            rewriter.getZeroAttr(f16Ty));
-    Value vHZero = vector::BroadcastOp::create(rewriter, loc, f16Vec, hZero);
-
-    auto compute = [&](OpBuilder &b, Location l, Value raw) -> Value {
-      Value x = arith::ExtFOp::create(b, l, f32Vec, raw);
-      Value h = arith::MulFOp::create(b, l, x, vHalf);
-      Value sc = arith::MulFOp::create(b, l, x, vInv);
-      Value e = math::ErfOp::create(b, l, sc);
-      Value p1 = arith::AddFOp::create(b, l, e, vOne);
-      Value pr = arith::MulFOp::create(b, l, h, p1);
-      return arith::TruncFOp::create(b, l, f16Vec, pr);
-    };
-
-    auto emitRow = [&](OpBuilder &b, Location l, Value rowIdx) {
-      SmallVector<Value> outer = outerIndices(b, l, shape, rowIdx);
-      scf::ForOp::create(
-          b, l, c0, cMainN, cVF, ValueRange{},
-          [&](OpBuilder &fb, Location fl, Value k, ValueRange) {
-            auto idxs = withCol(outer, k);
-            Value raw = vector::LoadOp::create(fb, fl, f16Vec, input, idxs);
-            vector::StoreOp::create(fb, fl, compute(fb, fl, raw), output, idxs);
-            scf::YieldOp::create(fb, fl);
-          });
-      if (tailN > 0) {
-        Value mask = vector::CreateMaskOp::create(
-            b, l, maskTy,
-            ValueRange{arith::ConstantIndexOp::create(b, l, tailN)});
-        auto idxs = withCol(outer, cMainN);
-        Value raw = vector::MaskedLoadOp::create(b, l, f16Vec, input, idxs,
-                                                 mask, vHZero);
-        vector::MaskedStoreOp::create(b, l, output, idxs, mask,
-                                      compute(b, l, raw));
-      }
-    };
-    if (outerRows > 1) {
-      scf::ParallelOp::create(rewriter, loc, ValueRange{c0}, ValueRange{cOuter},
-                              ValueRange{c1},
-                              [&](OpBuilder &pb, Location pl, ValueRange ivs) {
-                                emitRow(pb, pl, ivs[0]);
-                              });
-    } else {
-      emitRow(rewriter, loc, c0);
-    }
-    rewriter.eraseOp(op);
-    return success();
-  }
-};
 class LowerVectorSoftmaxErfPass
     : public PassWrapper<LowerVectorSoftmaxErfPass,
                          OperationPass<func::FuncOp>> {
 public:
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerVectorSoftmaxErfPass)
+  LowerVectorSoftmaxErfPass() = default;
+  LowerVectorSoftmaxErfPass(const LowerVectorSoftmaxErfPass &other)
+      : PassWrapper(other) {}
+  Option<bool> approximateErf{*this, "approximate-erf",
+                              llvm::cl::desc("Approximate vector FP32 erf"),
+                              llvm::cl::init(false)};
   StringRef getArgument() const final { return "lower-vector-softmax-erf"; }
   StringRef getDescription() const final {
     return "Lower bufferized linalg.softmax and elementwise math.erf to "
@@ -928,9 +679,27 @@ public:
   }
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    patterns.add<LowerSoftmaxToVectorPattern, LowerGenericErfToVectorPattern,
-                 LowerFusedGeluToVectorPattern>(&getContext());
+    patterns.add<LowerSoftmaxToVectorPattern, LowerUnaryToVectorPattern>(
+        &getContext());
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))
+      return signalPassFailure();
+    if (!approximateErf)
+      return;
+
+    // Only apply MLIR's erf approximation to vectorized FP32 operations.
+    SmallVector<Operation *> erfs;
+    getOperation().walk([&](math::ErfOp op) {
+      auto type = dyn_cast<VectorType>(op.getType());
+      if (type && type.getElementType().isF32())
+        erfs.push_back(op);
+    });
+    if (erfs.empty())
+      return;
+    RewritePatternSet approx(&getContext());
+    populatePolynomialApproximateErfPattern(approx);
+    GreedyRewriteConfig config;
+    config.setStrictness(GreedyRewriteStrictness::ExistingOps);
+    if (failed(applyOpPatternsGreedily(erfs, std::move(approx), config)))
       signalPassFailure();
   }
 };

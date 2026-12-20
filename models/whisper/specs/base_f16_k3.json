@@ -13,7 +13,7 @@
   "kv_cache": true,
   "last_logits_only": true,
   "vocab_size": 51865,
-  "max_token_len": 32,
+  "max_token_len": 448,
   "mel_bins": 80,
   "audio_frames": 3000,
   "enc_seq": 1500,

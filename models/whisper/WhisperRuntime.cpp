@@ -229,9 +229,10 @@ public:
           nextShape.audioFrames != kAudioFrames)
         throw std::invalid_argument(
             "WhisperRuntime: manifest mel shape must be 80x3000");
-      if (nextShape.maxTokenLength < 2)
+      if (nextShape.maxTokenLength < 2 ||
+          nextShape.maxTokenLength > kMaxTokenLength)
         throw std::invalid_argument(
-            "WhisperRuntime: max_token_len must be at least 2");
+            "WhisperRuntime: max_token_len must be in [2, 448]");
       if (nextShape.sotToken >= static_cast<int>(nextShape.vocabSize) ||
           nextShape.eotToken >= static_cast<int>(nextShape.vocabSize))
         throw std::invalid_argument(
@@ -397,8 +398,6 @@ public:
                                       const WhisperProgressCallback &progress) {
     std::lock_guard<std::mutex> lock(mutex);
     ensureLoadedUnlocked();
-    lastEncoderMs = 0.0;
-    lastDecoderMs = 0.0;
     validateAudio(audio);
     if (maxTokens <= 0 || maxTokens >= static_cast<int>(shape.maxTokenLength))
       throw std::invalid_argument("max_tokens must be between 1 and " +
@@ -414,8 +413,10 @@ public:
 
     const auto preprocessStart = Clock::now();
     dap::Audio<double, 1> rawAudio(audio.uri);
+    // The DAP wrapper returns an allocated memref through this descriptor.
     MemRef<float, 3> audioInput(
-        std::vector<std::size_t>{1, shape.melBins, shape.audioFrames});
+        std::vector<std::size_t>{1, shape.melBins, shape.audioFrames}, false,
+        0);
     dap::whisperPreprocess(&rawAudio, &audioInput);
     result.timings.preprocessMs = milliseconds(Clock::now() - preprocessStart);
 
@@ -424,8 +425,7 @@ public:
     if (shape.encoderCache) {
       const auto encoderStart = Clock::now();
       encoderF16(&encoderState, encoderParamsF16.get(), &audioInput);
-      lastEncoderMs = milliseconds(Clock::now() - encoderStart);
-      result.timings.inferenceMs += lastEncoderMs;
+      result.timings.inferenceMs += milliseconds(Clock::now() - encoderStart);
     }
     std::unique_ptr<detail::CacheState> kvState;
     if (shape.kvCache)
@@ -464,18 +464,21 @@ public:
                            encoderState, currentToken, *kvState);
           detail::updateState(*kvState, *kvStepResult);
         }
-      } else if (shape.encoderCache)
+      } else if (shape.encoderCache) {
         forwardF16(&outputs[1], decoderParamsF16.get(), &encoderState,
                    &decoderTokens);
-      else if (shape.f16Weights)
-        forwardF16(outputs, paramsF16.get(), &audioInput, &decoderTokens);
-      else
-        forward(outputs, params.get(), &audioInput, &decoderTokens);
+      } else {
+        // Combined graphs may reuse their input buffer as scratch space.
+        // Preserve the preprocessed features for the next decoding step.
+        MemRef<float, 3> stepAudio(audioInput);
+        if (shape.f16Weights)
+          forwardF16(outputs, paramsF16.get(), &stepAudio, &decoderTokens);
+        else
+          forward(outputs, params.get(), &stepAudio, &decoderTokens);
+      }
       const auto inferenceEnd = Clock::now();
       const double inferenceMs = milliseconds(inferenceEnd - inferenceStart);
       result.timings.inferenceMs += inferenceMs;
-      if (shape.encoderCache)
-        lastDecoderMs += inferenceMs;
 
       const float *row =
           shape.kvCache ? (step == 0 ? kvInitResult->logits.getData()
@@ -506,11 +509,6 @@ public:
   bool isLoaded() const {
     std::lock_guard<std::mutex> lock(mutex);
     return hasModelUnlocked();
-  }
-
-  std::pair<double, double> stageTimingsMs() const {
-    std::lock_guard<std::mutex> lock(mutex);
-    return {lastEncoderMs, lastDecoderMs};
   }
 
   std::string getModelName() const {
@@ -600,8 +598,6 @@ private:
     loadedModelName.clear();
     shape = {};
     weightLoadSecs = 0.0;
-    lastEncoderMs = 0.0;
-    lastDecoderMs = 0.0;
   }
 
   mutable std::mutex mutex;
@@ -624,8 +620,6 @@ private:
   std::string loadedModelName;
   WhisperShape shape;
   double weightLoadSecs = 0.0;
-  double lastEncoderMs = 0.0;
-  double lastDecoderMs = 0.0;
 };
 
 WhisperRuntime::WhisperRuntime() : impl(std::make_unique<Impl>()) {}
@@ -650,9 +644,6 @@ std::string WhisperRuntime::weightsPath() const {
 std::string WhisperRuntime::vocabPath() const { return impl->getVocabPath(); }
 double WhisperRuntime::weightLoadSeconds() const {
   return impl->getWeightLoadSeconds();
-}
-std::pair<double, double> WhisperRuntime::stageTimingsMs() const {
-  return impl->stageTimingsMs();
 }
 std::size_t WhisperRuntime::maxTokenLength() const {
   return impl->getMaxTokenLength();

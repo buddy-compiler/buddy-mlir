@@ -2517,7 +2517,6 @@ void calc_first_octant_extend2(OpBuilder &opBuilder, Location loc, Value den,
               scf::YieldOp::create(b, loc);
             });
 
-        memref::DeallocOp::create(builder, loc, cs);
         scf::YieldOp::create(builder, loc);
       });
 
@@ -3082,7 +3081,19 @@ void sincos_2pibyn_half(OpBuilder &opBuilder, Location loc, Value n,
       });
 }
 
-// calcuate the twiddle factors for the input length
+// Keep the twiddle tables in two flat allocations. Views carry their
+// offsets explicitly so ownership analysis can see every allocation.
+static Value twiddleRow(OpBuilder &b, Location loc, Value table, Value row) {
+  Value width = memref::DimOp::create(b, loc, table, 1);
+  auto ty = MemRefType::get(
+      {ShapedType::kDynamic}, b.getF64Type(),
+      StridedLayoutAttr::get(b.getContext(), ShapedType::kDynamic, {1}));
+  return memref::SubViewOp::create(
+      b, loc, ty, table, ArrayRef<OpFoldResult>{row, b.getIndexAttr(0)},
+      ArrayRef<OpFoldResult>{b.getIndexAttr(1), width},
+      ArrayRef<OpFoldResult>{b.getIndexAttr(1), b.getIndexAttr(1)});
+}
+
 Value rfftp_comp_twiddle(OpBuilder &opBuilder, Location loc, Value length,
                          Value Rfftp_fctdata_fct, Value Rfftp_fctdata_tw,
                          Value Rfftp_fctdata_tws, Value Rfftp_plan_length,
@@ -3161,8 +3172,8 @@ Value rfftp_comp_twiddle(OpBuilder &opBuilder, Location loc, Value length,
                           Value twid_b =
                               memref::LoadOp::create(b3, loc, twid, j2_l1_i_p1);
 
-                          Value fct_k = memref::LoadOp::create(
-                              b3, loc, Rfftp_fctdata_tw, k);
+                          Value fct_k =
+                              twiddleRow(b3, loc, Rfftp_fctdata_tw, k);
 
                           memref::StoreOp::create(b3, loc, twid_a, fct_k, tw_a);
                           memref::StoreOp::create(b3, loc, twid_b, fct_k, tw_b);
@@ -3180,8 +3191,7 @@ Value rfftp_comp_twiddle(OpBuilder &opBuilder, Location loc, Value length,
 
         scf::IfOp::create(
             builder, loc, condition2, [&](OpBuilder &b, Location loc) {
-              Value fct_k =
-                  memref::LoadOp::create(b, loc, Rfftp_fctdata_tws, k);
+              Value fct_k = twiddleRow(b, loc, Rfftp_fctdata_tws, k);
               Value c_f0 =
                   ConstantFloatOp::create(b, loc, f64Ty, APFloat(double(0.0)));
               Value c_f1 =
@@ -3232,8 +3242,6 @@ Value rfftp_comp_twiddle(OpBuilder &opBuilder, Location loc, Value length,
         scf::YieldOp::create(builder, loc, l1_next);
       });
 
-  memref::DeallocOp::create(opBuilder, loc, twid);
-
   return c0;
 }
 
@@ -3259,15 +3267,15 @@ std::vector<Value> make_rfftp_plan(OpBuilder &opBuilder, Location loc,
   Value length_2 = arith::MulIOp::create(opBuilder, loc, length, c2);
 
   MemRefType type = MemRefType::get(NFCT_num, indexTy);
-  //   MemRefType type1 = MemRefType::get(length_num2, f64Ty);
-  MemRefType type1 = MemRefType::get(ShapedType::kDynamic, f64Ty);
-  MemRefType type2 = MemRefType::get(NFCT_num, type1);
+  MemRefType type2 = MemRefType::get({NFCT_num, ShapedType::kDynamic}, f64Ty);
   MemRefType type3 = MemRefType::get(1, indexTy);
   MemRefType type4 = MemRefType::get(1, f64Ty);
 
   Value Rfftp_fctdata_fct = memref::AllocOp::create(opBuilder, loc, type);
-  Value Rfftp_fctdata_tw = memref::AllocOp::create(opBuilder, loc, type2);
-  Value Rfftp_fctdata_tws = memref::AllocOp::create(opBuilder, loc, type2);
+  Value Rfftp_fctdata_tw =
+      memref::AllocOp::create(opBuilder, loc, type2, ValueRange{length_2});
+  Value Rfftp_fctdata_tws =
+      memref::AllocOp::create(opBuilder, loc, type2, ValueRange{length_2});
   Value Rfftp_plan_length = memref::AllocOp::create(opBuilder, loc, type3);
   Value Rfftp_plan_nfct = memref::AllocOp::create(opBuilder, loc, type3);
   Value Rfftp_plan_mem = memref::AllocOp::create(opBuilder, loc, type4);
@@ -3279,13 +3287,6 @@ std::vector<Value> make_rfftp_plan(OpBuilder &opBuilder, Location loc,
       opBuilder, loc, c0, NFCT, c1, ValueRange{},
       [&](OpBuilder &builder, Location loc, Value i, ValueRange iargs) {
         memref::StoreOp::create(builder, loc, c0, Rfftp_fctdata_fct, i);
-
-        Value tw_i = memref::AllocOp::create(builder, loc, type1,
-                                             /*dynamicOperands=*/length_2);
-        memref::StoreOp::create(builder, loc, tw_i, Rfftp_fctdata_tw, i);
-        Value tws_i = memref::AllocOp::create(builder, loc, type1,
-                                              /*dynamicOperands=*/length_2);
-        memref::StoreOp::create(builder, loc, tws_i, Rfftp_fctdata_tws, i);
 
         scf::YieldOp::create(builder, loc);
       });
@@ -3475,7 +3476,7 @@ void rfftp_forward(OpBuilder &opBuilder, Location loc, Value Rfftp_fctdata_fct,
               Value ido = arith::DivSIOp::create(b, loc, n, l1_old);
               Value l1 = arith::DivSIOp::create(b, loc, l1_old, ip);
 
-              Value tw = memref::LoadOp::create(b, loc, Rfftp_fctdata_tw, k);
+              Value tw = twiddleRow(b, loc, Rfftp_fctdata_tw, k);
 
               Value condition1 = arith::CmpIOp::create(
                   b, loc, arith::CmpIPredicate::eq, ip, c4);
@@ -3515,7 +3516,7 @@ void rfftp_forward(OpBuilder &opBuilder, Location loc, Value Rfftp_fctdata_fct,
                                       scf::YieldOp::create(b5, loc);
                                     },
                                     [&](OpBuilder &b5, Location loc) {
-                                      Value tws = memref::LoadOp::create(
+                                      Value tws = twiddleRow(
                                           b5, loc, Rfftp_fctdata_tws, k);
                                       radfg(b5, loc, p1_raw, p2_raw, tw, tws,
                                             ido, ip, l1);
@@ -3539,7 +3540,6 @@ void rfftp_forward(OpBuilder &opBuilder, Location loc, Value Rfftp_fctdata_fct,
             });
 
         copy_and_norm(builder, loc, c, p1_raw, n, fct, flag);
-        memref::DeallocOp::create(builder, loc, ch);
 
         scf::YieldOp::create(builder, loc);
       });
@@ -3661,21 +3661,6 @@ Value spectrogram(PatternRewriter &rewriter, Location loc, Value f0, Value c0,
         scf::YieldOp::create(builder, loc, timestepNext);
       });
 
-  // Free RFFT plan allocations.
-  Value c25 = ConstantIndexOp::create(rewriter, loc, 25);
-  scf::ForOp::create(rewriter, loc, c0, c25, c1, ValueRange{},
-                     [&](OpBuilder &fb, Location fl, Value i, ValueRange) {
-                       Value tw_i =
-                           memref::LoadOp::create(fb, fl, rfftPlan[1], i);
-                       Value tws_i =
-                           memref::LoadOp::create(fb, fl, rfftPlan[2], i);
-                       memref::DeallocOp::create(fb, fl, tw_i);
-                       memref::DeallocOp::create(fb, fl, tws_i);
-                       scf::YieldOp::create(fb, fl);
-                     });
-  for (Value v : rfftPlan)
-    memref::DeallocOp::create(rewriter, loc, v);
-
   // Mel filterbank projection + log10, computed directly on buffers:
   //   logSpec[m, j] = log10(max(1e-10, sum_k melT[m, k] * spec[j, k]))
   // Zero (silence) frames have an exact all-zero power spectrum, so their
@@ -3771,8 +3756,6 @@ Value spectrogram(PatternRewriter &rewriter, Location loc, Value f0, Value c0,
             });
         scf::YieldOp::create(jb, jl);
       });
-  memref::DeallocOp::create(rewriter, loc, melFiltersT);
-  memref::DeallocOp::create(rewriter, loc, spectrogram);
 
   return bufferization::ToTensorOp::create(
       rewriter, loc, RankedTensorType::get({80, 3001}, f64Ty), logSpecMem,

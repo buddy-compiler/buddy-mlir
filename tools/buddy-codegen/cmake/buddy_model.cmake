@@ -178,7 +178,7 @@ function(_buddy_rvv_cross_plugins)
               ${_cross_link_libs}
               "${RISCV_LLVM_BUILD_DIR}/lib/libLLVMSupport.a"
               "${RISCV_LLVM_BUILD_DIR}/lib/libLLVMDemangle.a"
-              -ldl -lpthread -lm
+              -ldl -lpthread
       DEPENDS "${_obj}" ${_objs} ${MDL_RISCV_RUNTIME_LINK_LIBS}
       COMMENT "[${MDL_NAME}] riscv64: linking ${_out}${CMAKE_SHARED_LIBRARY_SUFFIX}"
       VERBATIM)
@@ -223,7 +223,8 @@ endfunction()
 #   [RUNTIME_LINK_LIBS <list>]              extra libraries for runner static lib
 #   [RISCV_RUNTIME_LINK_LIBS <list>]        cross-plugin-only static library targets
 #   [TEMPLATE_PARTITION_CAPABLE ON|OFF]     supports template partitioning
-#   [SINGLE_FORWARD_IME ON|OFF]            select K3 FP16 IME GEMM lowering
+#   [SINGLE_FORWARD_STAGES <list>]          named forward/subgraph pairs
+#   [LOWER_ENV <list>]                      model-specific lowering environment
 # )
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -388,8 +389,8 @@ function(buddy_add_model)
   cmake_parse_arguments(
     MDL                                      # prefix
     ""                                       # flags
-    "NAME;SPEC;RUNNER_SRC;RUNNER_PLUGIN_SRC;RUNNER_HDR;MODEL_PLUGIN_SRC;MODEL_PLUGIN_LIBRARY;HF_CONFIG;LOCAL_MODEL;BUILD_DIR;MLIR_DIR;NUM_THREADS;LLC_ATTRS;COMPILE_JOBS;TIERED_KV_CACHE;MODEL_KIND;IMPORT_SCRIPT;LOWER_SCRIPT;MANIFEST_SCRIPT;LOCAL_MODEL_ENV;MODEL_SO_NAME;TEMPLATE_PARTITION_CAPABLE;SINGLE_FORWARD_IME;SINGLE_FORWARD_SPLIT;SINGLE_FORWARD_KV;SINGLE_FORWARD_SKIP_AFFINE_FUSION"
-    "EXTRA_SRCS;TIERED_CACHE_SIZES;ASSET_FILES;RUNTIME_LINK_LIBS;RISCV_RUNTIME_LINK_LIBS" # multi-value
+    "NAME;SPEC;RUNNER_SRC;RUNNER_PLUGIN_SRC;RUNNER_HDR;MODEL_PLUGIN_SRC;MODEL_PLUGIN_LIBRARY;HF_CONFIG;LOCAL_MODEL;BUILD_DIR;MLIR_DIR;NUM_THREADS;LLC_ATTRS;COMPILE_JOBS;TIERED_KV_CACHE;MODEL_KIND;IMPORT_SCRIPT;LOWER_SCRIPT;MANIFEST_SCRIPT;LOCAL_MODEL_ENV;MODEL_SO_NAME;TEMPLATE_PARTITION_CAPABLE"
+    "EXTRA_SRCS;TIERED_CACHE_SIZES;ASSET_FILES;RUNTIME_LINK_LIBS;RISCV_RUNTIME_LINK_LIBS;SINGLE_FORWARD_STAGES;LOWER_ENV" # multi-value
     ${ARGN}
   )
 
@@ -413,9 +414,7 @@ function(buddy_add_model)
     string(APPEND _MDL_RISCV_MATTR ",+zfh,+zvfh")
   endif()
   if(IS_RVV_CROSSCOMPILE)
-    if(NOT MDL_LLC_ATTRS)
-      set(MDL_LLC_ATTRS "-march=riscv64 -mattr=${_MDL_RISCV_MATTR} -mtriple=riscv64-unknown-linux-gnu")
-    endif()
+    set(MDL_LLC_ATTRS "-march=riscv64 -mattr=${_MDL_RISCV_MATTR} -mtriple=riscv64-unknown-linux-gnu")
   elseif(NOT MDL_LLC_ATTRS)
     if(HAVE_LOCAL_RVV)
       set(MDL_LLC_ATTRS "-march=riscv64 -mcpu=native -mattr=${_MDL_RISCV_MATTR}")
@@ -1058,13 +1057,11 @@ function(buddy_add_model)
   set(OBJ_FILES)
   set(MLIR_COMPILE_DEPS)
   if(MDL_MODEL_KIND STREQUAL "single_forward")
-    if(MDL_SINGLE_FORWARD_SPLIT)
-      if(MDL_SINGLE_FORWARD_KV)
-        set(_split_stages encoder kv_init kv_step)
-      else()
-        set(_split_stages encoder decoder)
+    if(MDL_SINGLE_FORWARD_STAGES)
+      if(NOT MDL_LOWER_SCRIPT OR MDL_LAYER_PARTITION)
+        message(FATAL_ERROR "Named stages require LOWER_SCRIPT and cannot use layer partitioning")
       endif()
-      foreach(_stage ${_split_stages})
+      foreach(_stage ${MDL_SINGLE_FORWARD_STAGES})
         list(APPEND OBJ_FILES
           "${BIN}/${_stage}_forward.o"
           "${BIN}/${_stage}_subgraph.o")
@@ -1130,11 +1127,9 @@ function(buddy_add_model)
     endif()
 
     set(_SINGLE_FORWARD_IMPORT_ARGS)
-    if(MDL_SINGLE_FORWARD_SPLIT)
-      list(APPEND _SINGLE_FORWARD_IMPORT_ARGS --split-encoder-decoder)
-      set(_SINGLE_FORWARD_MLIR_DIR "${BIN}")
+    if(MDL_SINGLE_FORWARD_STAGES)
       set(_SINGLE_FORWARD_BYPRODUCTS "${BIN}/arg0.data")
-      foreach(_stage ${_split_stages})
+      foreach(_stage ${MDL_SINGLE_FORWARD_STAGES})
         list(APPEND _SINGLE_FORWARD_BYPRODUCTS
           "${BIN}/${_stage}_forward.mlir"
           "${BIN}/${_stage}_subgraph.mlir")
@@ -1168,108 +1163,41 @@ function(buddy_add_model)
       VERBATIM
     )
 
-    if(MDL_SINGLE_FORWARD_SPLIT)
-      get_filename_component(_SINGLE_FORWARD_CODEGEN_DIR
-        "${MDL_IMPORT_SCRIPT}" DIRECTORY)
-      foreach(_stage ${_split_stages})
-        set(_stage_ime OFF)
-        set(_stage_skip_batch OFF)
-        set(_stage_skip_affine_fusion OFF)
-        set(_stage_fuse_tb OFF)
-        set(_stage_elim_zero OFF)
-        set(_stage_elim_copy OFF)
-        set(_stage_decode_tb OFF)
-        if(_stage STREQUAL "encoder")
-          set(_stage_ime "${MDL_SINGLE_FORWARD_IME}")
-          set(_stage_skip_affine_fusion
-              "${MDL_SINGLE_FORWARD_SKIP_AFFINE_FUSION}")
-          if(MDL_SINGLE_FORWARD_KV AND MDL_SINGLE_FORWARD_IME)
-            set(_stage_fuse_tb ON)
-            set(_stage_elim_zero ON)
-          endif()
-        elseif(_stage STREQUAL "kv_init")
-          if(MDL_SINGLE_FORWARD_IME)
-            set(_stage_ime ON)
-            set(_stage_skip_affine_fusion ON)
-            set(_stage_fuse_tb ON)
-            set(_stage_elim_zero ON)
-            set(_stage_elim_copy ON)
-            set(_stage_decode_tb ON)
-          endif()
-        elseif(_stage STREQUAL "kv_step")
-          # Static cache views can have non-unit inner stride; the current
-          # batch-matmul vectorizer emits an invalid vector.load for them.
-          set(_stage_skip_batch ON)
-          if(MDL_SINGLE_FORWARD_IME)
-            set(_stage_skip_affine_fusion ON)
-            set(_stage_fuse_tb ON)
-            set(_stage_elim_zero ON)
-            set(_stage_elim_copy ON)
-            set(_stage_decode_tb ON)
-          endif()
-        endif()
-        add_custom_command(
-          OUTPUT "${BIN}/${_stage}_forward.o"
-          COMMAND ${CMAKE_COMMAND} -E env
-                  "PYTHON=${Python3_EXECUTABLE}"
-                  "BUDDY_WHISPER_PIPELINE=single_forward"
-                  "BUDDY_SINGLE_FORWARD_IME=OFF"
-                  bash "${_SINGLE_FORWARD_CODEGEN_DIR}/lower_to_obj.sh"
-                  "${BUDDY_BINARY_DIR}/buddy-opt" "${LLVM_TOOLS_BINARY_DIR}"
-                  "${BIN}/${_stage}_forward.mlir"
-                  "${BIN}/${_stage}_forward.o"
-                  "${MDL_NUM_THREADS}" ${MDL_LLC_ATTRS_LIST}
-          DEPENDS "${IMPORT_STAMP}"
-                  "${_SINGLE_FORWARD_CODEGEN_DIR}/lower_to_obj.sh"
-                  "${BUDDY_CODEGEN_DIR}/compile_pipeline.py"
-                  buddy-opt ${LLVM_TOOLS_BINARY_DIR}/llc
-          COMMENT "[${MDL_NAME}] Compiling ${_stage} forward wrapper"
-          VERBATIM)
-        add_custom_command(
-          OUTPUT "${BIN}/${_stage}_subgraph.o"
-          COMMAND ${CMAKE_COMMAND} -E env
-                  "PYTHON=${Python3_EXECUTABLE}"
-                  "BUDDY_WHISPER_PIPELINE=single_forward"
-                  "BUDDY_SINGLE_FORWARD_IME=${_stage_ime}"
-                  "BUDDY_SINGLE_FORWARD_SKIP_BATCH=${_stage_skip_batch}"
-                  "BUDDY_SINGLE_FORWARD_SKIP_AFFINE_FUSION=${_stage_skip_affine_fusion}"
-                  "BUDDY_SINGLE_FORWARD_FUSE_TB=${_stage_fuse_tb}"
-                  "BUDDY_SINGLE_FORWARD_ELIM_ZERO=${_stage_elim_zero}"
-                  "BUDDY_SINGLE_FORWARD_ELIM_COPY=${_stage_elim_copy}"
-                  "BUDDY_SINGLE_FORWARD_DECODE_TB=${_stage_decode_tb}"
-                  bash "${_SINGLE_FORWARD_CODEGEN_DIR}/lower_to_obj.sh"
-                  "${BUDDY_BINARY_DIR}/buddy-opt" "${LLVM_TOOLS_BINARY_DIR}"
-                  "${BIN}/${_stage}_subgraph.mlir"
-                  "${BIN}/${_stage}_subgraph.o"
-                  "${MDL_NUM_THREADS}" ${MDL_LLC_ATTRS_LIST}
-          DEPENDS "${IMPORT_STAMP}"
-                  "${_SINGLE_FORWARD_CODEGEN_DIR}/lower_to_obj.sh"
-                  "${BUDDY_CODEGEN_DIR}/compile_pipeline.py"
-                  buddy-opt ${LLVM_TOOLS_BINARY_DIR}/llc
-          COMMENT "[${MDL_NAME}] Compiling ${_stage} compute graph"
-          VERBATIM)
-      endforeach()
-    else()
-    add_custom_command(
-      OUTPUT "${_SINGLE_FORWARD_MLIR_DIR}/forward.o"
-      COMMAND ${LLVM_TOOLS_BINARY_DIR}/mlir-opt
-                "${_SINGLE_FORWARD_MLIR_DIR}/forward.mlir"
-                -pass-pipeline "builtin.module(func.func(tosa-to-linalg-named, tosa-to-linalg, tosa-to-tensor, tosa-to-arith), empty-tensor-to-alloc-tensor, convert-elementwise-to-linalg)" |
-              ${BUDDY_BINARY_DIR}/buddy-opt
-                -pass-pipeline "builtin.module(func.func(buffer-deallocation-simplification, convert-linalg-to-loops),matmul-parallel-vectorization-optimize, batchmatmul-optimize, eliminate-empty-tensors, func.func(llvm-request-c-wrappers),convert-scf-to-openmp, convert-openmp-to-llvm, convert-math-to-llvm, convert-math-to-libm, convert-scf-to-cf,  convert-arith-to-llvm, expand-strided-metadata, finalize-memref-to-llvm, convert-func-to-llvm, reconcile-unrealized-casts)" |
-              ${LLVM_TOOLS_BINARY_DIR}/mlir-translate -mlir-to-llvmir |
-              ${LLVM_TOOLS_BINARY_DIR}/llvm-as |
-              ${LLVM_TOOLS_BINARY_DIR}/llc -filetype=obj -relocation-model=pic
-                ${MDL_LLC_ATTRS_LIST}
-                -O0 -o "${_SINGLE_FORWARD_MLIR_DIR}/forward.o"
-      DEPENDS "${IMPORT_STAMP}" buddy-opt
-        ${LLVM_TOOLS_BINARY_DIR}/llc
-      COMMENT "[${MDL_NAME}] Stage 2: forward.mlir -> forward.o"
-      VERBATIM)
+    if(NOT MDL_SINGLE_FORWARD_STAGES)
+      add_custom_command(
+        OUTPUT "${_SINGLE_FORWARD_MLIR_DIR}/forward.o"
+        COMMAND ${LLVM_TOOLS_BINARY_DIR}/mlir-opt
+                  "${_SINGLE_FORWARD_MLIR_DIR}/forward.mlir"
+                  -pass-pipeline "builtin.module(func.func(tosa-to-linalg-named, tosa-to-linalg, tosa-to-tensor, tosa-to-arith), empty-tensor-to-alloc-tensor, convert-elementwise-to-linalg)" |
+                ${BUDDY_BINARY_DIR}/buddy-opt
+                  -pass-pipeline "builtin.module(func.func(buffer-deallocation-simplification, convert-linalg-to-loops),matmul-parallel-vectorization-optimize, batchmatmul-optimize, eliminate-empty-tensors, func.func(llvm-request-c-wrappers),convert-scf-to-openmp, convert-openmp-to-llvm, convert-math-to-llvm, convert-math-to-libm, convert-scf-to-cf,  convert-arith-to-llvm, expand-strided-metadata, finalize-memref-to-llvm, convert-func-to-llvm, reconcile-unrealized-casts)" |
+                ${LLVM_TOOLS_BINARY_DIR}/mlir-translate -mlir-to-llvmir |
+                ${LLVM_TOOLS_BINARY_DIR}/llvm-as |
+                ${LLVM_TOOLS_BINARY_DIR}/llc -filetype=obj -relocation-model=pic
+                  ${MDL_LLC_ATTRS_LIST}
+                  -O0 -o "${_SINGLE_FORWARD_MLIR_DIR}/forward.o"
+        DEPENDS "${IMPORT_STAMP}" buddy-opt
+          ${LLVM_TOOLS_BINARY_DIR}/llc
+        COMMENT "[${MDL_NAME}] Stage 2: forward.mlir -> forward.o"
+        VERBATIM)
     endif()
 
-    if(MDL_SINGLE_FORWARD_SPLIT)
-      # Both stage objects were added above.
+    if(MDL_SINGLE_FORWARD_STAGES)
+      foreach(_obj IN LISTS OBJ_FILES)
+        get_filename_component(_name "${_obj}" NAME_WE)
+        add_custom_command(
+          OUTPUT "${_obj}"
+          COMMAND ${CMAKE_COMMAND} -E env "PYTHON=${Python3_EXECUTABLE}"
+                  ${MDL_LOWER_ENV} bash "${MDL_LOWER_SCRIPT}"
+                  "${BUDDY_BINARY_DIR}/buddy-opt" "${LLVM_TOOLS_BINARY_DIR}"
+                  "${BIN}/${_name}.mlir" "${_obj}"
+                  "${MDL_NUM_THREADS}" ${MDL_LLC_ATTRS_LIST}
+          DEPENDS "${IMPORT_STAMP}" "${MDL_LOWER_SCRIPT}"
+                  "${BUDDY_CODEGEN_DIR}/compile_pipeline.py"
+                  buddy-opt ${LLVM_TOOLS_BINARY_DIR}/llc
+          COMMENT "[${MDL_NAME}] Compiling ${_name}"
+          VERBATIM)
+      endforeach()
     elseif(MDL_LAYER_PARTITION)
       get_filename_component(
         _SINGLE_FORWARD_CODEGEN_DIR
@@ -1288,7 +1216,7 @@ function(buddy_add_model)
       add_custom_command(
         OUTPUT "${BIN}/subgraph0.o"
         COMMAND ${CMAKE_COMMAND} -E env "PYTHON=${Python3_EXECUTABLE}"
-                bash "${MDL_LOWER_SCRIPT}"
+                ${MDL_LOWER_ENV} bash "${MDL_LOWER_SCRIPT}"
                 "${BUDDY_BINARY_DIR}/buddy-opt" "${LLVM_TOOLS_BINARY_DIR}"
                 "${BIN}/subgraph0.mlir" "${BIN}/subgraph0.o"
                 "${MDL_NUM_THREADS}" ${MDL_LLC_ATTRS_LIST}
@@ -1298,30 +1226,6 @@ function(buddy_add_model)
         COMMENT "[${MDL_NAME}] Stage 2: subgraph0.mlir -> subgraph0.o (${MDL_LOWER_SCRIPT})"
         VERBATIM)
     else()
-      if(MDL_SINGLE_FORWARD_IME)
-        get_filename_component(
-          _SINGLE_FORWARD_CODEGEN_DIR "${MDL_IMPORT_SCRIPT}" DIRECTORY)
-        set(_SINGLE_FORWARD_LOWER_SCRIPT
-          "${_SINGLE_FORWARD_CODEGEN_DIR}/lower_to_obj.sh")
-        add_custom_command(
-          OUTPUT "${BIN}/subgraph0.o"
-          COMMAND ${CMAKE_COMMAND} -E env
-                  "PYTHON=${Python3_EXECUTABLE}"
-                  "BUDDY_WHISPER_PIPELINE=single_forward"
-                  "BUDDY_SINGLE_FORWARD_IME=${MDL_SINGLE_FORWARD_IME}"
-                  bash "${_SINGLE_FORWARD_LOWER_SCRIPT}"
-                  "${BUDDY_BINARY_DIR}/buddy-opt"
-                  "${LLVM_TOOLS_BINARY_DIR}"
-                  "${BIN}/subgraph0.mlir"
-                  "${BIN}/subgraph0.o"
-                  "${MDL_NUM_THREADS}"
-                  ${MDL_LLC_ATTRS_LIST}
-          DEPENDS "${IMPORT_STAMP}" "${_SINGLE_FORWARD_LOWER_SCRIPT}"
-                  "${BUDDY_CODEGEN_DIR}/compile_pipeline.py"
-                  buddy-opt ${LLVM_TOOLS_BINARY_DIR}/llc
-          COMMENT "[${MDL_NAME}] Stage 2: checked single-forward lowering"
-          VERBATIM)
-      else()
       add_custom_command(
         OUTPUT "${BIN}/subgraph0.o"
         COMMAND ${LLVM_TOOLS_BINARY_DIR}/mlir-opt "${BIN}/subgraph0.mlir"
@@ -1370,7 +1274,6 @@ function(buddy_add_model)
           ${LLVM_TOOLS_BINARY_DIR}/llc
         COMMENT "[${MDL_NAME}] Stage 2: subgraph0.mlir -> subgraph0.o"
         VERBATIM)
-      endif()
     endif()
 
   elseif(MDL_BUILD_DIR)
@@ -1758,9 +1661,7 @@ function(buddy_add_model)
     list(APPEND MDL_STAGE4_DEPS ${RUNNER_PLUGIN_TARGET} ${MODEL_PLUGIN_TARGET})
   endif()
   if(MDL_MODEL_KIND STREQUAL "single_forward")
-    # The import stamp produces arg0.data as a byproduct. Make does not
-    # create a standalone rule for that byproduct in a fresh build.
-    list(APPEND MDL_STAGE4_DEPS "${IMPORT_STAMP}")
+    list(APPEND MDL_STAGE4_DEPS "${BIN}/arg0.data")
   endif()
   list(APPEND MDL_STAGE4_DEPS ${MDL_EXTRA_STAGE4_DEPS})
 

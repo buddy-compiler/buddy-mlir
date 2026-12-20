@@ -43,12 +43,21 @@ if(_whisper_threads_err OR NOT _whisper_num_threads)
   set(_whisper_num_threads 1)
 endif()
 
-set(WHISPER_SKIP_AFFINE_FUSION OFF)
-if(_whisper_kv_cache AND _whisper_ime)
-  # Fusing affine loops after all encoder GEMMs enter IME changes values in
-  # the first Whisper encoder block on K3. The KV graph uses all IME GEMMs
-  # and skips only that pass for its encoder.
-  set(WHISPER_SKIP_AFFINE_FUSION ON)
+set(_whisper_lower_args)
+if(_whisper_encoder_cache OR _whisper_ime)
+  set(_whisper_lower_args
+    LOWER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/codegen/lower_to_obj.sh"
+    LOWER_ENV "BUDDY_WHISPER_PIPELINE=single_forward"
+              "BUDDY_WHISPER_IME=${_whisper_ime}"
+              "BUDDY_WHISPER_KV=${_whisper_kv_cache}")
+endif()
+if(_whisper_kv_cache)
+  if(NOT _whisper_encoder_cache)
+    message(FATAL_ERROR "Whisper KV cache requires encoder_cache")
+  endif()
+  list(APPEND _whisper_lower_args SINGLE_FORWARD_STAGES encoder kv_init kv_step)
+elseif(_whisper_encoder_cache)
+  list(APPEND _whisper_lower_args SINGLE_FORWARD_STAGES encoder decoder)
 endif()
 
 if(_whisper_ime)
@@ -86,10 +95,7 @@ buddy_add_model(
   NAME whisper
   TEMPLATE_PARTITION_CAPABLE ON
   MODEL_KIND single_forward
-  SINGLE_FORWARD_IME "${_whisper_ime}"
-  SINGLE_FORWARD_SKIP_AFFINE_FUSION "${WHISPER_SKIP_AFFINE_FUSION}"
-  SINGLE_FORWARD_SPLIT "${_whisper_encoder_cache}"
-  SINGLE_FORWARD_KV "${_whisper_kv_cache}"
+  ${_whisper_lower_args}
   SPEC "${BUDDY_WHISPER_SPEC}"
   NUM_THREADS "${_whisper_num_threads}"
   RUNNER_SRC WhisperRunner.cpp

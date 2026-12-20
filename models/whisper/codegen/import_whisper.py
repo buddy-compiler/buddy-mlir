@@ -90,6 +90,32 @@ if not model_path:
 
 print(f"[import_whisper] Loading model from: {model_path}")
 
+
+def decompose_conv1d(
+    x,
+    weight,
+    bias,
+    stride,
+    padding,
+    dilation,
+    transposed,
+    output_padding,
+    groups,
+):
+    if x.ndim != 3 or transposed or not padding[0]:
+        return NotImplemented
+    x = torch.nn.functional.pad(x, (padding[0], padding[0]))
+    return torch.ops.aten.convolution.default(
+        x, weight, bias, stride, [0], dilation, False, output_padding, groups
+    )
+
+
+# Use the typed constant_pad_nd lowering for Whisper's FP16 convolutions.
+decompositions = dict(inductor_decomp)
+if precision == "f16":
+    decompositions[torch.ops.aten.convolution.default] = decompose_conv1d
+
+
 # Initialize the model from the specified model path.
 model = WhisperForConditionalGeneration.from_pretrained(model_path)
 model.config.use_cache = False
@@ -105,7 +131,7 @@ except (
 ) as _e:  # pragma: no cover - older transformers without this util
     print(f"[import_whisper] packed-sequence patch skipped: {_e}")
 
-if args.split_encoder_decoder:
+if args.split_encoder_decoder or spec.get("encoder_cache", False):
     if precision != "f16":
         raise ValueError("Split Whisper encoder/decoder requires FP16")
     from transformers.cache_utils import EncoderDecoderCache, StaticCache
@@ -115,8 +141,7 @@ if args.split_encoder_decoder:
     if kv_cache and not spec.get("last_logits_only", False):
         raise ValueError("Whisper KV cache requires last_logits_only")
 
-    if precision == "f16":
-        model = model.half()
+    model = model.half()
 
     class EncoderCore(torch.nn.Module):
         def __init__(self, inner):
@@ -124,9 +149,9 @@ if args.split_encoder_decoder:
             self.inner = inner
 
         def forward(self, input_features):
-            if precision == "f16":
-                input_features = input_features.half()
-            hidden = self.inner.model.encoder(input_features).last_hidden_state
+            hidden = self.inner.model.encoder(
+                input_features.half()
+            ).last_hidden_state
             return hidden.float()
 
     class DecoderCore(torch.nn.Module):
@@ -135,11 +160,9 @@ if args.split_encoder_decoder:
             self.inner = inner
 
         def forward(self, encoder_hidden_state, decoder_input_ids):
-            if precision == "f16":
-                encoder_hidden_state = encoder_hidden_state.half()
             result = self.inner(
                 encoder_outputs=BaseModelOutput(
-                    last_hidden_state=encoder_hidden_state
+                    last_hidden_state=encoder_hidden_state.half()
                 ),
                 decoder_input_ids=decoder_input_ids,
             )
@@ -175,7 +198,7 @@ if args.split_encoder_decoder:
     def export_stage(stage, module, inputs):
         compiler = DynamoCompiler(
             primary_registry=tosa.ops_registry,
-            aot_autograd_decomposition=inductor_decomp,
+            aot_autograd_decomposition=decompositions,
         )
         with torch.no_grad():
             graphs = compiler.importer(module, **inputs)
@@ -257,7 +280,7 @@ if args.split_encoder_decoder:
         )
         if init_bytes != spec["decoder_init_params_size"] * 2:
             raise ValueError("Whisper KV init parameters do not match spec")
-    expected_bytes = spec["params_size"] * (2 if precision == "f16" else 4)
+    expected_bytes = spec["params_size"] * 2
     if os.path.getsize(os.path.join(output_dir, "arg0.data")) != expected_bytes:
         raise ValueError("Split Whisper parameters do not match params_size")
     print("[import_whisper] Wrote split encoder and decoder graphs")
@@ -292,26 +315,10 @@ inputs = {
     "decoder_input_ids": decoder_input_ids,
 }
 
-# ── Work around a transformers tracing bug ───────────────────────────────────
-# transformers' masking_utils.find_packed_sequence_indices() keeps a
-# "packed-sequence" attention mask whenever it runs under tracing (its
-# `if not is_tracing(...): return None` single-sequence early-out is skipped).
-# Whisper decoding is always a single sequence, so this spurious mask gets baked
-# into the exported graph and collapses decoder self-attention to the diagonal
-# (every position attends only to itself) at run time, producing empty output.
-# Force the single-sequence behaviour (return None) before tracing.
-try:
-    import transformers.masking_utils as _mu
-
-    _mu.find_packed_sequence_indices = lambda *a, **k: None
-except (
-    Exception
-) as _e:  # pragma: no cover - older transformers without this util
-    print(f"[import_whisper] packed-sequence patch skipped: {_e}")
 # Initialize Dynamo Compiler with specific configurations as an importer.
 dynamo_compiler = DynamoCompiler(
     primary_registry=tosa.ops_registry,
-    aot_autograd_decomposition=inductor_decomp,
+    aot_autograd_decomposition=decompositions,
 )
 
 # Import the model into MLIR module and parameters.

@@ -87,9 +87,8 @@ add_custom_command(
     ${CMAKE_BINARY_DIR}/bin/buddy-opt ${CMAKE_CURRENT_SOURCE_DIR}/DAP-extend.mlir
       -extend-dap
       -one-shot-bufferize
+      -buffer-deallocation-pipeline
       -convert-linalg-to-loops
-      -canonicalize
-      -cse
       -convert-scf-to-cf
       -expand-strided-metadata
       -lower-affine

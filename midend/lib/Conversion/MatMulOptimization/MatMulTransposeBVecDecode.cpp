@@ -52,6 +52,14 @@ using namespace mlir;
 //===----------------------------------------------------------------------===//
 
 namespace {
+// vector.load and vector.maskedload both require a contiguous minor axis.
+static bool isUnitTrailingStride(MemRefType ty) {
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  return succeeded(ty.getStridesAndOffset(strides, offset)) &&
+         !strides.empty() && strides.back() == 1;
+}
+
 class MatMulTransposeBVecDecodePattern : public ConversionPattern {
 public:
   explicit MatMulTransposeBVecDecodePattern(MLIRContext *context,
@@ -393,15 +401,6 @@ private:
   int64_t nTile;
 };
 
-static bool isUnitTrailingStride3D(MemRefType ty) {
-  if (ty.getLayout().isIdentity())
-    return true;
-  SmallVector<int64_t> strides;
-  int64_t offset;
-  return succeeded(ty.getStridesAndOffset(strides, offset)) &&
-         strides.size() == 3 && strides[2] == 1;
-}
-
 static bool isBatchMatmulTransposeBMaps(linalg::BatchMatmulOp op) {
   auto maps = op.getIndexingMapsArray();
   if (maps.size() != 3)
@@ -448,13 +447,13 @@ static bool isSupportedDecodeBatchMatmul(linalg::BatchMatmulOp op) {
     return false;
   if (isBatchMatmulTransposeBMaps(op)) {
     int64_t K = aTy.getDimSize(2);
-    return K >= 32 && K % 32 == 0 && isUnitTrailingStride3D(aTy) &&
-           isUnitTrailingStride3D(bTy);
+    return K >= 32 && K % 32 == 0 && isUnitTrailingStride(aTy) &&
+           isUnitTrailingStride(bTy);
   }
   if (isBatchMatmulStandardMaps(op)) {
     int64_t N = bTy.getDimSize(2);
-    return N >= 32 && N % 32 == 0 && isUnitTrailingStride3D(bTy) &&
-           isUnitTrailingStride3D(cTy);
+    return N >= 32 && N % 32 == 0 && isUnitTrailingStride(bTy) &&
+           isUnitTrailingStride(cTy);
   }
   return false;
 }
@@ -764,6 +763,8 @@ void MatMulTransposeBVecDecodePass::runOnOperation() {
         auto cTy = dyn_cast<MemRefType>(op.getOutputs()[0].getType());
         if (!aTy || !bTy || !cTy || aTy.getRank() != 2 || bTy.getRank() != 2 ||
             cTy.getRank() != 2)
+          return true;
+        if (!isUnitTrailingStride(aTy) || !isUnitTrailingStride(bTy))
           return true;
         Type elemTy = aTy.getElementType();
         if ((!isa<Float32Type>(elemTy) && !isa<Float16Type>(elemTy)) ||

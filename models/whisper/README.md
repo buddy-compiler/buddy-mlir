@@ -44,8 +44,9 @@ IME lowering and 8 OpenMP threads). Use a separate build directory from
 the F32 variant. This spec exports separate one-time encoder, first-token
 (`kv_init`), and one-token step (`kv_step`) graphs with persistent static self-
 and cross-attention KV caches, FP16 weights/matrix ops, F32 audio inputs and
-logits ABI, and supports up to 31 generated tokens (`--max-tokens 1..31`).
-The CLI reports separate preprocess, encoder, and decoder timings.
+logits ABI. The decoder has 448 positions, including the start token.
+By default, CLI transcription ends at the end-of-text token or after 447 decoding
+steps. Pass `--max-tokens` only to request a shorter limit.
 
 The package contains `whisper.rax`, `whisper_model.so`,
 `whisper_runner.so`, `whisper_server.so`, `vocab.txt`, and the sample
@@ -57,8 +58,7 @@ the default payload mode embeds all of them in the `.rax`.
 ```bash
 ./build/bin/buddy-cli \
   --model ./build/models/whisper/whisper.rax \
-  --audio ./build/models/whisper/audio.wav \
-  --max-tokens 16
+  --audio ./build/models/whisper/audio.wav
 ```
 
 `--audio` accepts a local WAV file and defaults to `audio.wav` beside
@@ -74,7 +74,9 @@ Start the server with a Whisper package. The server discovers
   --host 127.0.0.1 --port 8080
 ```
 
-The endpoint accepts JSON containing a path on the server machine:
+The endpoint accepts JSON containing a path on the server machine.
+The server defaults to 64 decoding steps when the request omits `max_tokens`.
+Set `max_tokens` to 447 to allow the full decoder context for this variant.
 
 ```bash
 curl http://127.0.0.1:8080/v1/audio/transcriptions \
