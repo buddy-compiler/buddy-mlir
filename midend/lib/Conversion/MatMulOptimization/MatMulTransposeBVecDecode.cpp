@@ -14,11 +14,13 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// This file implements the Matmul_TransposeB vectorization for decode phase.
+// Transpose-B fusion, decode vectorization and opt-in FP16 batch matmul
+// vectorization. The batch kernels accumulate in FP32 and are kept separate
+// so existing decode pipelines retain their own batch matmul policy.
 //
 // Optimizations applied:
 //   - K-accumulator unrolling (--unroll=N): use N independent FMA accumulator
-//     vectors per output element to hide FMA latency (default 4).
+//     vectors per output element to hide FMA latency (default 1).
 //   - N-column tiling (--n-tile=N): process N output columns per parallel task,
 //     sharing A loads across columns to improve register reuse (default 1).
 //
@@ -42,6 +44,7 @@
 #include <mlir/Pass/Pass.h>
 #include <mlir/Transforms/DialectConversion.h>
 #include <mlir/Transforms/GreedyPatternRewriteDriver.h>
+#include <mlir/Transforms/WalkPatternRewriteDriver.h>
 
 #include "llvm/ADT/SmallVector.h"
 
@@ -52,14 +55,6 @@ using namespace mlir;
 //===----------------------------------------------------------------------===//
 
 namespace {
-// vector.load and vector.maskedload both require a contiguous minor axis.
-static bool isUnitTrailingStride(MemRefType ty) {
-  SmallVector<int64_t> strides;
-  int64_t offset;
-  return succeeded(ty.getStridesAndOffset(strides, offset)) &&
-         !strides.empty() && strides.back() == 1;
-}
-
 class MatMulTransposeBVecDecodePattern : public ConversionPattern {
 public:
   explicit MatMulTransposeBVecDecodePattern(MLIRContext *context,
@@ -401,77 +396,68 @@ private:
   int64_t nTile;
 };
 
-static bool isBatchMatmulTransposeBMaps(linalg::BatchMatmulOp op) {
-  auto maps = op.getIndexingMapsArray();
-  if (maps.size() != 3)
-    return false;
+//===----------------------------------------------------------------------===//
+// Opt-in FP16 batch matmul vectorization
+//===----------------------------------------------------------------------===//
+
+static bool hasBatchMatmulMaps(linalg::BatchMatmulOp op, bool transposeB) {
   auto ctx = op.getContext();
   auto b = getAffineDimExpr(0, ctx);
   auto m = getAffineDimExpr(1, ctx);
   auto n = getAffineDimExpr(2, ctx);
   auto k = getAffineDimExpr(3, ctx);
-  return maps == SmallVector<AffineMap>{AffineMap::get(4, 0, {b, m, k}, ctx),
-                                        AffineMap::get(4, 0, {b, n, k}, ctx),
-                                        AffineMap::get(4, 0, {b, m, n}, ctx)};
+  auto rhs = transposeB ? AffineMap::get(4, 0, {b, n, k}, ctx)
+                        : AffineMap::get(4, 0, {b, k, n}, ctx);
+  return op.getIndexingMapsArray() ==
+         SmallVector<AffineMap>{AffineMap::get(4, 0, {b, m, k}, ctx), rhs,
+                                AffineMap::get(4, 0, {b, m, n}, ctx)};
 }
 
-static bool isBatchMatmulStandardMaps(linalg::BatchMatmulOp op) {
-  auto maps = op.getIndexingMapsArray();
-  if (maps.size() != 3)
-    return false;
-  auto ctx = op.getContext();
-  auto b = getAffineDimExpr(0, ctx);
-  auto m = getAffineDimExpr(1, ctx);
-  auto n = getAffineDimExpr(2, ctx);
-  auto k = getAffineDimExpr(3, ctx);
-  return maps == SmallVector<AffineMap>{AffineMap::get(4, 0, {b, m, k}, ctx),
-                                        AffineMap::get(4, 0, {b, k, n}, ctx),
-                                        AffineMap::get(4, 0, {b, m, n}, ctx)};
-}
-
-static bool isSupportedDecodeBatchMatmul(linalg::BatchMatmulOp op) {
-  if (!op.hasPureBufferSemantics())
-    return false;
-  auto aTy = dyn_cast<MemRefType>(op.getInputs()[0].getType());
-  auto bTy = dyn_cast<MemRefType>(op.getInputs()[1].getType());
-  auto cTy = dyn_cast<MemRefType>(op.getOutputs()[0].getType());
-  if (!aTy || !bTy || !cTy || !aTy.hasStaticShape() || !bTy.hasStaticShape() ||
-      !cTy.hasStaticShape())
-    return false;
-  if (aTy.getRank() != 3 || bTy.getRank() != 3 || cTy.getRank() != 3)
-    return false;
-  if (!aTy.getElementType().isF16() || !bTy.getElementType().isF16() ||
-      !cTy.getElementType().isF16())
-    return false;
-  if (aTy.getDimSize(1) != 1 || cTy.getDimSize(1) != 1)
-    return false;
-  if (isBatchMatmulTransposeBMaps(op)) {
-    int64_t K = aTy.getDimSize(2);
-    return K >= 32 && K % 32 == 0 && isUnitTrailingStride(aTy) &&
-           isUnitTrailingStride(bTy);
-  }
-  if (isBatchMatmulStandardMaps(op)) {
-    int64_t N = bTy.getDimSize(2);
-    return N >= 32 && N % 32 == 0 && isUnitTrailingStride(bTy) &&
-           isUnitTrailingStride(cTy);
-  }
-  return false;
-}
-
-// Vectorize M=1 decode linalg.batch_matmul (both Q@K^T transpose-B and P@V
-// standard) in FP32 accumulation, parallelizing across the batch (head) dim.
-class BatchMatmulDecodeVecPattern : public ConversionPattern {
+class FP16BatchMatmulPattern : public OpRewritePattern<linalg::BatchMatmulOp> {
 public:
-  explicit BatchMatmulDecodeVecPattern(MLIRContext *context)
-      : ConversionPattern(linalg::BatchMatmulOp::getOperationName(), 1,
-                          context) {}
+  FP16BatchMatmulPattern(MLIRContext *context, int64_t width)
+      : OpRewritePattern(context), VF(width) {}
 
-  LogicalResult
-  matchAndRewrite(Operation *rawOp, ArrayRef<Value> /*operands*/,
-                  ConversionPatternRewriter &rewriter) const override {
-    auto op = dyn_cast<linalg::BatchMatmulOp>(rawOp);
-    if (!op || !isSupportedDecodeBatchMatmul(op))
+  LogicalResult matchAndRewrite(linalg::BatchMatmulOp op,
+                                PatternRewriter &rewriter) const override {
+    if (!op.hasPureBufferSemantics())
       return failure();
+    auto transposeB = hasBatchMatmulMaps(op, true);
+    if (!transposeB && !hasBatchMatmulMaps(op, false))
+      return failure();
+    for (Value operand : op->getOperands()) {
+      auto ty = dyn_cast<MemRefType>(operand.getType());
+      if (!ty || ty.getRank() != 3 || !ty.hasStaticShape() ||
+          !ty.getElementType().isF16())
+        return failure();
+    }
+    auto aTy = cast<MemRefType>(op.getInputs()[0].getType());
+    auto bTy = cast<MemRefType>(op.getInputs()[1].getType());
+    auto cTy = cast<MemRefType>(op.getOutputs()[0].getType());
+    int64_t batch = aTy.getDimSize(0), M = aTy.getDimSize(1);
+    int64_t K = aTy.getDimSize(2), N = cTy.getDimSize(2);
+    if (batch <= 0 || M <= 0 || K <= 0 || N <= 0 || !bTy.isLastDimUnitStride())
+      return failure();
+    if (M == 1) {
+      // Q @ K^T vectorizes the reduction, P @ V the output columns.
+      if (transposeB ? (K % VF || !aTy.isLastDimUnitStride())
+                     : (N % VF || !cTy.isLastDimUnitStride()))
+        return failure();
+      return vectorizeSingleRow(op, rewriter, transposeB);
+    }
+    // Four rows reuse each pair of RHS vectors across the reduction.
+    if (transposeB || M % 4 || N % 2 || N / 2 != VF || K < 8 ||
+        !aTy.isLastDimUnitStride() || !cTy.isLastDimUnitStride())
+      return failure();
+    return vectorizeFourRows(op, rewriter, batch, M, K);
+  }
+
+private:
+  int64_t VF;
+
+  LogicalResult vectorizeSingleRow(linalg::BatchMatmulOp op,
+                                   PatternRewriter &rewriter,
+                                   bool transposeB) const {
     Location loc = op.getLoc();
     Value A = op.getInputs()[0];
     Value B = op.getInputs()[1];
@@ -481,7 +467,6 @@ public:
     int64_t Batch = aTy.getDimSize(0);
     Type f16Ty = rewriter.getF16Type();
     Type f32Ty = rewriter.getF32Type();
-    constexpr int64_t VF = 32;
     auto loadVecTy = VectorType::get({VF}, f16Ty);
     auto accVecTy = VectorType::get({VF}, f32Ty);
 
@@ -493,7 +478,7 @@ public:
         rewriter, loc, rewriter.getF32Type(), APFloat(0.0f));
     Value vZero = vector::BroadcastOp::create(rewriter, loc, accVecTy, f0);
 
-    if (isBatchMatmulTransposeBMaps(op)) {
+    if (transposeB) {
       int64_t K = aTy.getDimSize(2);
       int64_t N = bTy.getDimSize(1);
       int64_t kChunks = K / VF;
@@ -687,6 +672,102 @@ public:
     rewriter.eraseOp(op);
     return success();
   }
+
+  LogicalResult vectorizeFourRows(linalg::BatchMatmulOp op,
+                                  PatternRewriter &rewriter, int64_t Batch,
+                                  int64_t M, int64_t K) const {
+    Value A = op.getInputs()[0], B = op.getInputs()[1], C = op.getOutputs()[0];
+    Location loc = op.getLoc();
+    Type f16Ty = rewriter.getF16Type(), f32Ty = rewriter.getF32Type();
+    auto vecF16 = VectorType::get({VF}, f16Ty);
+    auto vecF32 = VectorType::get({VF}, f32Ty);
+    auto idx = [&](int64_t v) -> Value {
+      return arith::ConstantIndexOp::create(rewriter, loc, v);
+    };
+    Value c0 = idx(0), c1 = idx(1), c4 = idx(4), cVF = idx(VF);
+    auto par = scf::ParallelOp::create(rewriter, loc, ValueRange{c0, c0},
+                                       ValueRange{idx(Batch), idx(M)},
+                                       ValueRange{c1, c4});
+    rewriter.setInsertionPointToStart(par.getBody());
+    Value b = par.getInductionVars()[0];
+    Value mBase = par.getInductionVars()[1];
+    SmallVector<Value> rows(4), init;
+    for (int r = 0; r < 4; ++r)
+      rows[r] = arith::AddIOp::create(rewriter, loc, mBase, idx(r));
+    for (int r = 0; r < 4; ++r)
+      for (Value col : {c0, cVF}) {
+        Value raw = vector::LoadOp::create(rewriter, loc, vecF16, C,
+                                           ValueRange{b, rows[r], col});
+        init.push_back(arith::ExtFOp::create(rewriter, loc, vecF32, raw));
+      }
+    auto kFor = scf::ForOp::create(
+        rewriter, loc, c0, idx(K), c1, ValueRange(init),
+        [&](OpBuilder &fb, Location fl, Value k, ValueRange it) {
+          Value b0 =
+              vector::LoadOp::create(fb, fl, vecF16, B, ValueRange{b, k, c0});
+          Value b1 =
+              vector::LoadOp::create(fb, fl, vecF16, B, ValueRange{b, k, cVF});
+          Value v0 = arith::ExtFOp::create(fb, fl, vecF32, b0);
+          Value v1 = arith::ExtFOp::create(fb, fl, vecF32, b1);
+          SmallVector<Value> next;
+          for (int r = 0; r < 4; ++r) {
+            Value p =
+                memref::LoadOp::create(fb, fl, A, ValueRange{b, rows[r], k});
+            Value pf = arith::ExtFOp::create(fb, fl, f32Ty, p);
+            Value pv = vector::BroadcastOp::create(fb, fl, vecF32, pf);
+            next.push_back(vector::FMAOp::create(fb, fl, pv, v0, it[r * 2]));
+            next.push_back(
+                vector::FMAOp::create(fb, fl, pv, v1, it[r * 2 + 1]));
+          }
+          scf::YieldOp::create(fb, fl, next);
+        });
+    for (int r = 0; r < 4; ++r) {
+      Value o0 =
+          arith::TruncFOp::create(rewriter, loc, vecF16, kFor.getResult(r * 2));
+      Value o1 = arith::TruncFOp::create(rewriter, loc, vecF16,
+                                         kFor.getResult(r * 2 + 1));
+      vector::StoreOp::create(rewriter, loc, o0, C, ValueRange{b, rows[r], c0});
+      vector::StoreOp::create(rewriter, loc, o1, C,
+                              ValueRange{b, rows[r], cVF});
+    }
+    rewriter.setInsertionPointAfter(par);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+class VectorizeFP16BatchMatmulPass
+    : public PassWrapper<VectorizeFP16BatchMatmulPass,
+                         OperationPass<ModuleOp>> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VectorizeFP16BatchMatmulPass)
+  VectorizeFP16BatchMatmulPass() = default;
+  VectorizeFP16BatchMatmulPass(const VectorizeFP16BatchMatmulPass &other)
+      : PassWrapper(other) {}
+  StringRef getArgument() const final { return "vectorize-fp16-batch-matmul"; }
+  StringRef getDescription() const final {
+    return "Vectorize FP16 batch matmul with FP32 accumulation";
+  }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<arith::ArithDialect, linalg::LinalgDialect,
+                    memref::MemRefDialect, scf::SCFDialect,
+                    vector::VectorDialect>();
+  }
+  void runOnOperation() override {
+    if (vf <= 0) {
+      getOperation().emitError("vector-size must be positive");
+      return signalPassFailure();
+    }
+    RewritePatternSet patterns(&getContext());
+    patterns.add<FP16BatchMatmulPattern>(&getContext(),
+                                         static_cast<int64_t>(vf));
+    walkAndApplyPatterns(getOperation(), std::move(patterns));
+  }
+
+private:
+  Option<int64_t> vf{*this, "vector-size",
+                     llvm::cl::desc("Elements per vector along K or N"),
+                     llvm::cl::init(32)};
 };
 } // namespace
 
@@ -764,7 +845,7 @@ void MatMulTransposeBVecDecodePass::runOnOperation() {
         if (!aTy || !bTy || !cTy || aTy.getRank() != 2 || bTy.getRank() != 2 ||
             cTy.getRank() != 2)
           return true;
-        if (!isUnitTrailingStride(aTy) || !isUnitTrailingStride(bTy))
+        if (!aTy.isLastDimUnitStride() || !bTy.isLastDimUnitStride())
           return true;
         Type elemTy = aTy.getElementType();
         if ((!isa<Float32Type>(elemTy) && !isa<Float16Type>(elemTy)) ||
@@ -773,16 +854,10 @@ void MatMulTransposeBVecDecodePass::runOnOperation() {
         return false;
       });
 
-  target.addDynamicallyLegalOp<linalg::BatchMatmulOp>(
-      [](linalg::BatchMatmulOp op) {
-        return !isSupportedDecodeBatchMatmul(op);
-      });
-
   RewritePatternSet patterns(context);
   patterns.add<MatMulTransposeBVecDecodePattern>(
       context, static_cast<int64_t>(vf), static_cast<int64_t>(unroll),
       static_cast<int64_t>(nTile));
-  patterns.add<BatchMatmulDecodeVecPattern>(context);
 
   if (failed(applyPartialConversion(module, target, std::move(patterns))))
     signalPassFailure();
@@ -850,6 +925,9 @@ namespace mlir {
 namespace buddy {
 void registerMatMulTransposeBVecDecodePass() {
   PassRegistration<MatMulTransposeBVecDecodePass>();
+}
+void registerVectorizeFP16BatchMatmulPass() {
+  PassRegistration<VectorizeFP16BatchMatmulPass>();
 }
 void registerFuseMatMulTransposeBPass() {
   PassRegistration<FuseMatMulTransposeBPass>();

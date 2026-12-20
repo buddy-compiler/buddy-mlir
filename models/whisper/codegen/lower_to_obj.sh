@@ -51,7 +51,7 @@ stage="${IN##*/}"
 pre_buf_opts=()
 fusion_opts=()
 post_buf_opts=()
-ime_opts=()
+compute_opts=()
 decode_tb_opts=()
 batch_opts=(-batchmatmul-optimize)
 affine_fusion_opts=(-affine-loop-fusion)
@@ -80,12 +80,14 @@ except ValueError as e:
                   -fuse-matmul-transpose-b)
     fusion_opts=(-fuse-prefill-elementwise)
   fi
-  ime_opts=(-expand-strided-metadata -assume-tight-memref-layout
+  compute_opts=(-expand-strided-metadata -assume-tight-memref-layout
             -lower-vector-softmax-erf=approximate-erf=true -approximate-vector-exp)
   if [[ "$stage" != kv_step_subgraph.mlir ]]; then
-    ime_opts+=("-lower-linalg-to-ime=target=k3 a100-fp16=true a100-gemm=true verify-fp16=true"
+    compute_opts+=("-lower-linalg-to-ime=target=k3 a100-fp16=true a100-gemm=true verify-fp16=true"
                -lower-ime=target=k3 -expand-strided-metadata)
   fi
+  # Only this pipeline opts into FP32 accumulation for FP16 batch matmuls.
+  compute_opts+=("-vectorize-fp16-batch-matmul=vector-size=32")
   if [[ "$stage" == kv_*_subgraph.mlir ]]; then
     post_buf_opts=(-eliminate-memref-copy)
     decode_tb_opts+=("-matmul-transpose-b-vectorization-decode=vector-size=32 unroll=4 n-tile=4")
@@ -107,7 +109,7 @@ fi
       -buffer-deallocation-simplification \
       -bufferization-lower-deallocations \
       "${post_buf_opts[@]}" \
-      "${ime_opts[@]}" \
+      "${compute_opts[@]}" \
       "${decode_tb_opts[@]}" \
       -matmul-parallel-vectorization-optimize \
       "${batch_opts[@]}" \

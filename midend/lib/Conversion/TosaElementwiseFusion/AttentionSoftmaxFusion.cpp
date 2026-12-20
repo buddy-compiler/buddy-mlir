@@ -32,6 +32,10 @@ using namespace mlir;
 
 namespace {
 
+//===----------------------------------------------------------------------===//
+// Tensor-level softmax fusion before bufferization
+//===----------------------------------------------------------------------===//
+
 static bool isZeroFloatSplat(Value v) {
   auto cst = v.getDefiningOp<arith::ConstantOp>();
   if (!cst)
@@ -42,15 +46,6 @@ static bool isZeroFloatSplat(Value v) {
   if (!isa<FloatType>(dense.getElementType()))
     return false;
   return dense.getSplatValue<APFloat>().isZero();
-}
-
-static bool isUnitTrailingStride(MemRefType ty) {
-  if (ty.getLayout().isIdentity())
-    return true;
-  SmallVector<int64_t> strides;
-  int64_t offset;
-  return succeeded(ty.getStridesAndOffset(strides, offset)) &&
-         !strides.empty() && strides.back() == 1;
 }
 
 static bool isPureParallelGeneric(linalg::GenericOp op) {
@@ -311,6 +306,20 @@ public:
   }
 };
 
+//===----------------------------------------------------------------------===//
+// Shared row layout for bufferized vector kernels
+//===----------------------------------------------------------------------===//
+
+static bool hasVectorizableRows(MemRefType input, MemRefType output) {
+  if (!input || !output || !input.hasStaticShape() || input.getRank() < 2 ||
+      input.getShape() != output.getShape() ||
+      input.getElementType() != output.getElementType())
+    return false;
+  Type elem = input.getElementType();
+  return (elem.isF16() || elem.isF32()) && input.isLastDimUnitStride() &&
+         output.isLastDimUnitStride();
+}
+
 // Decompose a flat row index into the outer (all but last) indices.
 static SmallVector<Value> outerIndices(OpBuilder &b, Location loc,
                                        ArrayRef<int64_t> shape, Value flatRow) {
@@ -335,6 +344,10 @@ static SmallVector<Value> withCol(ArrayRef<Value> outer, Value col) {
   return r;
 }
 
+//===----------------------------------------------------------------------===//
+// Softmax vectorization
+//===----------------------------------------------------------------------===//
+
 // Lower bufferized linalg.softmax (last dim, static shape, f16/f32) into a
 // parallel L1-cache-resident RVV FP32 3-pass kernel with vector math.exp.
 struct LowerSoftmaxToVectorPattern
@@ -349,20 +362,13 @@ struct LowerSoftmaxToVectorPattern
     Value output = op.getOutput();
     auto inTy = dyn_cast<MemRefType>(input.getType());
     auto outTy = dyn_cast<MemRefType>(output.getType());
-    if (!inTy || !outTy || !inTy.hasStaticShape() || !outTy.hasStaticShape())
-      return failure();
-    if (inTy.getShape() != outTy.getShape() ||
-        inTy.getElementType() != outTy.getElementType())
+    if (!hasVectorizableRows(inTy, outTy))
       return failure();
     int64_t rank = inTy.getRank();
-    if (rank < 2 || static_cast<int64_t>(op.getDimension()) != rank - 1)
+    if (static_cast<int64_t>(op.getDimension()) != rank - 1)
       return failure();
     Type elemTy = inTy.getElementType();
     bool isF16 = elemTy.isF16();
-    if (!isF16 && !elemTy.isF32())
-      return failure();
-    if (!isUnitTrailingStride(inTy) || !isUnitTrailingStride(outTy))
-      return failure();
 
     ArrayRef<int64_t> shape = inTy.getShape();
     int64_t N = shape.back();
@@ -531,6 +537,10 @@ struct LowerSoftmaxToVectorPattern
   }
 };
 
+//===----------------------------------------------------------------------===//
+// Elementwise vectorization
+//===----------------------------------------------------------------------===//
+
 // Vectorize the actual scalar computation produced by elementwise fusion.
 // In particular, never infer a GELU formula from the presence of math.erf.
 struct LowerUnaryToVectorPattern : public OpRewritePattern<linalg::GenericOp> {
@@ -566,19 +576,12 @@ struct LowerUnaryToVectorPattern : public OpRewritePattern<linalg::GenericOp> {
     Value output = op.getDpsInits()[0];
     auto inTy = dyn_cast<MemRefType>(input.getType());
     auto outTy = dyn_cast<MemRefType>(output.getType());
-    if (!inTy || !outTy || !inTy.hasStaticShape() || !outTy.hasStaticShape())
+    if (!hasVectorizableRows(inTy, outTy))
       return failure();
     Type elemTy = inTy.getElementType();
-    if ((!elemTy.isF32() && !elemTy.isF16()) ||
-        elemTy != outTy.getElementType() || inTy.getShape() != outTy.getShape())
-      return failure();
-    if (!isUnitTrailingStride(inTy) || !isUnitTrailingStride(outTy))
-      return failure();
 
     ArrayRef<int64_t> shape = inTy.getShape();
     int64_t rank = shape.size();
-    if (rank < 2)
-      return failure();
     int64_t N = shape.back();
     if (N < 32)
       return failure();
@@ -656,6 +659,28 @@ struct LowerUnaryToVectorPattern : public OpRewritePattern<linalg::GenericOp> {
   }
 };
 
+//===----------------------------------------------------------------------===//
+// Optional FP32 vector math approximation
+//===----------------------------------------------------------------------===//
+
+// Apply the approximation only after vectorization, leaving scalar tails
+// intact.
+static LogicalResult approximateVectorErf(func::FuncOp func) {
+  SmallVector<Operation *> erfs;
+  func.walk([&](math::ErfOp op) {
+    auto type = dyn_cast<VectorType>(op.getType());
+    if (type && type.getElementType().isF32())
+      erfs.push_back(op);
+  });
+  if (erfs.empty())
+    return success();
+  RewritePatternSet approx(func.getContext());
+  populatePolynomialApproximateErfPattern(approx);
+  GreedyRewriteConfig config;
+  config.setStrictness(GreedyRewriteStrictness::ExistingOps);
+  return applyOpPatternsGreedily(erfs, std::move(approx), config);
+}
+
 class LowerVectorSoftmaxErfPass
     : public PassWrapper<LowerVectorSoftmaxErfPass,
                          OperationPass<func::FuncOp>> {
@@ -683,23 +708,7 @@ public:
         &getContext());
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))
       return signalPassFailure();
-    if (!approximateErf)
-      return;
-
-    // Only apply MLIR's erf approximation to vectorized FP32 operations.
-    SmallVector<Operation *> erfs;
-    getOperation().walk([&](math::ErfOp op) {
-      auto type = dyn_cast<VectorType>(op.getType());
-      if (type && type.getElementType().isF32())
-        erfs.push_back(op);
-    });
-    if (erfs.empty())
-      return;
-    RewritePatternSet approx(&getContext());
-    populatePolynomialApproximateErfPattern(approx);
-    GreedyRewriteConfig config;
-    config.setStrictness(GreedyRewriteStrictness::ExistingOps);
-    if (failed(applyOpPatternsGreedily(erfs, std::move(approx), config)))
+    if (approximateErf && failed(approximateVectorErf(getOperation())))
       signalPassFailure();
   }
 };

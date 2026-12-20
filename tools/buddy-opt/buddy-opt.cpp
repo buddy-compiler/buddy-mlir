@@ -139,6 +139,7 @@ void registerConvertStridedMemrefCopyToLinalgPass();
 void registerLegalizeShmemOutliningPass();
 void registerMatMulTransposeBVecPass();
 void registerMatMulTransposeBVecDecodePass();
+void registerVectorizeFP16BatchMatmulPass();
 void registerFuseMatMulTransposeBPass();
 void registerLegalizeShmemOutliningPass();
 void registerVIRSchedulePass();
@@ -245,6 +246,7 @@ int main(int argc, char **argv) {
   mlir::buddy::registerStaticizeMemRefLayoutPass();
   mlir::buddy::registerMatMulTransposeBVecPass();
   mlir::buddy::registerMatMulTransposeBVecDecodePass();
+  mlir::buddy::registerVectorizeFP16BatchMatmulPass();
   mlir::buddy::registerFuseMatMulTransposeBPass();
   mlir::buddy::registerVIRSchedulePass();
   mlir::buddy::registerVIRToVectorPass();

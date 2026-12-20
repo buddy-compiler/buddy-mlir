@@ -164,15 +164,6 @@ static Value checkGemvStrides(PatternRewriter &rewriter, Location loc,
   return memref::CastOp::create(rewriter, loc, checked, value);
 }
 
-static bool isUnitTrailingStride(MemRefType ty) {
-  if (ty.getLayout().isIdentity())
-    return true;
-  SmallVector<int64_t> strides;
-  int64_t offset;
-  return succeeded(ty.getStridesAndOffset(strides, offset)) &&
-         !strides.empty() && strides.back() == 1;
-}
-
 static bool isRowMajor2D(MemRefType ty, int64_t N) {
   if (!ty.hasStaticShape() || ty.getRank() != 2)
     return false;
@@ -207,8 +198,8 @@ static void emitA100FastGemmF16(PatternRewriter &rewriter, Location loc,
   auto BType = cast<MemRefType>(B.getType());
   auto CType = cast<MemRefType>(C.getType());
   Type elemTy = AType.getElementType();
-  bool aUnit = isUnitTrailingStride(AType);
-  bool bUnit = isUnitTrailingStride(BType);
+  bool aUnit = AType.isLastDimUnitStride();
+  bool bUnit = BType.isLastDimUnitStride();
 
   auto index = [&](int64_t value) -> Value {
     return arith::ConstantIndexOp::create(rewriter, loc, value);
@@ -2011,108 +2002,6 @@ private:
   bool verifyFP16;
 };
 
-class BatchMatmulStandardFastVecLowering
-    : public OpRewritePattern<linalg::BatchMatmulOp> {
-public:
-  using OpRewritePattern::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(linalg::BatchMatmulOp op,
-                                PatternRewriter &rewriter) const override {
-    if (!op.hasPureBufferSemantics())
-      return failure();
-    auto maps = op.getIndexingMapsArray();
-    auto ctx = op.getContext();
-    auto bE = getAffineDimExpr(0, ctx), mE = getAffineDimExpr(1, ctx),
-         nE = getAffineDimExpr(2, ctx), kE = getAffineDimExpr(3, ctx);
-    if (maps != SmallVector<AffineMap>{AffineMap::get(4, 0, {bE, mE, kE}, ctx),
-                                       AffineMap::get(4, 0, {bE, kE, nE}, ctx),
-                                       AffineMap::get(4, 0, {bE, mE, nE}, ctx)})
-      return failure();
-    Value A = op.getInputs()[0], B = op.getInputs()[1], C = op.getOutputs()[0];
-    auto aTy = dyn_cast<MemRefType>(A.getType());
-    auto bTy = dyn_cast<MemRefType>(B.getType());
-    auto cTy = dyn_cast<MemRefType>(C.getType());
-    if (!aTy || !bTy || !cTy || !aTy.hasStaticShape() ||
-        !bTy.hasStaticShape() || !cTy.hasStaticShape() || aTy.getRank() != 3 ||
-        bTy.getRank() != 3 || cTy.getRank() != 3)
-      return failure();
-    if (!aTy.getElementType().isF16() || !bTy.getElementType().isF16() ||
-        !cTy.getElementType().isF16())
-      return failure();
-    int64_t Batch = aTy.getDimSize(0), M = aTy.getDimSize(1),
-            K = aTy.getDimSize(2), N = bTy.getDimSize(2);
-    if (bTy.getDimSize(0) != Batch || bTy.getDimSize(1) != K ||
-        cTy.getDimSize(0) != Batch || cTy.getDimSize(1) != M ||
-        cTy.getDimSize(2) != N)
-      return failure();
-    if (M < 4 || M % 4 != 0 || N != 64 || K < 8)
-      return failure();
-    for (MemRefType t : {aTy, bTy, cTy}) {
-      SmallVector<int64_t> st;
-      int64_t off;
-      if (failed(t.getStridesAndOffset(st, off)) || st[2] != 1)
-        return failure();
-    }
-
-    Location loc = op.getLoc();
-    Type f16Ty = rewriter.getF16Type(), f32Ty = rewriter.getF32Type();
-    auto vecF16 = VectorType::get({32}, f16Ty);
-    auto vecF32 = VectorType::get({32}, f32Ty);
-    auto idx = [&](int64_t v) -> Value {
-      return arith::ConstantIndexOp::create(rewriter, loc, v);
-    };
-    Value c0 = idx(0), c1 = idx(1), c4 = idx(4), c32 = idx(32);
-    auto par = scf::ParallelOp::create(rewriter, loc, ValueRange{c0, c0},
-                                       ValueRange{idx(Batch), idx(M)},
-                                       ValueRange{c1, c4});
-    rewriter.setInsertionPointToStart(par.getBody());
-    Value b = par.getInductionVars()[0];
-    Value mBase = par.getInductionVars()[1];
-    SmallVector<Value> rows(4), init;
-    for (int r = 0; r < 4; ++r)
-      rows[r] = arith::AddIOp::create(rewriter, loc, mBase, idx(r));
-    for (int r = 0; r < 4; ++r)
-      for (Value col : {c0, c32}) {
-        Value raw = vector::LoadOp::create(rewriter, loc, vecF16, C,
-                                           ValueRange{b, rows[r], col});
-        init.push_back(arith::ExtFOp::create(rewriter, loc, vecF32, raw));
-      }
-    auto kFor = scf::ForOp::create(
-        rewriter, loc, c0, idx(K), c1, ValueRange(init),
-        [&](OpBuilder &fb, Location fl, Value k, ValueRange it) {
-          Value b0 =
-              vector::LoadOp::create(fb, fl, vecF16, B, ValueRange{b, k, c0});
-          Value b1 =
-              vector::LoadOp::create(fb, fl, vecF16, B, ValueRange{b, k, c32});
-          Value v0 = arith::ExtFOp::create(fb, fl, vecF32, b0);
-          Value v1 = arith::ExtFOp::create(fb, fl, vecF32, b1);
-          SmallVector<Value> next;
-          for (int r = 0; r < 4; ++r) {
-            Value p =
-                memref::LoadOp::create(fb, fl, A, ValueRange{b, rows[r], k});
-            Value pf = arith::ExtFOp::create(fb, fl, f32Ty, p);
-            Value pv = vector::BroadcastOp::create(fb, fl, vecF32, pf);
-            next.push_back(vector::FMAOp::create(fb, fl, pv, v0, it[r * 2]));
-            next.push_back(
-                vector::FMAOp::create(fb, fl, pv, v1, it[r * 2 + 1]));
-          }
-          scf::YieldOp::create(fb, fl, next);
-        });
-    for (int r = 0; r < 4; ++r) {
-      Value o0 =
-          arith::TruncFOp::create(rewriter, loc, vecF16, kFor.getResult(r * 2));
-      Value o1 = arith::TruncFOp::create(rewriter, loc, vecF16,
-                                         kFor.getResult(r * 2 + 1));
-      vector::StoreOp::create(rewriter, loc, o0, C, ValueRange{b, rows[r], c0});
-      vector::StoreOp::create(rewriter, loc, o1, C,
-                              ValueRange{b, rows[r], c32});
-    }
-    rewriter.setInsertionPointAfter(par);
-    rewriter.eraseOp(op);
-    return success();
-  }
-};
-
 class Conv1dNcwFcwToIMELowering
     : public OpRewritePattern<linalg::Conv1DNcwFcwOp> {
 public:
@@ -2297,7 +2186,6 @@ void LowerLinalgToIMEPass::runOnOperation() {
     if (matmulShapes.empty()) {
       patterns.add<BatchMatmulTransposeBFastGemmLowering,
                    Conv1dNcwFcwToIMELowering>(context, verifyFP16);
-      patterns.add<BatchMatmulStandardFastVecLowering>(context);
     }
   }
   // Selected packed matmuls must not redirect attention or generic operations.
