@@ -20,6 +20,7 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -163,8 +164,8 @@ public:
     for (char c : std::string("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"))
       skip.insert(vocab.at(std::string(1, c)));
   }
-  void encode(const std::string &s, bool query, size_t n, Ids &ids, Bias &bias,
-              Tensor &valid) const {
+  size_t encode(const std::string &s, bool query, size_t n, Ids &ids,
+                Bias &bias, Tensor &valid) const {
     std::vector<int64_t> tokens{vocab.at("[CLS]"),
                                 vocab.at(query ? "[unused0]" : "[unused1]")};
     std::string word;
@@ -209,6 +210,7 @@ public:
       bias.getData()[i] = i < tokens.size() ? 0.0f : -10000.0f;
       valid.getData()[i] = query || !skip.count(id);
     }
+    return tokens.size();
   }
 };
 
@@ -267,11 +269,35 @@ void runRetrieval(const RunConfig &cfg, const ModelManifest &manifest) {
   auto query = symbol<Encode>(lib.get(), "_mlir_ciface_query");
   auto document = symbol<Encode>(lib.get(), "_mlir_ciface_document");
   auto maxsim = symbol<MaxSim>(lib.get(), "_mlir_ciface_maxsim");
+  using Clock = std::chrono::steady_clock;
+  auto report = [&](const char *stage, Clock::time_point start) {
+    if (!cfg.suppressStats) {
+      const auto elapsed =
+          std::chrono::duration<double, std::milli>(Clock::now() - start);
+      std::cerr << stage << "_ms=" << elapsed.count() << '\n';
+    }
+  };
   auto encode = [&](Encoding &out, llvm::StringRef text, bool isQuery) {
     size_t n = isQuery ? q : d;
-    tokenizer.encode(text.str(), isQuery, n, out.ids, out.bias, out.valid);
-    (isQuery ? query : document)(&out.embedding, &weights, &out.ids, &out.bias,
-                                 &out.valid);
+    const size_t used =
+        tokenizer.encode(text.str(), isQuery, n, out.ids, out.bias, out.valid);
+    const auto begin = Clock::now();
+    if (!isQuery && q < d && used <= q) {
+      // Both graphs export the same encoder. Keep the document marker and
+      // masks, dropping only trailing padding beyond the shorter graph.
+      Ids ids(out.ids.getData(), {1, q});
+      Bias bias(out.bias.getData(), {1, 1, 1, q});
+      Tensor valid(out.valid.getData(), {1, q, 1});
+      Tensor prefix({1, q, dim}, false, 0);
+      query(&prefix, &weights, &ids, &bias, &valid);
+      // MaxSim and the document API still consume the full document shape.
+      out.embedding = Tensor({1, d, dim}, 0.0f);
+      std::copy_n(prefix.getData(), q * dim, out.embedding.getData());
+    } else {
+      (isQuery ? query : document)(&out.embedding, &weights, &out.ids,
+                                   &out.bias, &out.valid);
+    }
+    report(isQuery ? "query" : "document", begin);
     auto *data = out.embedding.getData();
     if (!std::all_of(data, data + n * dim,
                      [](float x) { return std::isfinite(x); }))
@@ -313,7 +339,9 @@ void runRetrieval(const RunConfig &cfg, const ModelManifest &manifest) {
         penalty.getData()[i] = docOut.valid.getData()[i] ? 0.0f : -9999.0f;
       Score score({1}, false, 0);
       // GraphDriver orders the transposed document operand before the query.
+      const auto begin = Clock::now();
       maxsim(&score, &docOut.embedding, &queryOut.embedding, &penalty);
+      report("maxsim", begin);
       if (!std::isfinite(score.getData()[0]))
         throw std::runtime_error("Non-finite MaxSim score");
       scores.push_back(score.getData()[0]);

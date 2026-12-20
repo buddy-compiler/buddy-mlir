@@ -87,6 +87,8 @@ void registerBatchMatMulVectorizationDecodePass();
 void registerTransposeOptimizationPass();
 void registerSiLUFusionPass();
 void registerVectorExpApproximationPass();
+void registerElideWorkshareBarrierPass();
+void registerBalanceParallelLoopsPass();
 void registerPrefillElementwiseFusionPass();
 void registerAssumeTightMemRefLayoutPass();
 void registerStaticizeMemRefLayoutPass();
@@ -169,6 +171,8 @@ void mlir::buddy::registerAllPasses() {
   mlir::buddy::registerTransposeOptimizationPass();
   mlir::buddy::registerSiLUFusionPass();
   mlir::buddy::registerVectorExpApproximationPass();
+  mlir::buddy::registerElideWorkshareBarrierPass();
+  mlir::buddy::registerBalanceParallelLoopsPass();
   mlir::buddy::registerPrefillElementwiseFusionPass();
   mlir::buddy::registerAssumeTightMemRefLayoutPass();
   mlir::buddy::registerStaticizeMemRefLayoutPass();

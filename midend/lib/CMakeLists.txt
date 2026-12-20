@@ -51,6 +51,7 @@ set(LinkedLibs
   MatMulParallelVectorization
   TransposeOptimization
   TosaElementwiseFusion
+  BuddyOpenMPTransforms
   AssumeTightMemRefLayoutPass
   StaticizeMemRefLayoutPass
   ElideMaskedTileCopiesPass

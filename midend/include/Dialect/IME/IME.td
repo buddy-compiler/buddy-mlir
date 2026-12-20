@@ -121,17 +121,22 @@ def PackBF16Op : IME_Op<"pack_b_f16"> {
 }
 
 def GemmF16Op : IME_Op<"gemm_f16"> {
-  let summary = "A100 8x32 Prefill microkernel with FP32 accumulation";
+  let summary = "A100 8x32 or 16x32 Prefill microkernel with FP32 accumulation";
   let description = [{
     Computes an 8x32 block of C += A*B. A is packed as [M/8][K/8][8][8],
     B is a single [K/8][4][8][8] panel, and C is contiguous row-major F16.
-    Four 8x8 FP32 accumulators remain in registers across the K reduction.
+    With zero_init, compute C = A*B starting at positive zero without
+    reading C. Otherwise preserve the original C += A*B semantics.
+    With pair_rows and zero_init, compute two adjacent 8x32 blocks using
+    the same B panel. The caller must provide 16 rows starting at row.
+    Each block keeps four 8x8 FP32 accumulators across the K reduction.
     Requires A100 VLEN=1024, M%8=0, K%8=0 and N%32=0.
   }];
   let arguments = (ins MemRefRankOf<[F16], [2]>:$vd,
                        MemRefRankOf<[F16], [1]>:$vs1,
                        MemRefRankOf<[F16], [1]>:$vs2,
-                       Index:$row, Index:$column, I64Attr:$k, I64Attr:$n);
+                       Index:$row, Index:$column, I64Attr:$k, I64Attr:$n,
+                       UnitAttr:$zero_init, UnitAttr:$pair_rows);
   let assemblyFormat = "$vd `,` $vs1 `,` $vs2 `,` $row `,` $column attr-dict `:` type($vd) `,` type($vs1) `,` type($vs2)";
 }
 

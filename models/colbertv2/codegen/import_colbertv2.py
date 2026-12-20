@@ -30,7 +30,10 @@ import torch
 import torch.nn.functional as F
 from buddy.compiler.frontend import DynamoCompiler
 from buddy.compiler.graph import GraphDriver
-from buddy.compiler.graph.transform import simply_fuse
+from buddy.compiler.graph.transform import (
+    pack_prefill_matmul_weights,
+    simply_fuse,
+)
 from buddy.compiler.ops import tosa
 from safetensors.torch import load_file
 from tokenizers import Tokenizer
@@ -124,7 +127,7 @@ def load_encoder(root, spec):
     )
 
 
-def write_weights(path, layout, params):
+def write_weights(path, layout, params, packed, packed_uses):
     # Hash the ordered, typed parameter layout and the exact exported bytes.
     metadata = path.with_suffix(".layout.json")
 
@@ -135,6 +138,9 @@ def write_weights(path, layout, params):
         "layout": layout,
         "sha256": [digest(memoryview(p.detach().numpy())) for p in params],
     }
+    if packed:
+        signature["ime_n32k8"] = sorted(packed)
+        signature["prepacked_gemm_count"] = packed_uses
     if (
         path.exists()
         and metadata.exists()
@@ -178,6 +184,7 @@ class Projection(nn.Module):
 class Encoder(nn.Module):
     def __init__(self, bert, projection):
         super().__init__()
+        self.row_alignment = 1
         self.embeddings = bert.embeddings
         self.layers = bert.encoder.layer
         self.heads = bert.config.num_attention_heads
@@ -199,6 +206,13 @@ class Encoder(nn.Module):
         ).to(x.dtype)
 
     def forward(self, ids, bias, valid):
+        # IME consumes full eight-row tiles. Mask internal rows as keys
+        # in every layer and discard them before token normalization.
+        length = ids.shape[1]
+        if self.row_alignment > 1 and length % self.row_alignment:
+            extra = -length % self.row_alignment
+            ids = torch.cat((ids, ids[:, :extra]), dim=1)
+            bias = torch.cat((bias, bias[:, :, :, :extra] - 10000.0), dim=3)
         e = self.embeddings
         x = e.word_embeddings(ids)
         x = x + e.token_type_embeddings.weight[:1]
@@ -222,7 +236,7 @@ class Encoder(nn.Module):
             x = self.norm(attn.output.dense(context) + x, attn.output.LayerNorm)
             h = F.gelu(layer.intermediate.dense(x))
             x = self.norm(layer.output.dense(h) + x, layer.output.LayerNorm)
-        z = self.project(x).float()
+        z = self.project(x)[:, :length, :].float()
         return (
             z * torch.rsqrt((z * z).sum(dim=-1, keepdim=True) + 1e-24) * valid
         )
@@ -234,11 +248,46 @@ class MaxSim(nn.Module):
         return (similarity + penalty).amax(dim=2).sum(dim=1)
 
 
+def mark_packed_arguments(subgraph, names):
+    """Bind packed panels by input name, independent of blob order."""
+    module = subgraph._imported_module
+    with module.context:
+        (func,) = module.body.operations
+        try:
+            existing = func.attributes["arg_attrs"]
+        except KeyError:
+            existing = None
+        attrs = []
+        for index, node in enumerate(subgraph.inputs):
+            arg = (
+                {item.name: item.attr for item in existing[index]}
+                if existing is not None
+                else {}
+            )
+            if node.name in names:
+                arg["buddy.ime_n32k8"] = ir.UnitAttr.get()
+            attrs.append(ir.DictAttr.get(arg))
+        func.attributes["arg_attrs"] = ir.ArrayAttr.get(attrs)
+        module.operation.verify()
+
+
 @torch.no_grad()
 def export(spec, root, dest):
     dest.mkdir(parents=True, exist_ok=True)
     model = load_encoder(root, spec)
+    if spec.get("ime"):
+        model.row_alignment = 8
     names = {p.data_ptr(): name for name, p in model.named_parameters()}
+    prepack = spec.get("prepack_ime_weights", False)
+    if type(prepack) is not bool or (
+        prepack and (not spec["ime"] or spec["variant"] != "f16")
+    ):
+        raise ValueError("Offline packing requires FP16 IME")
+    projections = {
+        name + ".weight"
+        for name, layer in model.named_modules()
+        if isinstance(layer, Projection)
+    }
     q, d, dim = spec["query_maxlen"], spec["doc_maxlen"], spec["dim"]
 
     def examples(n):
@@ -263,6 +312,7 @@ def export(spec, root, dest):
     ]
     modules = [[], []]
     layout = None
+    packed_uses = 0
     for name, wrapper, args in graphs:
         torch._dynamo.reset()
         compiler = DynamoCompiler(
@@ -272,6 +322,7 @@ def export(spec, root, dest):
         )
         (graph,) = compiler.importer(wrapper, *args)
         params = compiler.imported_params[graph]
+        packed_names = set()
         if wrapper is model:
             if sum(p.numel() for p in params) != spec["params_size"] or not all(
                 p.is_contiguous() and p.dtype == next(model.parameters()).dtype
@@ -282,10 +333,20 @@ def export(spec, root, dest):
                 [names[p.data_ptr()], list(p.shape), str(p.dtype)]
                 for p in params
             ]
+            indices = set()
+            if prepack:
+                widths = dict.fromkeys(spec["ime_prefill_shapes"], 32)
+                indices = set(pack_prefill_matmul_weights(graph, widths))
+                if {signature[i][0] for i in indices} != projections:
+                    raise ValueError("Every projection must use an IME panel")
+                packed_names = {graph.params[i].name for i in indices}
+                params = graph._params_ref
+            packed_uses += len(indices)
             if layout is None:
                 layout = signature
                 weights = params
-            elif layout != signature:
+                packed = indices
+            elif layout != signature or indices != packed:
                 raise ValueError("Query and document weight order differs")
         elif params:
             raise ValueError("MaxSim must not require weights")
@@ -296,6 +357,8 @@ def export(spec, root, dest):
         driver = GraphDriver(graph)
         (subgraph,) = driver.subgraphs
         subgraph.lower_to_top_level_ir()
+        if packed_names:
+            mark_packed_arguments(subgraph, packed_names)
         modules[0].append(driver.construct_main_graph(True))
         modules[1].append(subgraph._imported_module)
         print(f"Imported {name}", flush=True)
@@ -310,7 +373,7 @@ def export(spec, root, dest):
                     combined.body.append(op.operation.detach_from_parent())
             combined.operation.verify()
             (dest / filename).write_text(str(combined))
-    write_weights(dest / "arg0.data", layout, weights)
+    write_weights(dest / "arg0.data", layout, weights, packed, packed_uses)
     export_tokenizer(root / "tokenizer.json", dest / "colbert_tokenizer.json")
 
 

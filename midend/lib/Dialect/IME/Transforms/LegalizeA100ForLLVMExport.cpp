@@ -20,6 +20,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/Matchers.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -342,6 +343,16 @@ struct IMEGemmF16Lowering : public ConvertOpToLLVMPattern<GemmF16Op> {
     auto index = [&](int64_t value) -> Value {
       return arith::ConstantIndexOp::create(rewriter, loc, value);
     };
+    bool paired = op.getPairRows();
+    if (paired) {
+      int64_t m = outputType.getDimSize(0);
+      APInt row;
+      if (!op.getZeroInit() || m < 16 ||
+          (matchPattern(op.getRow(), m_ConstantInt(&row)) &&
+           (row.isNegative() || row.getZExtValue() % 8 || row.ugt(m - 16))))
+        return op.emitError(
+            "paired A100 GEMM requires zero_init and 16 valid rows");
+    }
     Value aOffset = arith::MulIOp::create(rewriter, loc, op.getRow(), index(k));
     Value cOffset = arith::MulIOp::create(rewriter, loc, op.getRow(), index(n));
     cOffset = arith::AddIOp::create(rewriter, loc, cOffset, op.getColumn());
@@ -356,37 +367,69 @@ struct IMEGemmF16Lowering : public ConvertOpToLLVMPattern<GemmF16Op> {
         "vsetvli t0, zero, e32, m2, ta, ma\n\t"
         "vid.v v4\n\tvsrl.vi v4, v4, 3\n\tvmul.vx v4, v4, $4\n\t"
         "vid.v v6\n\tvand.vi v6, v6, 7\n\tvsll.vi v6, v6, 1\n\t"
-        "vadd.vv v4, v4, v6\n\t"
-        "vsetvli t0, zero, e16, m1, ta, ma\n\t";
-    for (int panel = 0; panel < 4; ++panel) {
-      assembly += "addi t0, t3, " + std::to_string(panel * 16) +
-                  "\n\tvluxei32.v v6, (t0), v4\n\tvfwcvt.f.f.v v" +
-                  std::to_string(16 + panel * 2) + ", v6\n\t";
+        "vadd.vv v4, v4, v6\n\t";
+    if (op.getZeroInit()) {
+      // At e32,m2 each instruction clears one full 8x8 FP32 tile.
+      for (int acc = 16; acc < (paired ? 32 : 24); acc += 2)
+        assembly += "vmv.v.i v" + std::to_string(acc) + ", 0\n\t";
+      // The next packed A block starts 8*K half elements later.
+      if (paired)
+        assembly +=
+            "li t5, " + std::to_string(16 * k) + "\n\tadd t5, t1, t5\n\t";
     }
-    assembly += "1:\n\tvle16.v v2, (t1)\n\tmv t6, t2\n\t";
+    assembly += "vsetvli t0, zero, e16, m1, ta, ma\n\t";
+    if (!op.getZeroInit()) {
+      for (int panel = 0; panel < 4; ++panel) {
+        assembly += "addi t0, t3, " + std::to_string(panel * 16) +
+                    "\n\tvluxei32.v v6, (t0), v4\n\tvfwcvt.f.f.v v" +
+                    std::to_string(16 + panel * 2) + ", v6\n\t";
+      }
+    }
+    assembly += "1:\n\tvle16.v v2, (t1)\n\t";
+    // v6 is scratch for index generation and narrowing outside the K loop.
+    if (paired)
+      assembly += "vle16.v v6, (t5)\n\taddi t5, t5, 128\n\t";
+    assembly += "mv t6, t2\n\t";
     for (int panel = 0; panel < 4; ++panel) {
       assembly += "vle16.v v" + std::to_string(8 + panel * 2) +
                   ", (t6)\n\taddi t6, t6, 128\n\t";
     }
-    assembly += ".word 0x9e81482b # smt.vfwmadot v16, v2, v8\n\t"
-                ".word 0x9ea1492b # smt.vfwmadot v18, v2, v10\n\t"
-                ".word 0x9ec14a2b # smt.vfwmadot v20, v2, v12\n\t"
-                ".word 0x9ee14b2b # smt.vfwmadot v22, v2, v14\n\t"
-                "addi t1, t1, 128\n\taddi t2, t2, 512\n\t"
-                "addi t4, t4, -1\n\tbnez t4, 1b\n\t";
-    for (int panel = 0; panel < 4; ++panel) {
-      assembly += "addi t0, t3, " + std::to_string(panel * 16) +
-                  "\n\tvfncvt.f.f.w v6, v" + std::to_string(16 + panel * 2) +
-                  "\n\tvsuxei32.v v6, (t0), v4\n\t";
+    int blocks = paired ? 2 : 1;
+    for (int block = 0; block < blocks; ++block) {
+      for (int panel = 0; panel < 4; ++panel) {
+        // smt.vfwmadot vd, vs1, vs2 with independent FP32 accumulators.
+        unsigned vd = 16 + block * 8 + panel * 2;
+        unsigned vs1 = 2 + block * 4;
+        unsigned vs2 = 8 + panel * 2;
+        uint32_t opcode = 0x9e00402b | (vs2 << 20) | (vs1 << 15) | (vd << 7);
+        assembly += ".word 0x" + llvm::utohexstr(opcode, true) +
+                    " # smt.vfwmadot v" + std::to_string(vd) + ", v" +
+                    std::to_string(vs1) + ", v" + std::to_string(vs2) + "\n\t";
+      }
     }
-    LLVM::InlineAsmOp::create(
-        rewriter, loc, Type{}, operands, assembly,
+    assembly += "addi t1, t1, 128\n\taddi t2, t2, 512\n\t"
+                "addi t4, t4, -1\n\tbnez t4, 1b\n\t";
+    for (int block = 0; block < blocks; ++block) {
+      if (block)
+        assembly += "slli t5, $4, 3\n\tadd t3, t3, t5\n\t";
+      for (int panel = 0; panel < 4; ++panel) {
+        assembly += "addi t0, t3, " + std::to_string(panel * 16) +
+                    "\n\tvfncvt.f.f.w v6, v" +
+                    std::to_string(16 + block * 8 + panel * 2) +
+                    "\n\tvsuxei32.v v6, (t0), v4\n\t";
+      }
+    }
+    std::string constraints =
         "r,r,r,r,r,~{t0},~{t1},~{t2},~{t3},~{t4},~{t6},"
         "~{v2},~{v4},~{v5},~{v6},~{v7},~{v8},~{v10},~{v12},~{v14},"
-        "~{v16},~{v17},~{v18},~{v19},~{v20},~{v21},~{v22},~{v23},"
-        "~{vl},~{vtype},~{memory}",
-        true, false, LLVM::TailCallKind::None, false, LLVM::AsmDialectAttr{},
-        ArrayAttr{});
+        "~{v16},~{v17},~{v18},~{v19},~{v20},~{v21},~{v22},~{v23},";
+    if (paired)
+      constraints +=
+          "~{t5},~{v24},~{v25},~{v26},~{v27},~{v28},~{v29},~{v30},~{v31},";
+    constraints += "~{vl},~{vtype},~{memory}";
+    LLVM::InlineAsmOp::create(
+        rewriter, loc, Type{}, operands, assembly, constraints, true, false,
+        LLVM::TailCallKind::None, false, LLVM::AsmDialectAttr{}, ArrayAttr{});
     rewriter.eraseOp(op);
     return success();
   }

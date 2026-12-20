@@ -16,6 +16,7 @@
 # ===----------------------------------------------------------------------===//
 import argparse
 import json
+import math
 from pathlib import Path
 
 
@@ -23,6 +24,14 @@ def manifest(spec, args):
     size = spec["params_size"]
     q, d, dim = spec["query_maxlen"], spec["doc_maxlen"], spec["dim"]
     dtype = spec["variant"]
+    layout = json.loads(args.import_abi.read_text())["layout"]
+    expected = {"f16": "torch.float16", "f32": "torch.float32"}[dtype]
+    if sum(math.prod(shape) for _, shape, _ in layout) != size or any(
+        ty != expected for _, _, ty in layout
+    ):
+        raise ValueError(
+            "Imported parameter layout does not match the manifest"
+        )
     attrs = {
         "version": args.version,
         "model_name": spec["model_id"],
@@ -81,6 +90,7 @@ def manifest(spec, args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--spec", type=Path, required=True)
+    parser.add_argument("--import-abi", type=Path, required=True)
     parser.add_argument("--runner-library", required=True)
     parser.add_argument("--version", default="0.1.0")
     parser.add_argument("--dep-shared-lib", action="append", default=[])
