@@ -83,6 +83,8 @@ def gen_manifest(
         emit('    last_logits_only = "true",')
     if kv_cache:
         emit('    kv_cache = "true",')
+        if spec.get("shared_decoder_weights", False):
+            emit('    shared_decoder_weights = "true",')
         emit(
             f'    decoder_init_params_size = "{spec["decoder_init_params_size"]}",'
         )

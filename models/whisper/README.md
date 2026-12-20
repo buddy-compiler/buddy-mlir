@@ -39,12 +39,18 @@ For SpacemiT K3 A100, select `models/whisper/specs/base_f16_k3.json`
 and pass `--is-rvv-crosscompile`, `--cmake-args=-DBUDDY_RISCV_VLEN=1024`,
 `--cmake-args=-DBUDDY_RISCV_ENABLE_ZFH_ZVFH=ON`, and
 `--cmake-args=-DBUDDY_OPT_ATTR=+m,+d,+v,+zfh,+zvfh` along with the RISC-V
-toolchain and runtime library arguments (the spec automatically enables K3 A100
-IME lowering and 8 OpenMP threads). Use a separate build directory from
-the F32 variant. This spec exports separate one-time encoder, first-token
+toolchain and runtime library arguments. The K3 spec enables A100 IME lowering
+and sets the OpenMP thread count at compile time (`num_threads`, default 8).
+Use a separate build directory from the F32 variant.
+
+This spec exports separate one-time encoder, first-token
 (`kv_init`), and one-token step (`kv_step`) graphs with persistent static self-
 and cross-attention KV caches, FP16 weights/matrix ops, F32 audio inputs and
-logits ABI. The decoder has 448 positions, including the start token.
+logits ABI. With `shared_decoder_weights` enabled, both decoder graphs read
+the same FP16 weights. The package stores the encoder weights followed by
+one decoder block, and the runtime reads each block into its final buffer.
+
+The decoder has 448 positions, including the start token.
 By default, CLI transcription ends at the end-of-text token or after 447 decoding
 steps. Pass `--max-tokens` only to request a shorter limit.
 

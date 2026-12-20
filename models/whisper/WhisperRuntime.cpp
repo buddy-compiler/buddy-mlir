@@ -25,14 +25,15 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
-#include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace buddy {
@@ -71,6 +72,7 @@ struct WhisperShape {
   bool encoderCache = false;
   bool lastLogitsOnly = false;
   bool kvCache = false;
+  bool sharedDecoderWeights = false;
   std::size_t encoderParamsSize = 0;
   std::size_t decoderInitParamsSize = 0;
 };
@@ -197,6 +199,9 @@ public:
         if (!nextShape.encoderCache || !nextShape.lastLogitsOnly)
           throw std::invalid_argument("WhisperRuntime: KV cache requires "
                                       "encoder cache and single logits");
+        auto shared = manifest.moduleAttrs.find("shared_decoder_weights");
+        nextShape.sharedDecoderWeights =
+            shared != manifest.moduleAttrs.end() && shared->second == "true";
         nextShape.decoderInitParamsSize =
             manifestSize(manifest, "decoder_init_params_size", 0);
       }
@@ -212,15 +217,21 @@ public:
               "WhisperRuntime: encoder cache requires FP16 weights");
         nextShape.encoderParamsSize =
             manifestSize(manifest, "encoder_params_size", 0);
-        if (nextShape.encoderParamsSize >= nextShape.paramsSize)
+        if (!nextShape.encoderParamsSize ||
+            nextShape.encoderParamsSize >= nextShape.paramsSize)
           throw std::invalid_argument(
               "WhisperRuntime: invalid encoder parameter count");
       }
-      if (nextShape.kvCache &&
-          nextShape.encoderParamsSize + nextShape.decoderInitParamsSize >=
-              nextShape.paramsSize)
-        throw std::invalid_argument(
-            "WhisperRuntime: invalid KV parameter counts");
+      if (nextShape.kvCache) {
+        const auto decoderSize =
+            nextShape.paramsSize - nextShape.encoderParamsSize;
+        const auto initSize = nextShape.decoderInitParamsSize;
+        if (!initSize ||
+            (nextShape.sharedDecoderWeights ? initSize != decoderSize
+                                            : initSize >= decoderSize))
+          throw std::invalid_argument(
+              "WhisperRuntime: invalid KV parameter counts");
+      }
       if (nextShape.kvCache &&
           (nextShape.encSeq != 1500 || nextShape.encDim != 512))
         throw std::invalid_argument(
@@ -266,9 +277,12 @@ public:
       throw std::runtime_error(
           "WhisperRuntime: vocabulary has fewer entries than vocab_size");
 
-    const std::uintmax_t requiredWeightBytes =
-        std::uintmax_t(nextShape.paramsSize) *
-        (nextShape.f16Weights ? sizeof(_Float16) : sizeof(float));
+    const auto elementBytes =
+        nextShape.f16Weights ? sizeof(_Float16) : sizeof(float);
+    if (nextShape.paramsSize >
+        std::numeric_limits<std::streamsize>::max() / elementBytes)
+      throw std::invalid_argument("WhisperRuntime: invalid parameter count");
+    const auto requiredWeightBytes = nextShape.paramsSize * elementBytes;
     if (std::filesystem::file_size(nextWeightsPath) < requiredWeightBytes)
       throw std::runtime_error("WhisperRuntime: weights file is smaller than " +
                                std::to_string(requiredWeightBytes) + " bytes");
@@ -314,57 +328,41 @@ public:
     const auto loadStart = Clock::now();
     std::unique_ptr<MemRef<float, 1>> nextParams;
     std::unique_ptr<MemRef<_Float16, 1>> nextParamsF16;
-    void *weightData;
-    if (nextShape.f16Weights) {
-      nextParamsF16 = std::make_unique<MemRef<_Float16, 1>>(
-          std::vector<std::size_t>{nextShape.paramsSize});
-      weightData = nextParamsF16->getData();
-    } else {
-      nextParams = std::make_unique<MemRef<float, 1>>(
-          std::vector<std::size_t>{nextShape.paramsSize});
-      weightData = nextParams->getData();
-    }
+    std::unique_ptr<MemRef<_Float16, 1>> nextEncoderParamsF16;
+    std::unique_ptr<MemRef<_Float16, 1>> nextDecoderParamsF16;
+    std::unique_ptr<MemRef<_Float16, 1>> nextKvStepParamsF16;
     std::ifstream weights(nextWeightsPath, std::ios::binary);
     if (!weights)
       throw std::runtime_error("WhisperRuntime: failed to open weights: " +
                                nextWeightsPath);
-    weights.read(reinterpret_cast<char *>(weightData),
-                 static_cast<std::streamsize>(requiredWeightBytes));
-    if (weights.gcount() != static_cast<std::streamsize>(requiredWeightBytes))
-      throw std::runtime_error("WhisperRuntime: short read from weights: " +
-                               nextWeightsPath);
-    std::unique_ptr<MemRef<_Float16, 1>> nextEncoderParamsF16;
-    std::unique_ptr<MemRef<_Float16, 1>> nextDecoderParamsF16;
-    std::unique_ptr<MemRef<_Float16, 1>> nextKvInitParamsF16;
-    std::unique_ptr<MemRef<_Float16, 1>> nextKvStepParamsF16;
+    // Read each region into its final owner in the importer's packing order.
+    auto readWeights = [&](auto &buffer, std::size_t count) {
+      using Buffer = typename std::decay_t<decltype(buffer)>::element_type;
+      buffer = std::make_unique<Buffer>(std::vector<std::size_t>{count});
+      if (!buffer->getData())
+        throw std::bad_alloc();
+      const auto bytes =
+          static_cast<std::streamsize>(count * sizeof(*buffer->getData()));
+      if (!weights.read(reinterpret_cast<char *>(buffer->getData()), bytes))
+        throw std::runtime_error("WhisperRuntime: short read from weights: " +
+                                 nextWeightsPath);
+    };
     if (nextShape.encoderCache) {
-      const auto encoderSize = nextShape.encoderParamsSize;
-      nextEncoderParamsF16 = std::make_unique<MemRef<_Float16, 1>>(
-          std::vector<std::size_t>{encoderSize});
-      std::memcpy(nextEncoderParamsF16->getData(), nextParamsF16->getData(),
-                  encoderSize * sizeof(_Float16));
-      if (nextShape.kvCache) {
-        const auto initSize = nextShape.decoderInitParamsSize;
-        const auto stepSize = nextShape.paramsSize - encoderSize - initSize;
-        nextKvInitParamsF16 = std::make_unique<MemRef<_Float16, 1>>(
-            std::vector<std::size_t>{initSize});
-        nextKvStepParamsF16 = std::make_unique<MemRef<_Float16, 1>>(
-            std::vector<std::size_t>{stepSize});
-        std::memcpy(nextKvInitParamsF16->getData(),
-                    nextParamsF16->getData() + encoderSize,
-                    initSize * sizeof(_Float16));
-        std::memcpy(nextKvStepParamsF16->getData(),
-                    nextParamsF16->getData() + encoderSize + initSize,
-                    stepSize * sizeof(_Float16));
+      const auto decoderSize =
+          nextShape.paramsSize - nextShape.encoderParamsSize;
+      readWeights(nextEncoderParamsF16, nextShape.encoderParamsSize);
+      if (nextShape.kvCache && !nextShape.sharedDecoderWeights) {
+        // Older packages store independently packed init and step weights.
+        readWeights(nextDecoderParamsF16, nextShape.decoderInitParamsSize);
+        readWeights(nextKvStepParamsF16,
+                    decoderSize - nextShape.decoderInitParamsSize);
       } else {
-        const auto decoderSize = nextShape.paramsSize - encoderSize;
-        nextDecoderParamsF16 = std::make_unique<MemRef<_Float16, 1>>(
-            std::vector<std::size_t>{decoderSize});
-        std::memcpy(nextDecoderParamsF16->getData(),
-                    nextParamsF16->getData() + encoderSize,
-                    decoderSize * sizeof(_Float16));
+        readWeights(nextDecoderParamsF16, decoderSize);
       }
-      nextParamsF16.reset();
+    } else if (nextShape.f16Weights) {
+      readWeights(nextParamsF16, nextShape.paramsSize);
+    } else {
+      readWeights(nextParams, nextShape.paramsSize);
     }
     const auto loadEnd = Clock::now();
 
@@ -387,7 +385,6 @@ public:
     paramsF16 = std::move(nextParamsF16);
     encoderParamsF16 = std::move(nextEncoderParamsF16);
     decoderParamsF16 = std::move(nextDecoderParamsF16);
-    kvInitParamsF16 = std::move(nextKvInitParamsF16);
     kvStepParamsF16 = std::move(nextKvStepParamsF16);
     weightLoadSecs = std::chrono::duration<double>(loadEnd - loadStart).count();
     soHandle = handleGuard.release();
@@ -454,14 +451,16 @@ public:
         if (step == 0) {
           kvInitResult = std::make_unique<detail::InitResult>(
               shape.maxTokenLength, shape.vocabSize);
-          detail::callInit(kvInitF16, *kvInitResult, *kvInitParamsF16,
+          detail::callInit(kvInitF16, *kvInitResult, *decoderParamsF16,
                            encoderState, currentToken, *kvState);
           detail::updateState(*kvState, *kvInitResult);
         } else {
           kvStepResult = std::make_unique<detail::StepResult>(
               shape.maxTokenLength, shape.vocabSize);
-          detail::callStep(kvStepF16, *kvStepResult, *kvStepParamsF16,
-                           encoderState, currentToken, *kvState);
+          auto &stepWeights =
+              shape.sharedDecoderWeights ? decoderParamsF16 : kvStepParamsF16;
+          detail::callStep(kvStepF16, *kvStepResult, *stepWeights, encoderState,
+                           currentToken, *kvState);
           detail::updateState(*kvState, *kvStepResult);
         }
       } else if (shape.encoderCache) {
@@ -564,7 +563,8 @@ private:
       return false;
     if (shape.kvCache)
       return encoderF16 && encoderParamsF16 && kvInitF16 && kvStepF16 &&
-             kvInitParamsF16 && kvStepParamsF16;
+             decoderParamsF16 &&
+             (shape.sharedDecoderWeights || kvStepParamsF16);
     if (shape.encoderCache)
       return encoderF16 && encoderParamsF16 && decoderParamsF16 && forwardF16;
     return shape.f16Weights ? forwardF16 && paramsF16 : forward && params;
@@ -581,7 +581,6 @@ private:
     paramsF16.reset();
     encoderParamsF16.reset();
     decoderParamsF16.reset();
-    kvInitParamsF16.reset();
     kvStepParamsF16.reset();
     forward = nullptr;
     forwardF16 = nullptr;
@@ -611,7 +610,6 @@ private:
   std::unique_ptr<MemRef<_Float16, 1>> paramsF16;
   std::unique_ptr<MemRef<_Float16, 1>> encoderParamsF16;
   std::unique_ptr<MemRef<_Float16, 1>> decoderParamsF16;
-  std::unique_ptr<MemRef<_Float16, 1>> kvInitParamsF16;
   std::unique_ptr<MemRef<_Float16, 1>> kvStepParamsF16;
   std::unique_ptr<buddy::Text<std::size_t, 2>> vocabulary;
   std::string soPath;

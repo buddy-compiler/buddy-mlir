@@ -16,7 +16,8 @@
 #
 # AOT importer for the Whisper model used by models/whisper (buddy-cli / .rax).
 #
-# Produces three artifacts in --output-dir:
+# Split models emit a forward/subgraph pair per stage and a single arg0.data.
+# The single-graph variant produces three artifacts in --output-dir:
 #   forward.mlir    main graph (calls into subgraph0)
 #   subgraph0.mlir  lowered top-level IR for the compute subgraph
 #   arg0.data       concatenated model parameters (f32 or f16 from the spec)
@@ -31,13 +32,15 @@
 import argparse
 import json
 import os
-import shutil
 
 import numpy
 import torch
 from buddy.compiler.frontend import DynamoCompiler
 from buddy.compiler.graph import (
+    Graph,
     GraphDriver,
+    NodeType,
+    PlaceholderOp,
     TemplatePartitionedGraphDriver,
     build_transformer_partition_plan,
 )
@@ -195,7 +198,31 @@ if args.split_encoder_decoder or spec.get("encoder_cache", False):
             )
         return EncoderDecoderCache(self_cache, cross_cache)
 
-    def export_stage(stage, module, inputs):
+    def share_decoder_layout(graph, params, init_layout):
+        # GraphDriver packs placeholders in order. Keep init-only slots in
+        # the wrapper without adding them to the step computation. Match by
+        # tensor identity across traces of the same model, never by value.
+        nodes = dict(zip(params, graph.params, strict=True))
+        if len(nodes) != len(params) or not nodes.keys() <= init_layout.keys():
+            raise ValueError(
+                "KV step weights must be a subset of KV init weights"
+            )
+        shared = Graph(graph._ops_registry, graph._func_name)
+        for index, (param, meta) in enumerate(init_layout.items()):
+            node = nodes.get(param)
+            if node is None:
+                node = PlaceholderOp()
+                node.name = f"unused_init_weight_{index}"
+                node.tensor_meta = meta
+            shared.add_node(node, NodeType.FakeNode)
+        for node in graph.inputs:
+            shared.add_node(node, NodeType.InputNode)
+        for node in graph.body:
+            if not isinstance(node, PlaceholderOp):
+                shared.add_node(node)
+        return shared
+
+    def export_stage(stage, module, inputs, init_layout=None):
         compiler = DynamoCompiler(
             primary_registry=tosa.ops_registry,
             aot_autograd_decomposition=decompositions,
@@ -205,6 +232,8 @@ if args.split_encoder_decoder or spec.get("encoder_cache", False):
         assert len(graphs) == 1
         graph = graphs[0]
         params = compiler.imported_params[graph]
+        if init_layout is not None:
+            graph = share_decoder_layout(graph, params, init_layout)
         graph.fuse_ops([simply_fuse])
         driver = GraphDriver(graph)
         driver.subgraphs[0].lower_to_top_level_ir()
@@ -220,11 +249,9 @@ if args.split_encoder_decoder or spec.get("encoder_cache", False):
             f.write(compute)
         with open(os.path.join(output_dir, f"{stage}_forward.mlir"), "w") as f:
             f.write(forward)
-        numpy.concatenate(
-            [param.detach().numpy().reshape([-1]) for param in params]
-        ).tofile(os.path.join(output_dir, f"arg_{stage}.data"))
+        return params, graph.params_shapes
 
-    export_stage(
+    encoder_params, _ = export_stage(
         "encoder",
         EncoderCore(model),
         {"input_features": torch.zeros((1, 80, 3000), dtype=torch.float32)},
@@ -238,7 +265,7 @@ if args.split_encoder_decoder or spec.get("encoder_cache", False):
             "decoder_input_ids": torch.full((1, 1), 50258, dtype=torch.long),
         }
         init_cache = make_kv_cache()
-        export_stage(
+        decoder_params, init_shapes = export_stage(
             "kv_init", kv_core, {**kv_inputs, "past_key_values": init_cache}
         )
         step_cache = make_kv_cache()
@@ -248,10 +275,17 @@ if args.split_encoder_decoder or spec.get("encoder_cache", False):
                 kv_inputs["decoder_input_ids"],
                 step_cache,
             )
-        export_stage(
-            "kv_step", kv_core, {**kv_inputs, "past_key_values": step_cache}
+        init_layout = None
+        if spec.get("shared_decoder_weights", False):
+            init_layout = dict(zip(decoder_params, init_shapes, strict=True))
+            if len(init_layout) != len(decoder_params):
+                raise ValueError("Duplicate KV init weight")
+        step_params, _ = export_stage(
+            "kv_step",
+            kv_core,
+            {**kv_inputs, "past_key_values": step_cache},
+            init_layout,
         )
-        stages = ("encoder", "kv_init", "kv_step")
     else:
         decoder_inputs = {
             "encoder_hidden_state": torch.zeros(
@@ -261,28 +295,36 @@ if args.split_encoder_decoder or spec.get("encoder_cache", False):
                 (1, max_token_len), dtype=torch.long
             ),
         }
-        export_stage("decoder", DecoderCore(model), decoder_inputs)
-        stages = ("encoder", "decoder")
-    with open(os.path.join(output_dir, "arg0.data"), "wb") as combined:
-        for stage in stages:
-            with open(
-                os.path.join(output_dir, f"arg_{stage}.data"), "rb"
-            ) as part:
-                shutil.copyfileobj(part, combined)
-    encoder_bytes = os.path.getsize(
-        os.path.join(output_dir, "arg_encoder.data")
-    )
-    if encoder_bytes != spec["encoder_params_size"] * 2:
-        raise ValueError("Split Whisper encoder parameters do not match spec")
-    if kv_cache:
-        init_bytes = os.path.getsize(
-            os.path.join(output_dir, "arg_kv_init.data")
+        decoder_params, _ = export_stage(
+            "decoder", DecoderCore(model), decoder_inputs
         )
-        if init_bytes != spec["decoder_init_params_size"] * 2:
-            raise ValueError("Whisper KV init parameters do not match spec")
-    expected_bytes = spec["params_size"] * 2
-    if os.path.getsize(os.path.join(output_dir, "arg0.data")) != expected_bytes:
-        raise ValueError("Split Whisper parameters do not match params_size")
+
+    def write_params(weights, params):
+        for param in params:
+            if param.dtype != torch.float16:
+                raise ValueError("Split Whisper weights must be FP16")
+            param.detach().numpy().tofile(weights)
+
+    with open(os.path.join(output_dir, "arg0.data"), "wb") as weights:
+        write_params(weights, encoder_params)
+        if weights.tell() != spec["encoder_params_size"] * 2:
+            raise ValueError(
+                "Split Whisper encoder parameters do not match spec"
+            )
+        decoder_start = weights.tell()
+        write_params(weights, decoder_params)
+        if kv_cache:
+            if (
+                weights.tell() - decoder_start
+                != spec["decoder_init_params_size"] * 2
+            ):
+                raise ValueError("Whisper KV init parameters do not match spec")
+            if init_layout is None:
+                write_params(weights, step_params)
+        if weights.tell() != spec["params_size"] * 2:
+            raise ValueError(
+                "Split Whisper parameters do not match params_size"
+            )
     print("[import_whisper] Wrote split encoder and decoder graphs")
     raise SystemExit(0)
 

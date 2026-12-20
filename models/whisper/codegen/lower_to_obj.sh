@@ -118,7 +118,7 @@ fi
       -affine-parallelize \
       -lower-affine \
       -canonicalize \
-      -convert-scf-to-openmp \
+      -convert-scf-to-openmp=num-threads="$THREADS" \
       -convert-linalg-to-loops \
       -convert-vector-to-scf \
       -expand-strided-metadata \
