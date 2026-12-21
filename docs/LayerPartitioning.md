@@ -213,3 +213,14 @@ On the f32 DeepSeek R1 Distill Qwen 1.5B experiment:
 
 These numbers are machine- and job-count-dependent, but they show the expected
 benefit of compiling smaller graph fragments in parallel.
+
+## Checking a runtime layer split
+
+For a model with 28 decoder layers, a caller can use
+`buddy::runtime::parseLayerRanges("0:9,9:28", 28)` from
+`buddy/runtime/llm/LayerRanges.h` before assigning stages to devices.
+The first stage owns layers 0 through 8 and the second owns 9 through 27.
+The caller chooses the boundaries, for example to give a smaller device
+fewer layers. Each field uses unsigned decimal indices without spaces.
+The helper throws `std::invalid_argument` if the intervals do not cover
+the model exactly once in order. It does not change compile-time partitioning.

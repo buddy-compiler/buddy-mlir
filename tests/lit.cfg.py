@@ -110,6 +110,7 @@ tools = [
     "buddy-audio-container-test",
     "buddy-text-container-test",
     "buddy-rax-dependencies-test",
+    "buddy-layer-ranges-test",
     "buddy-sampler-test",
     "buddy-perplexity-test",
     "buddy-text-generation-test",
