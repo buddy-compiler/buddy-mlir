@@ -17,7 +17,7 @@ module attributes {gpu.container_module} {
     %arg1 = memref.alloc() : memref<2x2x2xf32>
     %arg1_cast = memref.cast %arg1 : memref<2x2x2xf32> to memref<*xf32>
     gpu.host_register %arg1_cast : memref<*xf32>
-    gpu.launch_func @kernels::@kernel_1 blocks in (%cst1, %cst1, %cst1) threads in (%cst2,%cst2,%cst2) args(%arg0 : f32, %arg1 : memref<2x2x2xf32>)
+    gpu.launch_func @kernels::@kernel_1 blocks in (%cst1, %cst1, %cst1) threads in (%cst2, %cst2, %cst2) args(%arg0 : f32, %arg1 : memref<2x2x2xf32>)
     call @printMemrefF32(%arg1_cast) : (memref<*xf32>) -> ()
     memref.dealloc %arg1 : memref<2x2x2xf32>
     return

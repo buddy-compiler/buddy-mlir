@@ -17,8 +17,8 @@ module {
       scf.for %arg6 = %c0 to %arg1 step %c1 {
         scf.for %arg7 = %c0 to %arg2 step %c1 {
           scf.for %arg8 = %c0 to %arg3 step %c1 {
-            %iarg8=arith.index_cast %arg8 : index to i32
-            %loopf= arith.sitofp %iarg8 : i32 to f32
+            %iarg8 = arith.index_cast %arg8 : index to i32
+            %loopf = arith.sitofp %iarg8 : i32 to f32
             memref.store %loopf, %0[%arg5, %arg6, %arg7, %arg8] : memref<?x?x?x?xf32>
           }
         }
@@ -51,11 +51,11 @@ module {
     %current_output_w = arith.constant 3 : index
 
     // Image.
-    %image = call @alloc_2d_filled_f32(%current_image_n,%current_image_h, %current_image_w, %current_image_c,  %cst) : (index, index, index, index, f32) -> memref<?x?x?x?xf32>
+    %image = call @alloc_2d_filled_f32(%current_image_n, %current_image_h, %current_image_w, %current_image_c, %cst) : (index, index, index, index, f32) -> memref<?x?x?x?xf32>
     // Filter.
-    %filter = call @alloc_2d_filled_f32(%current_filter_f, %current_filter_h, %current_filter_w,%current_filter_c,  %cst) : (index, index, index, index, f32) -> memref<?x?x?x?xf32>
+    %filter = call @alloc_2d_filled_f32(%current_filter_f, %current_filter_h, %current_filter_w, %current_filter_c, %cst) : (index, index, index, index, f32) -> memref<?x?x?x?xf32>
     // Output.
-    %output = call @alloc_2d_filled_f32(%current_output_n, %current_output_h, %current_output_w,%current_output_c,  %cst_0) : (index, index, index, index, f32) -> memref<?x?x?x?xf32>
+    %output = call @alloc_2d_filled_f32(%current_output_n, %current_output_h, %current_output_w, %current_output_c, %cst_0) : (index, index, index, index, f32) -> memref<?x?x?x?xf32>
 
     call @conv_2d_nhwc_fhwc(%image, %filter, %output) : (memref<?x?x?x?xf32>, memref<?x?x?x?xf32>, memref<?x?x?x?xf32>) -> ()
 
