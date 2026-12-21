@@ -798,20 +798,27 @@ function(buddy_add_model)
   if(NOT MDL_MODEL_KIND STREQUAL "single_forward")
     target_link_libraries(${LIB_TARGET} PUBLIC buddy_runtime_llm)
   endif()
-  install(FILES ${MDL_RUNNER_SRC}
-    DESTINATION include/buddy-mlir/buddy/runtime/models/
-    COMPONENT buddy_runtime
-  )
-  if(MDL_RUNNER_HDR)
-    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/${MDL_RUNNER_HDR}"
+  # Target-only runtime libraries cannot satisfy host links. Keep the host
+  # targets for their source and include properties, but do not install them.
+  set(_rvv_runtime_only OFF)
+  if(IS_RVV_CROSSCOMPILE AND MDL_RISCV_RUNTIME_LINK_LIBS)
+    set(_rvv_runtime_only ON)
+  else()
+    install(FILES ${MDL_RUNNER_SRC}
       DESTINATION include/buddy-mlir/buddy/runtime/models/
       COMPONENT buddy_runtime
     )
+    if(MDL_RUNNER_HDR)
+      install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/${MDL_RUNNER_HDR}"
+        DESTINATION include/buddy-mlir/buddy/runtime/models/
+        COMPONENT buddy_runtime
+      )
+    endif()
+    install(TARGETS ${LIB_TARGET}
+      EXPORT BuddyMLIRTargets
+      COMPONENT buddy_runtime
+    )
   endif()
-  install(TARGETS ${LIB_TARGET}
-    EXPORT BuddyMLIRTargets
-    COMPONENT buddy_runtime
-  )
 
   set(RUNNER_PLUGIN_TARGET "buddy_models_${MDL_NAME}_runner")
   add_library(${RUNNER_PLUGIN_TARGET} SHARED
@@ -1029,14 +1036,21 @@ function(buddy_add_model)
       PREFIX "")
     target_link_libraries(${MODEL_PLUGIN_TARGET} PRIVATE ${LIB_TARGET})
     target_compile_features(${MODEL_PLUGIN_TARGET} PRIVATE cxx_std_17)
-    install(TARGETS ${MODEL_PLUGIN_TARGET}
-      EXPORT BuddyMLIRTargets COMPONENT buddy_runtime)
+    if(NOT _rvv_runtime_only)
+      install(TARGETS ${MODEL_PLUGIN_TARGET}
+        EXPORT BuddyMLIRTargets COMPONENT buddy_runtime)
+    endif()
   endif()
 
   if(IS_RVV_CROSSCOMPILE)
     _buddy_rvv_cross_plugins(
       ${RUNNER_PLUGIN_TARGET}
       ${MODEL_PLUGIN_TARGET})
+    if(_rvv_runtime_only)
+      set_target_properties(${LIB_TARGET} ${RUNNER_PLUGIN_TARGET} ${MODEL_PLUGIN_TARGET}
+        PROPERTIES EXCLUDE_FROM_ALL TRUE)
+      add_custom_target(${MDL_NAME}_rvv_plugins ALL DEPENDS ${_BUDDY_RVV_PLUGIN_FILES})
+    endif()
     list(APPEND MDL_EXTRA_STAGE4_DEPS ${_BUDDY_RVV_PLUGIN_FILES})
   endif()
 
@@ -1657,7 +1671,7 @@ function(buddy_add_model)
     "${GEN_RHAL}"
     "${MODEL_SO}"
     ${MDL_ASSET_DSTS})
-  if(NOT IS_RVV_CROSSCOMPILE OR NOT MDL_RISCV_RUNTIME_LINK_LIBS)
+  if(NOT _rvv_runtime_only)
     list(APPEND MDL_STAGE4_DEPS ${RUNNER_PLUGIN_TARGET} ${MODEL_PLUGIN_TARGET})
   endif()
   if(MDL_MODEL_KIND STREQUAL "single_forward")

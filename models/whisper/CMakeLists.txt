@@ -116,6 +116,7 @@ buddy_add_model(
   RISCV_RUNTIME_LINK_LIBS ${WHISPER_RISCV_RUNTIME_LINK_LIBS}
 )
 
-if(BUDDY_ENABLE_TESTS)
+# These tests link and execute the native runner against the host DAP library.
+if(BUDDY_ENABLE_TESTS AND NOT IS_RVV_CROSSCOMPILE)
   include(${CMAKE_CURRENT_SOURCE_DIR}/WhisperTests.cmake)
 endif()
