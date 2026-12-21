@@ -225,6 +225,8 @@ endfunction()
 #   [TEMPLATE_PARTITION_CAPABLE ON|OFF]     supports template partitioning
 #   [SINGLE_FORWARD_STAGES <list>]          named forward/subgraph pairs
 #   [IMPORT_PAYLOADS <list>]                extra files produced by single_forward import for packaging
+#   [IMPORT_ABI <filename>]                 metadata emitted for the manifest
+#   [IMPORT_DEPS <list>]                    extra single-forward import inputs
 #   [LOWER_ENV <list>]                      model-specific lowering environment
 # )
 # ──────────────────────────────────────────────────────────────────────────────
@@ -390,8 +392,8 @@ function(buddy_add_model)
   cmake_parse_arguments(
     MDL                                      # prefix
     ""                                       # flags
-    "NAME;SPEC;RUNNER_SRC;RUNNER_PLUGIN_SRC;RUNNER_HDR;MODEL_PLUGIN_SRC;MODEL_PLUGIN_LIBRARY;HF_CONFIG;LOCAL_MODEL;BUILD_DIR;MLIR_DIR;NUM_THREADS;LLC_ATTRS;COMPILE_JOBS;TIERED_KV_CACHE;MODEL_KIND;IMPORT_SCRIPT;LOWER_SCRIPT;MANIFEST_SCRIPT;LOCAL_MODEL_ENV;MODEL_SO_NAME;TEMPLATE_PARTITION_CAPABLE"
-    "EXTRA_SRCS;TIERED_CACHE_SIZES;ASSET_FILES;RUNTIME_LINK_LIBS;RISCV_RUNTIME_LINK_LIBS;SINGLE_FORWARD_STAGES;LOWER_ENV;IMPORT_PAYLOADS" # multi-value
+    "NAME;SPEC;RUNNER_SRC;RUNNER_PLUGIN_SRC;RUNNER_HDR;MODEL_PLUGIN_SRC;MODEL_PLUGIN_LIBRARY;HF_CONFIG;LOCAL_MODEL;BUILD_DIR;MLIR_DIR;NUM_THREADS;LLC_ATTRS;COMPILE_JOBS;TIERED_KV_CACHE;MODEL_KIND;IMPORT_SCRIPT;LOWER_SCRIPT;MANIFEST_SCRIPT;LOCAL_MODEL_ENV;MODEL_SO_NAME;TEMPLATE_PARTITION_CAPABLE;IMPORT_ABI"
+    "EXTRA_SRCS;TIERED_CACHE_SIZES;ASSET_FILES;RUNTIME_LINK_LIBS;RISCV_RUNTIME_LINK_LIBS;SINGLE_FORWARD_STAGES;LOWER_ENV;IMPORT_PAYLOADS;IMPORT_DEPS" # multi-value
     ${ARGN}
   )
 
@@ -709,6 +711,10 @@ function(buddy_add_model)
   # ── gen_config.py ─────────────────────────────────────────────────────────
   if(MDL_MODEL_KIND STREQUAL "single_forward")
     set(GEN_CONFIG "${MDL_SPEC}")
+    if(MDL_IMPORT_ABI)
+      set(_import_abi "${BIN}/${MDL_IMPORT_ABI}")
+      list(APPEND MDL_GEN_MANIFEST_ARGS --import-abi "${_import_abi}")
+    endif()
   elseif(NOT MDL_CUSTOM_QWEN3_VL)
     set(GEN_CONFIG_CMD
       "${Python3_EXECUTABLE}" "${BUDDY_CODEGEN_DIR}/gen_config.py"
@@ -752,7 +758,7 @@ function(buddy_add_model)
               --spec "${GEN_CONFIG}" -o "${GEN_RHAL}"
               --runner-library "${RUNNER_PLUGIN_NAME}"
               ${MDL_GEN_MANIFEST_ARGS}
-      DEPENDS "${GEN_CONFIG}" "${MDL_MANIFEST_SCRIPT}" "${IMPORT_STAMP}"
+      DEPENDS "${GEN_CONFIG}" "${MDL_MANIFEST_SCRIPT}" "${IMPORT_STAMP}" ${_import_abi}
       COMMENT "[${MDL_NAME}] Generating ${MDL_NAME}.mlir (RHAL manifest)"
       VERBATIM
     )
@@ -1129,7 +1135,7 @@ function(buddy_add_model)
       set(BUDDY_PY_PKG_ROOT
         "${BUDDY_PY_PKG_ROOT}:${BUDDY_MLIR_BUILD_DIR}/python_packages")
     endif()
-    set(IMPORT_DEPS "${GEN_CONFIG}" "${MDL_IMPORT_SCRIPT}")
+    set(IMPORT_DEPS "${GEN_CONFIG}" "${MDL_IMPORT_SCRIPT}" ${MDL_IMPORT_DEPS})
     if(TARGET python-package-buddy)
       list(APPEND IMPORT_DEPS python-package-buddy)
     endif()
@@ -1172,7 +1178,7 @@ function(buddy_add_model)
 
     add_custom_command(
       OUTPUT "${IMPORT_STAMP}"
-      BYPRODUCTS ${_SINGLE_FORWARD_BYPRODUCTS}
+      BYPRODUCTS ${_SINGLE_FORWARD_BYPRODUCTS} ${_import_abi}
       COMMAND ${_IMPORT_ENV}
               "${Python3_EXECUTABLE}" "${MDL_IMPORT_SCRIPT}"
               --spec "${GEN_CONFIG}" --output-dir "${BIN}"
@@ -1203,20 +1209,23 @@ function(buddy_add_model)
     endif()
 
     if(MDL_SINGLE_FORWARD_STAGES)
-      foreach(_obj IN LISTS OBJ_FILES)
-        get_filename_component(_name "${_obj}" NAME_WE)
-        add_custom_command(
-          OUTPUT "${_obj}"
-          COMMAND ${CMAKE_COMMAND} -E env "PYTHON=${Python3_EXECUTABLE}"
-                  ${MDL_LOWER_ENV} bash "${MDL_LOWER_SCRIPT}"
-                  "${BUDDY_BINARY_DIR}/buddy-opt" "${LLVM_TOOLS_BINARY_DIR}"
-                  "${BIN}/${_name}.mlir" "${_obj}"
-                  "${MDL_NUM_THREADS}" ${MDL_LLC_ATTRS_LIST}
-          DEPENDS "${IMPORT_STAMP}" "${MDL_LOWER_SCRIPT}"
-                  "${BUDDY_CODEGEN_DIR}/compile_pipeline.py"
-                  buddy-opt ${LLVM_TOOLS_BINARY_DIR}/llc
-          COMMENT "[${MDL_NAME}] Compiling ${_name}"
-          VERBATIM)
+      foreach(_stage IN LISTS MDL_SINGLE_FORWARD_STAGES)
+        foreach(_kind forward subgraph)
+          set(_name "${_stage}_${_kind}")
+          add_custom_command(
+            OUTPUT "${BIN}/${_name}.o"
+            COMMAND ${CMAKE_COMMAND} -E env "PYTHON=${Python3_EXECUTABLE}"
+                    "BUDDY_STAGE=${_stage}" "BUDDY_GRAPH_KIND=${_kind}"
+                    ${MDL_LOWER_ENV} bash "${MDL_LOWER_SCRIPT}"
+                    "${BUDDY_BINARY_DIR}/buddy-opt" "${LLVM_TOOLS_BINARY_DIR}"
+                    "${BIN}/${_name}.mlir" "${BIN}/${_name}.o"
+                    "${MDL_NUM_THREADS}" ${MDL_LLC_ATTRS_LIST}
+            DEPENDS "${IMPORT_STAMP}" "${MDL_LOWER_SCRIPT}"
+                    "${BUDDY_CODEGEN_DIR}/compile_pipeline.py"
+                    buddy-opt ${LLVM_TOOLS_BINARY_DIR}/llc
+            COMMENT "[${MDL_NAME}] Compiling ${_name}"
+            VERBATIM)
+        endforeach()
       endforeach()
     elseif(MDL_LAYER_PARTITION)
       get_filename_component(

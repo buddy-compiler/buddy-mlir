@@ -37,6 +37,8 @@ import json
 import os
 import sys
 
+from kv_abi import kv_abi
+
 
 def normalize_uri(raw: str) -> str:
     s = raw.strip()
@@ -50,7 +52,17 @@ def gen_manifest(
     runner_library: str,
     dep_shared_libs: list[str] | None = None,
     version: str = "0.1.0",
+    exported_abi: dict | None = None,
 ) -> str:
+    if spec.get("kv_cache"):
+        expected = kv_abi(spec)
+        if exported_abi != expected:
+            raise ValueError(
+                "KV ABI mismatch: re-import the model for this spec"
+            )
+        spec = {**spec, **exported_abi}
+    elif exported_abi is not None:
+        raise ValueError("Unexpected KV ABI for single forward")
     model_family = spec["model_family"]
     variant = spec.get("variant", "f32")
     model_id = spec.get("model_id", f"{model_family}_{variant}")
@@ -95,16 +107,15 @@ def gen_manifest(
     p(f'    patch_size = "{patch_size}",')
     if spec.get("kv_cache", False):
         p('    kv_cache = "true",')
-        p(f'    max_cache_len = "{int(spec.get("max_cache_len", 384))}",')
-        p(f'    max_new_tokens = "{int(spec.get("max_new_tokens", 64))}",')
-        p(f'    eos_token_id = "{int(spec.get("eos_token_id", 2))}",')
-        p(
-            f'    num_hidden_layers = "{int(spec.get("num_hidden_layers", 18))}",'
-        )
-        p(
-            f'    num_key_value_heads = "{int(spec.get("num_key_value_heads", 2))}",'
-        )
-        p(f'    head_dim = "{int(spec.get("head_dim", 128))}",')
+        for name in (
+            "max_cache_len",
+            "max_new_tokens",
+            "eos_token_id",
+            "num_hidden_layers",
+            "num_key_value_heads",
+            "head_dim",
+        ):
+            p(f'    {name} = "{int(spec[name])}",')
     p(f'    runner_library = "{normalize_uri(runner_library)}"}} {{')
     p("")
     p('  rhal.constant @params {id = 1 : i32, storage = "external",')
@@ -184,13 +195,20 @@ def main() -> int:
     )
     parser.add_argument("--version", default="0.1.0")
     parser.add_argument("--dep-shared-lib", action="append", default=[])
+    parser.add_argument(
+        "--import-abi", help="KV dimensions emitted by the importer"
+    )
     args = parser.parse_args()
 
     with open(args.spec) as f:
         spec = json.load(f)
 
+    exported = None
+    if args.import_abi:
+        with open(args.import_abi) as f:
+            exported = json.load(f)
     text = gen_manifest(
-        spec, args.runner_library, args.dep_shared_lib, args.version
+        spec, args.runner_library, args.dep_shared_lib, args.version, exported
     )
 
     if args.output == "-":

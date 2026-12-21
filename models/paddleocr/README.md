@@ -72,12 +72,24 @@ python3 tools/buddy-codegen/build_model.py \
 The FP16 spec enables IME and exports two stages, `prefill` and `decode`.
 Each stage has a forward wrapper and a compute subgraph. Both wrappers use
 the same parameter order and offsets in `arg0.data` and `arg1.data`.
+CMake supplies `BUDDY_STAGE` and `BUDDY_GRAPH_KIND` to the lowering script.
+The spec's `ime_stages` selects the layout and fusion options for each stage.
+Decode requires a tight layout with preserved offsets and disables affine
+parallelization to keep its reductions serial.
+
+The importer checks the KV dimensions against the loaded model and writes
+`kv_abi.json` alongside the two graphs. CMake passes that file to the manifest
+generator via `--import-abi`. A missing or mismatched contract stops packaging.
+The runner checks the shape and dense strides of logits, keys and values before
+reading either graph's results. The F32 single-forward path needs no KV file.
 
 The K3 pipeline folds single-use RHS transposes on tensors before
 bufferization. It opts into same-shape elementwise fusion, patch projection,
 and tiled attention with FP32 softmax. The attention kernel requires an
 explicit last-axis softmax, neutral accumulators and private intermediate
-buffers. Other blocks follow the existing unfused lowering. Decode keeps
+buffers. The output must be a fresh allocation with no use before the
+final fill, including through views that could overlap a broadcast mask.
+Other blocks follow the existing unfused lowering. Decode keeps
 strided KV subviews and uses the transposed-weight vector kernel for M=1.
 
 `-DBUDDY_PADDLEOCR_MODEL_PATH` must point to a local HuggingFace-format
@@ -126,7 +138,7 @@ For the F32 smoke test, run
 ### K3 validation
 
 With `specs/f16_k3.json`, the repository sample
-[`test_text.png`](../qwen3_vl/test_text.png) produced
+[`test_text.png`](../common/test_text.png) produced
 `Buddy MLIR\nQwen3-VL OCR\n2026`. One warmup and two measured processes
 used the same package, eight A100 cores, VLEN 1024, 213 prefill tokens
 and 18 decode steps including EOS. The three runs returned the same 19 IDs

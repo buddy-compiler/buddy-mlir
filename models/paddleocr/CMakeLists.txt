@@ -46,9 +46,15 @@ if(NOT _kv_err AND _paddleocr_kv)
     message(FATAL_ERROR "PaddleOCR KV requires FP16, auxiliary weights, fixed image inputs, last-token logits and a positive decode budget")
   endif()
   set(_paddleocr_stages prefill decode)
+  set(_paddleocr_abi kv_abi.json)
+  if(BUDDY_PADDLEOCR_MODEL_PATH)
+    list(APPEND _paddleocr_inputs "${BUDDY_PADDLEOCR_MODEL_PATH}/config.json")
+  endif()
 endif()
 string(JSON _paddleocr_sample ERROR_VARIABLE _sample_err GET "${_paddleocr_spec_json}" sample_image)
 if(NOT _sample_err AND _paddleocr_sample)
+  get_filename_component(_image "${_paddleocr_sample}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+  list(APPEND _paddleocr_inputs "${_image}")
   list(APPEND _paddleocr_payloads input_ids.i64 attention_mask.i64 position_ids.i64)
 endif()
 
@@ -93,7 +99,9 @@ buddy_add_model(
   MANIFEST_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/codegen/gen_paddleocr_manifest.py"
   MODEL_SO_NAME paddleocr_model.so
   SINGLE_FORWARD_STAGES ${_paddleocr_stages}
-  LOWER_ENV "BUDDY_PADDLEOCR_IME=${_paddleocr_ime}"
+  LOWER_ENV "BUDDY_PADDLEOCR_IME=${_paddleocr_ime}" "BUDDY_MODEL_SPEC=${BUDDY_PADDLEOCR_SPEC}"
+  IMPORT_ABI "${_paddleocr_abi}"
+  IMPORT_DEPS "${CMAKE_CURRENT_SOURCE_DIR}/codegen/kv_abi.py" ${_paddleocr_inputs}
   IMPORT_PAYLOADS ${_paddleocr_payloads}
   ASSET_FILES
     "${BUDDY_PADDLEOCR_MODEL_PATH}/tokenizer.json"

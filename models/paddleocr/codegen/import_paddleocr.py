@@ -47,6 +47,7 @@ import tempfile
 import numpy
 import torch
 import torch._dynamo
+from kv_abi import kv_abi
 
 torch._dynamo.config.suppress_errors = True
 from buddy.compiler.frontend import DynamoCompiler  # noqa: E402
@@ -286,6 +287,9 @@ model = AutoModel.from_pretrained(
     dtype=torch.float16 if spec.get("precision") == "f16" else torch.float32,
 ).eval()
 model.config.use_cache = False
+kv_cache_enabled = bool(spec.get("kv_cache", False))
+if kv_cache_enabled:
+    abi = kv_abi(spec, model.config)
 
 image_token_id = model.config.image_token_id
 print(f"   image_token_id = {image_token_id}")
@@ -392,18 +396,17 @@ print(f"   position_ids:  {position_ids.shape}")
 # 5. Trace the model (single forward or Prefill + static KV-cache Decode)
 # ==============================================================================
 
-kv_cache_enabled = bool(spec.get("kv_cache", False))
-max_cache_len = int(spec.get("max_cache_len", 384))
 
 if kv_cache_enabled:
     import sys as _sys
 
     _model_mod = _sys.modules[model.__class__.__module__]
-    num_layers = int(model.config.num_hidden_layers)
-    num_kv_heads = int(model.config.num_key_value_heads)
-    head_dim = int(model.config.head_dim)
+    num_layers = abi["num_hidden_layers"]
+    num_kv_heads = abi["num_key_value_heads"]
+    head_dim = abi["head_dim"]
     num_attn_heads = int(model.config.num_attention_heads)
-    hidden_size = int(model.config.hidden_size)
+    hidden_size = abi["hidden_size"]
+    max_cache_len = abi["max_cache_len"]
     max_past_len = max_cache_len - 1
 
     class StaticListCache:
@@ -679,5 +682,9 @@ if kv_cache_enabled:
         print(dec_driver.subgraphs[0]._imported_module, file=f)
     with open(os.path.join(output_dir, "decode_forward.mlir"), "w") as f:
         print(dec_driver.construct_main_graph(True), file=f)
+
+    # Publish only after both graphs and the shared weight pack succeeded.
+    with open(os.path.join(output_dir, "kv_abi.json"), "w") as f:
+        json.dump(abi, f, indent=2)
 
 print(f"[PaddleOCR-Import] Done! {n_param_elems:,} total elements.")

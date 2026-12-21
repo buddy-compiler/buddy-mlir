@@ -20,6 +20,7 @@
 #include "buddy/runtime/models/PaddleocrRunner.h"
 #include "buddy/runtime/core/ModelManifest.h"
 
+#include "PaddleocrKv.h"
 #include "buddy/Core/Container.h"
 #include "llvm/Support/JSON.h"
 
@@ -78,6 +79,13 @@ template <typename Scalar> struct KvForwardResult {
   MemRef<Scalar, 3> logits;
   MemRef<Scalar, 4> k;
   MemRef<Scalar, 4> v;
+
+  void validate(size_t vocab, size_t layers, size_t heads, size_t tokens,
+                size_t dim) {
+    paddleocr::requireDense(logits, {1, 1, vocab});
+    paddleocr::requireDense(k, {layers, heads, tokens, dim});
+    paddleocr::requireDense(v, {layers, heads, tokens, dim});
+  }
 };
 
 using PrefillKvF16Fn = void (*)(KvForwardResult<_Float16> *,
@@ -430,10 +438,11 @@ KvGenerationOutput executeKvGenerationF16(
           .count();
   printLog("Prefill complete", suppress);
 
+  prefillRes.validate(vocabSize, numLayers, numKvHeads, maxSeqLen, headDim);
   out.firstLogits.resize(vocabSize);
   int64_t nextToken = 0;
   float bestLogit = -1e30f;
-  const _Float16 *prefillLogitsPtr = prefillRes.logits.getData();
+  const _Float16 *prefillLogitsPtr = &prefillRes.logits[0];
   for (size_t v = 0; v < vocabSize; ++v) {
     float val = static_cast<float>(prefillLogitsPtr[v]);
     out.firstLogits[v] = val;
@@ -455,9 +464,9 @@ KvGenerationOutput executeKvGenerationF16(
     for (size_t h = 0; h < numKvHeads; ++h) {
       const size_t srcBase = ((l * numKvHeads + h) * maxSeqLen) * headDim;
       const size_t dstBase = ((l * numKvHeads + h) * maxPastLen) * headDim;
-      std::memcpy(cacheK.getData() + dstBase, prefillRes.k.getData() + srcBase,
+      std::memcpy(cacheK.getData() + dstBase, &prefillRes.k[0] + srcBase,
                   copySeq * rowBytes);
-      std::memcpy(cacheV.getData() + dstBase, prefillRes.v.getData() + srcBase,
+      std::memcpy(cacheV.getData() + dstBase, &prefillRes.v[0] + srcBase,
                   copySeq * rowBytes);
     }
   }
@@ -493,15 +502,16 @@ KvGenerationOutput executeKvGenerationF16(
                             /*needMalloc=*/false, 0)};
     decodeFn(&decRes, &params, &f32Params, &decTokenId, &decPosIds, &cacheK,
              &cacheV, &attnMask);
+    decRes.validate(vocabSize, numLayers, numKvHeads, 1, headDim);
 
     for (size_t l = 0; l < numLayers; ++l) {
       for (size_t h = 0; h < numKvHeads; ++h) {
         const size_t srcBase = (l * numKvHeads + h) * headDim;
         const size_t dstBase =
             ((l * numKvHeads + h) * maxPastLen + curLen) * headDim;
-        std::memcpy(cacheK.getData() + dstBase, decRes.k.getData() + srcBase,
+        std::memcpy(cacheK.getData() + dstBase, &decRes.k[0] + srcBase,
                     rowBytes);
-        std::memcpy(cacheV.getData() + dstBase, decRes.v.getData() + srcBase,
+        std::memcpy(cacheV.getData() + dstBase, &decRes.v[0] + srcBase,
                     rowBytes);
       }
     }
@@ -509,7 +519,7 @@ KvGenerationOutput executeKvGenerationF16(
     ++curLen;
     ++nextPos;
 
-    const _Float16 *decLogitsPtr = decRes.logits.getData();
+    const _Float16 *decLogitsPtr = &decRes.logits[0];
     nextToken = 0;
     bestLogit = -1e30f;
     for (size_t v = 0; v < vocabSize; ++v) {
@@ -555,12 +565,12 @@ void PaddleocrRunner::run(const RunConfig &cfg) {
   std::string vocabPath;
   bool kvCache = false;
   FixedInputs fixed;
-  size_t maxCacheLen = 384;
-  size_t maxNewTokens = 64;
+  size_t maxCacheLen = 0;
+  size_t maxNewTokens = 0;
   int64_t eosTokenId = 2;
-  size_t numLayers = 18;
-  size_t numKvHeads = 2;
-  size_t headDim = 128;
+  size_t numLayers = 0;
+  size_t numKvHeads = 0;
+  size_t headDim = 0;
 
   if (!cfg.raxPath.empty()) {
     ModelManifest manifest = ModelManifest::loadFromRax(cfg.raxPath);

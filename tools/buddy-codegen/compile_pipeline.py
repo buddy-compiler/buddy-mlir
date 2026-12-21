@@ -55,10 +55,8 @@ TOSA_PIPELINE = (
     "func.func(tosa-to-arith))"
 )
 
-LOWER_TO_LLVM = [
-    "-memref-expand",
-    "-arith-expand",
-    "-convert-vector-to-llvm",
+# Shared tail after vector and memref expansion.
+LLVM_CONVERSIONS = [
     "-convert-arith-to-llvm",
     "-finalize-memref-to-llvm",  # see lower_to_llvm()
     "-convert-scf-to-cf",
@@ -70,6 +68,13 @@ LOWER_TO_LLVM = [
     "-convert-math-to-libm",
     "-convert-func-to-llvm",
     "-reconcile-unrealized-casts",
+]
+
+LOWER_TO_LLVM = [
+    "-memref-expand",
+    "-arith-expand",
+    "-convert-vector-to-llvm",
+    *LLVM_CONVERSIONS,
 ]
 
 
@@ -227,6 +232,98 @@ def lower_to_llvm(arena: bool) -> list[str]:
             else p
         )
         for p in LOWER_TO_LLVM
+    ]
+
+
+def build_ime_graph_stages(
+    options: dict, num_threads: int, llc_args: list[str]
+):
+    """Bufferize and lower an FP16 graph for K3 A100, with opt-in fusions.
+
+    Tight descriptors keep dynamic offsets (e.g. cache subviews). Only
+    parallelize affine loops if the caller can rule out shared reductions.
+    """
+    layout = options.get("layout")
+    if layout not in ("static", "tight") or num_threads <= 0:
+        raise ValueError(
+            "Expected static or tight layout and a positive thread count"
+        )
+    for key in ("affine_parallel", "fuse_attention", "patch_embedding"):
+        if not isinstance(options.get(key, False), bool):
+            raise ValueError(f"Expected boolean {key}")
+    ime = "-lower-linalg-to-ime=target=k3 a100-fp16=true a100-gemm=true verify-fp16=true"
+    if options.get("fuse_attention"):
+        ime += " fuse-attention=true"
+    if options.get("patch_embedding"):
+        ime += " patch-embedding=true"
+    loops = (
+        [
+            "-convert-linalg-to-affine-loops",
+            "-affine-parallelize",
+            "-lower-affine",
+        ]
+        if options.get("affine_parallel")
+        else ["-convert-linalg-to-loops"]
+    )
+    passes = [
+        "-fuse-attention-softmax",
+        "-fuse-prefill-elementwise=same-shape-only=true",
+        "-arith-expand",
+        "-eliminate-empty-tensors",
+        "-convert-elementwise-to-linalg",
+        "-fuse-prefill-elementwise=same-shape-only=true",
+        "-eliminate-large-zero-constants",
+        "-fuse-matmul-transpose-b",
+        "-empty-tensor-to-alloc-tensor",
+        "-one-shot-bufferize=bufferize-function-boundaries",
+        "-expand-strided-metadata",
+        "-ownership-based-buffer-deallocation",
+        "-buffer-deallocation-simplification",
+        "-bufferization-lower-deallocations",
+        "-staticize-memref-layout"
+        if layout == "static"
+        else "-assume-tight-memref-layout",
+        ime,
+        "-lower-ime=target=k3",
+        "-lower-vector-softmax-erf=approximate-erf=true",
+        "-matmul-transpose-b-vectorization-decode=vector-size=32 unroll=2 n-tile=4",
+        "-expand-strided-metadata",
+        "-matmul-vectorization-decode=vector-size=64",
+        "-matmul-vectorization-blis=vector-size=64 target-vlen-bits=1024",
+        "-batchmatmul-optimize=vector-size=64",
+        "-batchmatmul-transpose-b-vectorization=vector-size=64 parallel=true",
+        "-approximate-vector-exp",
+        *loops,
+        f"-convert-scf-to-openmp=num-threads={num_threads}",
+        "-convert-linalg-to-loops",
+        "-convert-vector-to-scf",
+        "-expand-strided-metadata",
+        "-lower-affine",
+        "-cse",
+        "-convert-vector-to-llvm",
+        "-memref-expand",
+        *LLVM_CONVERSIONS,
+    ]
+    return [
+        ("buddy-opt", ["-simplify-tosa-reshape", "-silu-fusion"]),
+        ("mlir-opt", [f"-pass-pipeline={TOSA_PIPELINE}"]),
+        (
+            "mlir-opt",
+            ["-test-linalg-transform-patterns=test-decompose-pad-tensor"],
+        ),
+        ("buddy-opt", passes),
+        ("mlir-translate", ["-mlir-to-llvmir"]),
+        ("llvm-as", []),
+        (
+            "llc",
+            [
+                *llc_args,
+                *a100_llc_args(llc_args),
+                "-filetype=obj",
+                "-relocation-model=pic",
+                "-O3",
+            ],
+        ),
     ]
 
 
