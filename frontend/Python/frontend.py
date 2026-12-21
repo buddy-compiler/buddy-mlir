@@ -36,6 +36,7 @@ import torch
 import torch._dynamo as dynamo
 from buddy_mlir import runtime as rt
 from buddy_mlir.execution_engine import ExecutionEngine
+from torch._C import _is_alias_of
 from torch._functorch.aot_autograd import aot_module_simplified
 from torch.fx.experimental.proxy_tensor import make_fx
 
@@ -64,6 +65,73 @@ EXTERNAL_CALL_GROUP_LIBS = {
 
 def _is_unsupported_get_attr(gm_node) -> bool:
     return gm_node.op == "get_attr" and "_tensor_constant" not in gm_node.name
+
+
+def _fx_tensor(node: torch.fx.Node) -> torch.Tensor | None:
+    for key in ("val", "example_value"):
+        value = node.meta.get(key)
+        if isinstance(value, torch.Tensor):
+            return value
+    return None
+
+
+def _fx_storage_roots(
+    nodes: list[torch.fx.Node] | set[torch.fx.Node], *, separate_copies: bool
+) -> set[torch.fx.Node | None]:
+    # Unknown operations may share storage with any of their inputs. Only
+    # stop at operations that guarantee fresh storage. Treat other leaves
+    # as possibly sharing storage, including distinct input placeholders.
+    fresh_operations = (
+        torch.ops.aten.clone.default,
+        torch.ops.aten.as_strided_copy.default,
+    )
+    roots = set()
+    visited = set()
+    pending = list(nodes)
+    while pending:
+        node = pending.pop()
+        if node in visited:
+            continue
+        visited.add(node)
+        if (
+            separate_copies
+            and node.op == "call_function"
+            and node.target in fresh_operations
+        ):
+            roots.add(node)
+        elif node.all_input_nodes:
+            pending.extend(node.all_input_nodes)
+        else:
+            roots.add(None)
+    return roots
+
+
+def _fx_outputs_may_expose_view(
+    output: torch.fx.Node, views: set[torch.fx.Node]
+) -> bool:
+    outputs = []
+    torch.fx.map_arg(output.args, outputs.append)
+    output_tensors = [_fx_tensor(node) for node in outputs]
+    if any(tensor is None for tensor in output_tensors):
+        return True
+    for node in views:
+        view = _fx_tensor(node)
+        if view is None or any(
+            _is_alias_of(view, output) for output in output_tensors
+        ):
+            return True
+
+    # FX metadata can miss sibling views. A copy also may lower to an
+    # identity in Buddy, so it cannot separate multiple native outputs.
+    separate_copies = len(outputs) == 1
+    return bool(
+        _fx_storage_roots(outputs, separate_copies=separate_copies)
+        & _fx_storage_roots(views, separate_copies=separate_copies)
+    )
+
+
+def _tensor_storage_layout(tensor: torch.Tensor):
+    return tuple(tensor.shape), tensor.stride(), tensor.storage_offset()
 
 
 class DynamoCompiler:
@@ -964,6 +1032,15 @@ class DynamoCompiler:
 
         def _compiler(_gm: torch.fx.GraphModule, _inputs: list[torch.Tensor]):
             """Compile a FX graph in Aten/Prims IR to MLIR."""
+            all_nodes = list(_gm.graph.nodes)
+            # Functionalization can leave only the scatter when a view
+            # write overwrites every element. Preserve the write in FX.
+            if return_type == "buddy" and any(
+                node.target == torch.ops.aten.as_strided_scatter.default
+                for node in all_nodes
+            ):
+                return _gm.forward
+
             graph = Graph(
                 self._ops_registry,
                 self._func_name,
@@ -978,7 +1055,8 @@ class DynamoCompiler:
             buffers_nodes = []
             input_nodes = []
             other_nodes = []
-            all_nodes = list(_gm.graph.nodes)
+            layout_sources = set()
+            as_strided_views = set()
             # ===--------------------------------------------------
             # 2. Second traverse the graph
             # collect each type of nodes into the corresponding list.
@@ -1155,6 +1233,27 @@ class DynamoCompiler:
                             node_kwargs=gm_node.kwargs,
                         )
                         buddy_node._torch_op = str(gm_node.target.__name__)
+                        if isinstance(buddy_node, AsStridedOp):
+                            source = (
+                                gm_node.args[0]
+                                if gm_node.args
+                                else gm_node.kwargs.get("self")
+                            )
+                            if isinstance(source, torch.fx.Node):
+                                if not gm_node.args:
+                                    buddy_node.add_parent(source.name)
+                                value = _fx_tensor(source)
+                                if value is not None:
+                                    buddy_node.tensor_meta["source_layout"] = (
+                                        value.stride(),
+                                        value.storage_offset(),
+                                    )
+                                    layout_sources.add(source)
+                            if (
+                                gm_node.target
+                                == torch.ops.aten.as_strided.default
+                            ):
+                                as_strided_views.add(gm_node)
                         buddy_node._torch_out_kwarg_names = (
                             self._extract_tensor_out_kwarg_names(gm_node.target)
                         )
@@ -1165,6 +1264,27 @@ class DynamoCompiler:
             # perform the graph transformation. This step is performed
             # by each frontend pass itself.
             # ===--------------------------------------------------
+            # Buddy packs each input into contiguous storage. Validate
+            # the dependencies of any layout the lowering specializes on
+            # while their original PyTorch layout is still available.
+            layout_dependencies = set()
+            pending = list(layout_sources)
+            while pending:
+                node = pending.pop()
+                if node not in layout_dependencies:
+                    layout_dependencies.add(node)
+                    pending.extend(node.all_input_nodes)
+            native_inputs = param_nodes + buffers_nodes + input_nodes
+            graph._as_strided_input_layouts = {}
+            for index, node in enumerate(native_inputs):
+                if node in layout_dependencies:
+                    value = _fx_tensor(node)
+                    graph._as_strided_input_layouts[index] = (
+                        _tensor_storage_layout(value)
+                        if value is not None
+                        else None
+                    )
+
             transform_list = [
                 maxpool2d_simplify,
             ]
@@ -1185,7 +1305,22 @@ class DynamoCompiler:
             if return_type == "eager":
                 return _gm.forward
             if return_type == "buddy":
-                exec_list = self._dynamo_run_for_graph(graph)
+                # Buddy materializes view values. Keep execution in FX
+                # if the view's layout and aliasing are observable across
+                # the boundary or through a functionalized write.
+                if as_strided_views and _fx_outputs_may_expose_view(
+                    all_nodes[-1], as_strided_views
+                ):
+                    return _gm.forward
+                if layout_sources:
+                    fx_inputs = [
+                        node for node in all_nodes if node.op == "placeholder"
+                    ]
+                    if native_inputs != fx_inputs:
+                        return _gm.forward
+                exec_list = self._dynamo_run_for_graph(
+                    graph, layout_fallback=_gm.forward
+                )
 
                 def _exec(*args):
                     outs = exec_list(*args)
@@ -1308,7 +1443,7 @@ class DynamoCompiler:
         self._compile_fx(exported_program.graph_module, list(args))
         return self._imported_graphs
 
-    def _dynamo_run_for_graph(self, graph):
+    def _dynamo_run_for_graph(self, graph, *, layout_fallback=None):
         """
         Build an execution callable for a specific Buddy graph.
         """
@@ -1459,6 +1594,21 @@ class DynamoCompiler:
                     return _bf16_tensor_to_numpy_uint16(tensor)
                 return tensor.numpy()
 
+            for index, expected in graph._as_strided_input_layouts.items():
+                arg = args[index]
+                actual = (
+                    _tensor_storage_layout(arg)
+                    if isinstance(arg, torch.Tensor)
+                    else None
+                )
+                if expected is None or actual != expected:
+                    if layout_fallback is not None:
+                        return layout_fallback(*args)
+                    raise ValueError(
+                        f"as_strided input {index} layout changed "
+                        f"(shape, strides, storage offset): {expected} -> {actual}"
+                    )
+
             input_arrays = []
             input_descs = []
             input_slots = []
@@ -1493,6 +1643,9 @@ class DynamoCompiler:
     def dynamo_run(self):
         """
         A callable method that wraps around the `exec_buddy_graph` method.
+
+        The standalone runner materializes outputs. For `as_strided`, the
+        input layout must match the one used when importing the graph.
 
         Returns:
             exec_buddy_graph: The function of the ahead-of-time compiled module,
