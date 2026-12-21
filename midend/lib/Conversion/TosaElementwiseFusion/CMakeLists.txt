@@ -1,4 +1,5 @@
 add_mlir_library(TosaElementwiseFusion
+  FlattenElementwise.cpp
   SiLUFusion.cpp
   VectorExpApproximation.cpp
 

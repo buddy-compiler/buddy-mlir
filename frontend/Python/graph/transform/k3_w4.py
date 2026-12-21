@@ -72,16 +72,12 @@ from ..operation import (
     GetItemOp,
     IndexPutOp,
     MatmulOp,
-    MeanOp,
     MoEExpertsOp,
     MulOp,
     NegOp,
-    OutputOp,
     PermuteOp,
     PlaceholderOp,
-    PowOp,
     ReshapeOp,
-    RsqrtOp,
     ScaledDotProductFlashAttentionForCpuOp,
     SigmoidOp,
     SubOp,
@@ -91,6 +87,24 @@ from ..operation import (
 )
 from ..operation import AddOp as _AddOp
 from ..type import TensorDType
+from .a100_mma import emit_fp16_mma_8x64
+from .graph_rewriter import GraphRewriter
+from .kernel_builder import (
+    KernelFunction as _Fn,
+)
+from .kernel_builder import (
+    memref_type as _memref,
+)
+from .kernel_builder import (
+    parallel_loop as _parallel,
+)
+from .kernel_builder import (
+    transfer_read as _read,
+)
+from .kernel_builder import (
+    transfer_write as _write,
+)
+from .rmsnorm import emit_rmsnorm, match_rmsnorm
 
 # The version of the packed weight layout below (pack_tiles, pack_ime). Bump
 # it whenever the bytes of the packed weights change: import_model.py records
@@ -251,7 +265,7 @@ def kernel_spec(
 # ---------------------------------------------------------------------------
 
 
-class _Rewriter:
+class _Rewriter(GraphRewriter):
     """The graph rewrite. The weight packing and the kernel names are those
     of the K3 kernels; another kernel collection (graph/transform/a210_w4.py)
     subclasses it with its own (PREFIX, pack_q4, pack_glu, kernel_spec)."""
@@ -267,12 +281,9 @@ class _Rewriter:
         ime_weights=None,
         cache=None,
     ):
-        self.g = graph
+        super().__init__(graph, call_prefix="k3call")
         self.m = m
         self.threads = threads
-        self.refs = graph._params_ref
-        self.kernels = {}
-        self.uid = 0
         # The kernels of m rows run on the matrix engine and record their
         # weights in ime_weights; or (the other graph) the weights in
         # ime_weights get the same second, IME-layout copy, unused.
@@ -330,91 +341,12 @@ class _Rewriter:
 
     # -- bookkeeping helpers ------------------------------------------------
 
-    def param_index(self, name):
-        for i, p in enumerate(self.g.params):
-            if p.name == name:
-                return i
-        return None
-
-    def weight(self, name) -> numpy.ndarray:
-        return self.refs[self.param_index(name)].detach().float().numpy()
-
-    def set_param(self, name, array: numpy.ndarray, dtype: TensorDType):
-        i = self.param_index(name)
-        node = self.g.node_table[name]
-        node.tensor_meta["shape"] = torch.Size(list(array.shape))
-        node.tensor_meta["dtype"] = dtype
-        self.refs[i] = torch.from_numpy(numpy.ascontiguousarray(array))
-
     def drop_param(self, name):
         i = self.param_index(name)
         node = self.g.node_table[name]
         assert not node._children, (name, node._children)
         self.g.delete_node(node, [])
         del self.refs[i]
-
-    def unlink(self, node):
-        for p in node._parents:
-            pn = self.g.node_table.get(p)
-            if pn is not None and node.name in pn._children:
-                pn._children.remove(node.name)
-
-    def delete(self, node):
-        """Delete a node whose children are all gone."""
-        assert not node._children, (node.name, node._children)
-        self.unlink(node)
-        self.g.delete_node(node, [])
-
-    def link(self, node, parents):
-        node._parents = list(parents)
-        for p in parents:
-            self.g.node_table[p]._children.append(node.name)
-
-    def insert_before(self, anchor, node):
-        idx = self.g.body.index(anchor)
-        self.g.body.insert(idx, node)
-        self.g.node_table[node.name] = node
-        # body indices of inputs / params after idx shift by one
-        self.g._inputs = [i + 1 if i >= idx else i for i in self.g._inputs]
-        self.g._fake_params = [
-            i + 1 if i >= idx else i for i in self.g._fake_params
-        ]
-
-    def replace(self, old, new):
-        """Put `new` in place of `old` (same name): keeps old's children."""
-        assert new.name == old.name
-        self.unlink(old)
-        idx = self.g.body.index(old)
-        self.g.body[idx] = new
-        self.g.node_table[new.name] = new
-        new._children = old._children
-
-    def call(self, spec, args, out_shapes, anchor):
-        self.kernels[spec["name"]] = spec
-        self.uid += 1
-        multi = len(out_shapes) > 1
-        node = CallExternalOp(
-            call_func_name=spec["name"],
-            args=args,
-            args_index=[0] * len(args),
-            tensor_meta={
-                "shape": (
-                    [list(s) for s in out_shapes]
-                    if multi
-                    else list(out_shapes[0])
-                ),
-                "dtype": (
-                    [TensorDType.Float32] * len(out_shapes)
-                    if multi
-                    else TensorDType.Float32
-                ),
-            },
-            name=f"k3call_{self.uid}",
-            written_args=[],  # the kernels only read their arguments
-        )
-        self.insert_before(anchor, node)
-        self.link(node, args)
-        return node
 
     def getitem(self, old, call, index, shape):
         """Put call[index] in place of `old`."""
@@ -430,24 +362,6 @@ class _Rewriter:
         self.replace(old, gi)
         gi._parents = [call.name]
         call._children.append(gi.name)
-
-    @staticmethod
-    def _weight_arg(node):
-        if isinstance(node, MatmulOp):
-            return 0, 1, None
-        if isinstance(node, AddMMOp):
-            return 1, 2, 0
-        return None
-
-    def is_linear(self, node):
-        pos = self._weight_arg(node)
-        if pos is None:
-            return False
-        w = str(node.args[pos[1]])
-        return (
-            isinstance(self.g.node_table.get(w), PlaceholderOp)
-            and self.param_index(w) is not None
-        )
 
     # -- rewrites -----------------------------------------------------------
 
@@ -763,7 +677,7 @@ class _Rewriter:
         norm = None
         while True:
             if not isinstance(node, self._HEAD_VIEWS):
-                found = None if norm else self._rmsnorm_of(node.name)
+                found = None if norm else match_rmsnorm(self.g, node.name)
                 if found is None:
                     break
                 x, w, eps = found
@@ -883,35 +797,6 @@ class _Rewriter:
             self.getitem(vput, call, 3, cshape)
             self.getitem(out, call, 0, [m, heads * dim])
 
-    def _rmsnorm_of(self, name):
-        """If `name` is view(w * (x * rsqrt(mean(x^2) + eps))) with a
-        parameter w, return (x, w, eps), else None."""
-        v = self.g.node_table.get(name)
-        if isinstance(v, ViewOp):
-            v = self.g.node_table.get(str(v.args[0]))
-        while v is not None and type(v).__name__ == "AliasOp":
-            v = self.g.node_table.get(str(v.args[0]))
-        if not isinstance(v, MulOp):
-            return None
-        a, b = (self.g.node_table.get(str(x)) for x in v.args[:2])
-        w, inner = (a, b) if isinstance(a, PlaceholderOp) else (b, a)
-        if not isinstance(w, PlaceholderOp) or not isinstance(inner, MulOp):
-            return None
-        x = self.g.node_table.get(str(inner.args[0]))
-        r = self.g.node_table.get(str(inner.args[1]))
-        if not isinstance(r, RsqrtOp):
-            return None
-        ad = self.g.node_table.get(str(r.args[0]))
-        if not isinstance(ad, _AddOp):
-            return None
-        mean = self.g.node_table.get(str(ad.args[0]))
-        if not isinstance(mean, MeanOp):
-            return None
-        pw = self.g.node_table.get(str(mean.args[0]))
-        if not (isinstance(pw, PowOp) and str(pw.args[0]) == x.name):
-            return None
-        return x.name, w.name, float(ad.args[1])
-
     def fuse_rmsnorm(self):
         """call(view(rmsnorm(x)), W, ...) -> call(view(x), W, ..., norm_w),
         for the matmul and the MoE kernels."""
@@ -921,7 +806,7 @@ class _Rewriter:
                 or node.call_func_name.startswith("k3_moe_")
             ):
                 continue
-            found = self._rmsnorm_of(str(node.args[0]))
+            found = match_rmsnorm(self.g, str(node.args[0]))
             if found is None:
                 continue
             x, w, eps = found
@@ -1042,18 +927,6 @@ class _Rewriter:
         }
         self.kernels = {k: v for k, v in self.kernels.items() if k in used}
 
-    def remove_dead(self):
-        """Delete computed nodes nothing uses (outputs are children)."""
-        changed = True
-        while changed:
-            changed = False
-            for node in list(self.g.body):
-                if isinstance(node, (PlaceholderOp, OutputOp)):
-                    continue
-                if not node._children:
-                    self.delete(node)
-                    changed = True
-
 
 def k3_w4_rewrite(
     graph: Graph,
@@ -1108,18 +981,6 @@ def _vec(n, t):
     return ir.VectorType.get([n], t)
 
 
-def _memref(shape, t, strides=None):
-    """A memref type; `strides` (None: identity layout) and the offset are
-    dynamic where they are None."""
-    if strides is None:
-        return ir.MemRefType.get(shape, t)
-    dyn = ir.ShapedType.get_dynamic_stride_or_offset()
-    layout = ir.StridedLayoutAttr.get(
-        dyn, [dyn if s is None else s for s in strides]
-    )
-    return ir.MemRefType.get(shape, t, layout=layout)
-
-
 class _Types:
     """The types of the kernels (created in the active context)."""
 
@@ -1141,48 +1002,6 @@ class _Types:
         self.row = _memref([d], self.f32, [1])
         self.cache = _memref([d, d, d, d], self.f32, [None, None, None, 1])
         self.pos = _memref([d], self.i64, [None])
-
-
-class _Fn:
-    """One func.func under construction: its arguments, and constants
-    created once each at the start of its body, in creation order."""
-
-    def __init__(self, name, args, results, public=True):
-        self.op = func.FuncOp(name, ir.FunctionType.get(args, results))
-        if public:
-            self.op.attributes["llvm.emit_c_interface"] = ir.UnitAttr.get()
-        else:
-            self.op.attributes["sym_visibility"] = ir.StringAttr.get("private")
-        self.entry = self.op.add_entry_block()
-        self.args = list(self.entry.arguments)
-        self._consts = {}
-
-    def const(self, t, value):
-        """A scalar constant, or a splat if `t` is a vector type."""
-        key = (str(t), value)
-        if key not in self._consts:
-            is_vector = isinstance(t, ir.VectorType)
-            elt = t.element_type if is_vector else t
-            if isinstance(elt, ir.FloatType):
-                attr = ir.FloatAttr.get(elt, value)
-            else:
-                attr = ir.IntegerAttr.get(elt, int(value))
-            if is_vector:
-                attr = ir.DenseElementsAttr.get_splat(t, attr)
-            # after the constants created before, in creation order
-            ops = self.entry.operations
-            n = len(self._consts)
-            ip = (
-                ir.InsertionPoint(ops[n])
-                if n < len(ops)
-                else ir.InsertionPoint(self.entry)
-            )
-            with ip:
-                self._consts[key] = arith.ConstantOp(t, attr).result
-        return self._consts[key]
-
-    def idx(self, value):
-        return self.const(ir.IndexType.get(), value)
 
 
 def _addi(a, b):
@@ -1234,39 +1053,8 @@ def _reduce(t, kind, v, reassoc=False):
     ).result
 
 
-def _read(t, mem, indices, pad, column=False):
-    """vector.transfer_read of a 1-D vector along the last dimension of
-    `mem`, or along the first one of a 2-D `mem` (column)."""
-    rank = ir.MemRefType(mem.type).rank
-    perm = (
-        ir.AffineMap.get(2, 0, [ir.AffineDimExpr.get(0)])
-        if column
-        else ir.AffineMap.get_minor_identity(rank, 1)
-    )
-    return vector.TransferReadOp(t, mem, indices, perm, pad, [True]).result
-
-
-def _write(v, mem, indices, column=False):
-    rank = ir.MemRefType(mem.type).rank
-    perm = (
-        ir.AffineMap.get(2, 0, [ir.AffineDimExpr.get(0)])
-        if column
-        else ir.AffineMap.get_minor_identity(rank, 1)
-    )
-    vector.TransferWriteOp(None, v, mem, indices, perm, [True])
-
-
 def _alloc(t):
     return memref.AllocOp(t, [], [], alignment=128).result
-
-
-def _parallel(fn, his):
-    """scf.parallel over [0, hi) for each hi; returns (op, induction vars).
-    The body must end with scf.ReduceOp([], 0)."""
-    n = len(his)
-    op = scf.ParallelOp([], [fn.idx(0)] * n, his, [fn.idx(1)] * n, [])
-    block = op.region.blocks.append(*[ir.IndexType.get()] * n)
-    return block, list(block.arguments)
 
 
 def _exp(fn, ty, x, lanes):
@@ -1762,39 +1550,14 @@ def _moe_norm(fn, ty, spec):
     eps = spec.get("norm_eps")
     if eps is None:
         return None
-    m, k = spec["m"], spec["k"]
-    x, nw = fn.args[0], fn.args[4]
-    vg = _vec(G, ty.f32)
-    f0 = fn.const(ty.f32, 0.0)
-    xn = _alloc(_memref([m, k], ty.f32))
-    if m == 1:
-        rl = scf.ForOp(fn.idx(0), fn.idx(1), fn.idx(1))
-        body, r = rl.body, rl.induction_variable
-    else:
-        body, (r,) = _parallel(fn, [fn.idx(m)])
-    with ir.InsertionPoint(body):
-        ss = scf.ForOp(
-            fn.idx(0), fn.idx(k // G), fn.idx(1), [fn.const(vg, 0.0)]
-        )
-        with ir.InsertionPoint(ss.body):
-            xv = _read(vg, x, [r, _muli(ss.induction_variable, fn.idx(G))], f0)
-            scf.YieldOp([_fma(xv, xv, ss.inner_iter_args[0])])
-        total = _reduce(ty.f32, "add", ss.results[0], reassoc=True)
-        mean = _divf(total, fn.const(ty.f32, float(k)))
-        rinv = math.RsqrtOp(_addf(mean, fn.const(ty.f32, eps))).result
-        rinv = _bcast(vg, rinv)
-        gl = scf.ForOp(fn.idx(0), fn.idx(k // G), fn.idx(1))
-        with ir.InsertionPoint(gl.body):
-            kc = _muli(gl.induction_variable, fn.idx(G))
-            xv = _read(vg, x, [r, kc], f0)
-            xv = _mulf(_mulf(xv, rinv), _read(vg, nw, [kc], f0))
-            vector.StoreOp(xv, xn, [r, kc])
-            scf.YieldOp([])
-        if m == 1:
-            scf.YieldOp([])
-        else:
-            scf.ReduceOp([], 0)
-    return xn
+    return emit_rmsnorm(
+        fn.args[0],
+        fn.args[4],
+        rows=spec["m"],
+        width=spec["k"],
+        epsilon=eps,
+        vector_size=G,
+    )
 
 
 def _moe_route(fn, ty, spec, x, wr, idx, wts):
@@ -3251,7 +3014,7 @@ def _ptr_i64(ty, mem):
     ).result
 
 
-def _attn_mma_fns(ty, emulate=False):
+def _attn_mma_fns(emulate=False):
     """The two matrix loops of the IME attention, functions of raw pointers
     and sizes (i64), with Q and P as A operands (8 rows) and C stored as
     8 blocks of 64 f32 at `out`:
@@ -3265,102 +3028,7 @@ def _attn_mma_fns(ty, emulate=False):
     blocks of 64 f16) and 8 smt.vfwmadot. With `emulate`, the same with
     scalar f32 arithmetic, without the IME (tests on a host)."""
     for name in (ATTN_QK_FN, ATTN_PV_FN):
-        _attn_mma_fn(ty, name, emulate)
-
-
-def _attn_mma_fn(ty, name, emulate):
-    """One of the loops of _attn_mma_fns."""
-    i64, ptr = ty.i64, _llvm_ptr()
-    v4h, v4f, v32h = _svec(4, ty.f16), _svec(4, ty.f32), _svec(32, ty.f16)
-    fn = _Fn(name, [i64] * 5, [], public=False)
-    ap, bp, outp, steps, bstride = fn.args
-    with ir.InsertionPoint(fn.entry):
-        a = llvm.IntToPtrOp(ptr, ap).result
-        b = llvm.IntToPtrOp(ptr, bp).result
-        out = llvm.IntToPtrOp(ptr, outp).result
-        n = arith.IndexCastOp(ty.index, steps).result
-        c0, c1, c8 = fn.idx(0), fn.idx(1), fn.idx(8)
-        if emulate:
-            f0 = fn.const(ty.f32, 0.0)
-
-            def f16_at(base, index):
-                p = _gep(base, _muli(index, fn.const(i64, 2)))
-                v = llvm.LoadOp(ty.f16, p, alignment=2).result
-                return arith.ExtFOp(ty.f32, v).result
-
-            def i64_of(v):
-                return arith.IndexCastOp(i64, v).result
-
-            jl = scf.ForOp(c0, c8, c1)
-            with ir.InsertionPoint(jl.body):
-                j = i64_of(jl.induction_variable)
-                rl = scf.ForOp(c0, c8, c1)
-                with ir.InsertionPoint(rl.body):
-                    r = i64_of(rl.induction_variable)
-                    cl = scf.ForOp(c0, c8, c1)
-                    with ir.InsertionPoint(cl.body):
-                        c = i64_of(cl.induction_variable)
-                        sl = scf.ForOp(c0, n, c1, [f0])
-                        with ir.InsertionPoint(sl.body):
-                            st = i64_of(sl.induction_variable)
-                            bs = _gep(b, _muli(st, bstride))
-                            kl = scf.ForOp(c0, c8, c1, [sl.inner_iter_args[0]])
-                            with ir.InsertionPoint(kl.body):
-                                k = i64_of(kl.induction_variable)
-                                ai = _addi(
-                                    _muli(st, fn.const(i64, 64)),
-                                    _addi(_muli(r, fn.const(i64, 8)), k),
-                                )
-                                bi = _addi(
-                                    _muli(j, fn.const(i64, 64)),
-                                    _addi(_muli(c, fn.const(i64, 8)), k),
-                                )
-                                acc = _fma(
-                                    f16_at(a, ai),
-                                    f16_at(bs, bi),
-                                    kl.inner_iter_args[0],
-                                )
-                                scf.YieldOp([acc])
-                            scf.YieldOp([kl.results[0]])
-                        at = _addi(
-                            _muli(j, fn.const(i64, 64)),
-                            _addi(_muli(r, fn.const(i64, 8)), c),
-                        )
-                        llvm.StoreOp(
-                            sl.results[0],
-                            _gep(out, _muli(at, fn.const(i64, 4))),
-                            alignment=4,
-                        )
-                        scf.YieldOp([])
-                    scf.YieldOp([])
-                scf.YieldOp([])
-        else:
-            zero = fn.const(v4f, 0.0)
-            sl = scf.ForOp(c0, n, c1, [zero] * 8)
-            with ir.InsertionPoint(sl.body):
-                st = arith.IndexCastOp(i64, sl.induction_variable).result
-                av = llvm.LoadOp(
-                    v4h, _gep(a, _muli(st, fn.const(i64, 128))), alignment=2
-                ).result
-                bv = llvm.LoadOp(
-                    v32h, _gep(b, _muli(st, bstride)), alignment=2
-                ).result
-                accs = []
-                for j, acc in enumerate(sl.inner_iter_args):
-                    bj = vector.ScalableExtractOp(v4h, bv, 4 * j).result
-                    accs.append(
-                        ir.Operation.create(
-                            "ime.intr.vfmadot",
-                            results=[v4f],
-                            operands=[acc, av, bj],
-                        ).result
-                    )
-                scf.YieldOp(accs)
-            for j, acc in enumerate(sl.results):
-                llvm.StoreOp(
-                    acc, _gep(out, fn.const(i64, 256 * j)), alignment=4
-                )
-        func.ReturnOp([])
+        emit_fp16_mma_8x64(name, emulate=emulate)
 
 
 def _attn_prefill_ime_fn(ty, spec):
@@ -3621,10 +3289,10 @@ def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
             if ime_mm:
                 _ime_step_fn(ty)
             if ime_attn:
-                _attn_mma_fns(ty)
+                _attn_mma_fns()
         if part != "ime" and ime_attn:
             if emulate_ime:
-                _attn_mma_fns(ty, emulate=True)
+                _attn_mma_fns(emulate=True)
             else:
                 for name in (ATTN_QK_FN, ATTN_PV_FN):
                     _declare(ty, name, [ty.i64] * 5)
