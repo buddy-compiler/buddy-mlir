@@ -260,7 +260,9 @@ frontend. Buddy consumes verified standard buffer Contracts and owns BOSCAME
 planning, emission and firmware construction. All Triton Python examples and the
 ViT model live in `triton-riscv/examples/BOSCAMEFPGA`. Buddy's three standalone
 examples live in `examples/BOSCAMEFPGA` and start at `kernel.frontend.mlir`.
-See [Kernel Contract v1](docs/KernelContract.md).
+See [Kernel Contract v1](docs/KernelContract.md). For the general runtime
+interface used to dispatch operations to Triton-RISCV kernels, see the
+[Triton-RISCV Kernel Interface RFC](docs/TritonRiscvKernelInterface.md).
 
 BOSCAME reading map:
 
