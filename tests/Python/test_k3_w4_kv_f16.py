@@ -20,6 +20,10 @@ for m, ime in [(1, False), (32, False), (64, True)]:
     }
     spec_f16 = dict(spec_f32, name=f"k3_attn_m{m}_f16", kv_dtype="f16")
     ir_f32 = k3_w4.gen_kernels([spec_f32], emulate_ime=ime)
+    # Existing callers omit kv_dtype. Explicit f32 must preserve their IR.
+    assert ir_f32 == k3_w4.gen_kernels(
+        [dict(spec_f32, kv_dtype="f32")], emulate_ime=ime
+    )
     ir_f16 = k3_w4.gen_kernels([spec_f16], emulate_ime=ime)
     assert "memref<1x2x128x128xf32>" in ir_f32
     assert "memref<1x2x128x128xf16>" in ir_f16
