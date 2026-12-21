@@ -150,6 +150,10 @@ function(_buddy_rvv_cross_plugins)
   endforeach()
 
   set(_files)
+  set(_cross_link_libs)
+  foreach(_lib ${MDL_RISCV_RUNTIME_LINK_LIBS})
+    list(APPEND _cross_link_libs "$<TARGET_FILE:${_lib}>")
+  endforeach()
   foreach(_plugin ${ARGN})
     get_target_property(_out ${_plugin} OUTPUT_NAME)
     get_target_property(_plugin_srcs ${_plugin} SOURCES)
@@ -171,10 +175,11 @@ function(_buddy_rvv_cross_plugins)
       OUTPUT "${_so}"
       COMMAND "${_cxx}" ${_target_opts} -shared -fPIC -o "${_so}"
               "${_obj}" ${_objs}
+              ${_cross_link_libs}
               "${RISCV_LLVM_BUILD_DIR}/lib/libLLVMSupport.a"
               "${RISCV_LLVM_BUILD_DIR}/lib/libLLVMDemangle.a"
               -ldl -lpthread
-      DEPENDS "${_obj}" ${_objs}
+      DEPENDS "${_obj}" ${_objs} ${MDL_RISCV_RUNTIME_LINK_LIBS}
       COMMENT "[${MDL_NAME}] riscv64: linking ${_out}${CMAKE_SHARED_LIBRARY_SUFFIX}"
       VERBATIM)
     list(APPEND _files "${_so}")
@@ -216,7 +221,10 @@ endfunction()
 #   [TIERED_CACHE_SIZES <list>]             e.g. "32;64;128;256;512;1024"
 #   [ASSET_FILES <list>]                    files copied next to the .rax
 #   [RUNTIME_LINK_LIBS <list>]              extra libraries for runner static lib
+#   [RISCV_RUNTIME_LINK_LIBS <list>]        cross-plugin-only static library targets
 #   [TEMPLATE_PARTITION_CAPABLE ON|OFF]     supports template partitioning
+#   [SINGLE_FORWARD_STAGES <list>]          named forward/subgraph pairs
+#   [LOWER_ENV <list>]                      model-specific lowering environment
 # )
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -382,7 +390,7 @@ function(buddy_add_model)
     MDL                                      # prefix
     ""                                       # flags
     "NAME;SPEC;RUNNER_SRC;RUNNER_PLUGIN_SRC;RUNNER_HDR;MODEL_PLUGIN_SRC;MODEL_PLUGIN_LIBRARY;HF_CONFIG;LOCAL_MODEL;BUILD_DIR;MLIR_DIR;NUM_THREADS;LLC_ATTRS;COMPILE_JOBS;TIERED_KV_CACHE;MODEL_KIND;IMPORT_SCRIPT;LOWER_SCRIPT;MANIFEST_SCRIPT;LOCAL_MODEL_ENV;MODEL_SO_NAME;TEMPLATE_PARTITION_CAPABLE"
-    "EXTRA_SRCS;TIERED_CACHE_SIZES;ASSET_FILES;RUNTIME_LINK_LIBS" # multi-value
+    "EXTRA_SRCS;TIERED_CACHE_SIZES;ASSET_FILES;RUNTIME_LINK_LIBS;RISCV_RUNTIME_LINK_LIBS;SINGLE_FORWARD_STAGES;LOWER_ENV" # multi-value
     ${ARGN}
   )
 
@@ -790,20 +798,27 @@ function(buddy_add_model)
   if(NOT MDL_MODEL_KIND STREQUAL "single_forward")
     target_link_libraries(${LIB_TARGET} PUBLIC buddy_runtime_llm)
   endif()
-  install(FILES ${MDL_RUNNER_SRC}
-    DESTINATION include/buddy-mlir/buddy/runtime/models/
-    COMPONENT buddy_runtime
-  )
-  if(MDL_RUNNER_HDR)
-    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/${MDL_RUNNER_HDR}"
+  # Target-only runtime libraries cannot satisfy host links. Keep the host
+  # targets for their source and include properties, but do not install them.
+  set(_rvv_runtime_only OFF)
+  if(IS_RVV_CROSSCOMPILE AND MDL_RISCV_RUNTIME_LINK_LIBS)
+    set(_rvv_runtime_only ON)
+  else()
+    install(FILES ${MDL_RUNNER_SRC}
       DESTINATION include/buddy-mlir/buddy/runtime/models/
       COMPONENT buddy_runtime
     )
+    if(MDL_RUNNER_HDR)
+      install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/${MDL_RUNNER_HDR}"
+        DESTINATION include/buddy-mlir/buddy/runtime/models/
+        COMPONENT buddy_runtime
+      )
+    endif()
+    install(TARGETS ${LIB_TARGET}
+      EXPORT BuddyMLIRTargets
+      COMPONENT buddy_runtime
+    )
   endif()
-  install(TARGETS ${LIB_TARGET}
-    EXPORT BuddyMLIRTargets
-    COMPONENT buddy_runtime
-  )
 
   set(RUNNER_PLUGIN_TARGET "buddy_models_${MDL_NAME}_runner")
   add_library(${RUNNER_PLUGIN_TARGET} SHARED
@@ -1021,14 +1036,21 @@ function(buddy_add_model)
       PREFIX "")
     target_link_libraries(${MODEL_PLUGIN_TARGET} PRIVATE ${LIB_TARGET})
     target_compile_features(${MODEL_PLUGIN_TARGET} PRIVATE cxx_std_17)
-    install(TARGETS ${MODEL_PLUGIN_TARGET}
-      EXPORT BuddyMLIRTargets COMPONENT buddy_runtime)
+    if(NOT _rvv_runtime_only)
+      install(TARGETS ${MODEL_PLUGIN_TARGET}
+        EXPORT BuddyMLIRTargets COMPONENT buddy_runtime)
+    endif()
   endif()
 
   if(IS_RVV_CROSSCOMPILE)
     _buddy_rvv_cross_plugins(
       ${RUNNER_PLUGIN_TARGET}
       ${MODEL_PLUGIN_TARGET})
+    if(_rvv_runtime_only)
+      set_target_properties(${LIB_TARGET} ${RUNNER_PLUGIN_TARGET} ${MODEL_PLUGIN_TARGET}
+        PROPERTIES EXCLUDE_FROM_ALL TRUE)
+      add_custom_target(${MDL_NAME}_rvv_plugins ALL DEPENDS ${_BUDDY_RVV_PLUGIN_FILES})
+    endif()
     list(APPEND MDL_EXTRA_STAGE4_DEPS ${_BUDDY_RVV_PLUGIN_FILES})
   endif()
 
@@ -1049,7 +1071,16 @@ function(buddy_add_model)
   set(OBJ_FILES)
   set(MLIR_COMPILE_DEPS)
   if(MDL_MODEL_KIND STREQUAL "single_forward")
-    if(MDL_LAYER_PARTITION)
+    if(MDL_SINGLE_FORWARD_STAGES)
+      if(NOT MDL_LOWER_SCRIPT OR MDL_LAYER_PARTITION)
+        message(FATAL_ERROR "Named stages require LOWER_SCRIPT and cannot use layer partitioning")
+      endif()
+      foreach(_stage ${MDL_SINGLE_FORWARD_STAGES})
+        list(APPEND OBJ_FILES
+          "${BIN}/${_stage}_forward.o"
+          "${BIN}/${_stage}_subgraph.o")
+      endforeach()
+    elseif(MDL_LAYER_PARTITION)
       list(APPEND OBJ_FILES
         "${BIN}/layer_partitioned/forward.o"
         "${BIN}/layer_partitioned/subgraphs.o")
@@ -1110,7 +1141,14 @@ function(buddy_add_model)
     endif()
 
     set(_SINGLE_FORWARD_IMPORT_ARGS)
-    if(MDL_LAYER_PARTITION)
+    if(MDL_SINGLE_FORWARD_STAGES)
+      set(_SINGLE_FORWARD_BYPRODUCTS "${BIN}/arg0.data")
+      foreach(_stage ${MDL_SINGLE_FORWARD_STAGES})
+        list(APPEND _SINGLE_FORWARD_BYPRODUCTS
+          "${BIN}/${_stage}_forward.mlir"
+          "${BIN}/${_stage}_subgraph.mlir")
+      endforeach()
+    elseif(MDL_LAYER_PARTITION)
       list(APPEND _SINGLE_FORWARD_IMPORT_ARGS
         --experimental-template-partitioned)
       set(_SINGLE_FORWARD_MLIR_DIR "${BIN}/layer_partitioned")
@@ -1139,24 +1177,42 @@ function(buddy_add_model)
       VERBATIM
     )
 
-    add_custom_command(
-      OUTPUT "${_SINGLE_FORWARD_MLIR_DIR}/forward.o"
-      COMMAND ${LLVM_TOOLS_BINARY_DIR}/mlir-opt
-                "${_SINGLE_FORWARD_MLIR_DIR}/forward.mlir"
-                -pass-pipeline "builtin.module(func.func(tosa-to-linalg-named, tosa-to-linalg, tosa-to-tensor, tosa-to-arith), empty-tensor-to-alloc-tensor, convert-elementwise-to-linalg)" |
-              ${BUDDY_BINARY_DIR}/buddy-opt
-                -pass-pipeline "builtin.module(func.func(buffer-deallocation-simplification, convert-linalg-to-loops),matmul-parallel-vectorization-optimize, batchmatmul-optimize, eliminate-empty-tensors, func.func(llvm-request-c-wrappers),convert-scf-to-openmp, convert-openmp-to-llvm, convert-math-to-llvm, convert-math-to-libm, convert-scf-to-cf,  convert-arith-to-llvm, expand-strided-metadata, finalize-memref-to-llvm, convert-func-to-llvm, reconcile-unrealized-casts)" |
-              ${LLVM_TOOLS_BINARY_DIR}/mlir-translate -mlir-to-llvmir |
-              ${LLVM_TOOLS_BINARY_DIR}/llvm-as |
-              ${LLVM_TOOLS_BINARY_DIR}/llc -filetype=obj -relocation-model=pic
-                ${MDL_LLC_ATTRS_LIST}
-                -O0 -o "${_SINGLE_FORWARD_MLIR_DIR}/forward.o"
-      DEPENDS "${IMPORT_STAMP}" buddy-opt
-        ${LLVM_TOOLS_BINARY_DIR}/llc
-      COMMENT "[${MDL_NAME}] Stage 2: forward.mlir -> forward.o"
-      VERBATIM)
+    if(NOT MDL_SINGLE_FORWARD_STAGES)
+      add_custom_command(
+        OUTPUT "${_SINGLE_FORWARD_MLIR_DIR}/forward.o"
+        COMMAND ${LLVM_TOOLS_BINARY_DIR}/mlir-opt
+                  "${_SINGLE_FORWARD_MLIR_DIR}/forward.mlir"
+                  -pass-pipeline "builtin.module(func.func(tosa-to-linalg-named, tosa-to-linalg, tosa-to-tensor, tosa-to-arith), empty-tensor-to-alloc-tensor, convert-elementwise-to-linalg)" |
+                ${BUDDY_BINARY_DIR}/buddy-opt
+                  -pass-pipeline "builtin.module(func.func(buffer-deallocation-simplification, convert-linalg-to-loops),matmul-parallel-vectorization-optimize, batchmatmul-optimize, eliminate-empty-tensors, func.func(llvm-request-c-wrappers),convert-scf-to-openmp, convert-openmp-to-llvm, convert-math-to-llvm, convert-math-to-libm, convert-scf-to-cf,  convert-arith-to-llvm, expand-strided-metadata, finalize-memref-to-llvm, convert-func-to-llvm, reconcile-unrealized-casts)" |
+                ${LLVM_TOOLS_BINARY_DIR}/mlir-translate -mlir-to-llvmir |
+                ${LLVM_TOOLS_BINARY_DIR}/llvm-as |
+                ${LLVM_TOOLS_BINARY_DIR}/llc -filetype=obj -relocation-model=pic
+                  ${MDL_LLC_ATTRS_LIST}
+                  -O0 -o "${_SINGLE_FORWARD_MLIR_DIR}/forward.o"
+        DEPENDS "${IMPORT_STAMP}" buddy-opt
+          ${LLVM_TOOLS_BINARY_DIR}/llc
+        COMMENT "[${MDL_NAME}] Stage 2: forward.mlir -> forward.o"
+        VERBATIM)
+    endif()
 
-    if(MDL_LAYER_PARTITION)
+    if(MDL_SINGLE_FORWARD_STAGES)
+      foreach(_obj IN LISTS OBJ_FILES)
+        get_filename_component(_name "${_obj}" NAME_WE)
+        add_custom_command(
+          OUTPUT "${_obj}"
+          COMMAND ${CMAKE_COMMAND} -E env "PYTHON=${Python3_EXECUTABLE}"
+                  ${MDL_LOWER_ENV} bash "${MDL_LOWER_SCRIPT}"
+                  "${BUDDY_BINARY_DIR}/buddy-opt" "${LLVM_TOOLS_BINARY_DIR}"
+                  "${BIN}/${_name}.mlir" "${_obj}"
+                  "${MDL_NUM_THREADS}" ${MDL_LLC_ATTRS_LIST}
+          DEPENDS "${IMPORT_STAMP}" "${MDL_LOWER_SCRIPT}"
+                  "${BUDDY_CODEGEN_DIR}/compile_pipeline.py"
+                  buddy-opt ${LLVM_TOOLS_BINARY_DIR}/llc
+          COMMENT "[${MDL_NAME}] Compiling ${_name}"
+          VERBATIM)
+      endforeach()
+    elseif(MDL_LAYER_PARTITION)
       get_filename_component(
         _SINGLE_FORWARD_CODEGEN_DIR
         "${MDL_IMPORT_SCRIPT}"
@@ -1174,7 +1230,7 @@ function(buddy_add_model)
       add_custom_command(
         OUTPUT "${BIN}/subgraph0.o"
         COMMAND ${CMAKE_COMMAND} -E env "PYTHON=${Python3_EXECUTABLE}"
-                bash "${MDL_LOWER_SCRIPT}"
+                ${MDL_LOWER_ENV} bash "${MDL_LOWER_SCRIPT}"
                 "${BUDDY_BINARY_DIR}/buddy-opt" "${LLVM_TOOLS_BINARY_DIR}"
                 "${BIN}/subgraph0.mlir" "${BIN}/subgraph0.o"
                 "${MDL_NUM_THREADS}" ${MDL_LLC_ATTRS_LIST}
@@ -1614,9 +1670,10 @@ function(buddy_add_model)
     rax-pack
     "${GEN_RHAL}"
     "${MODEL_SO}"
-    ${RUNNER_PLUGIN_TARGET}
-    ${MODEL_PLUGIN_TARGET}
     ${MDL_ASSET_DSTS})
+  if(NOT _rvv_runtime_only)
+    list(APPEND MDL_STAGE4_DEPS ${RUNNER_PLUGIN_TARGET} ${MODEL_PLUGIN_TARGET})
+  endif()
   if(MDL_MODEL_KIND STREQUAL "single_forward")
     list(APPEND MDL_STAGE4_DEPS "${BIN}/arg0.data")
   endif()
