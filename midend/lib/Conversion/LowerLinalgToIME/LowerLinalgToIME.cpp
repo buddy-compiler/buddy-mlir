@@ -28,6 +28,7 @@
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
@@ -36,7 +37,6 @@
 #include "Dialect/IME/IMEDialect.h"
 #include "Dialect/IME/IMEOps.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/SmallPtrSet.h"
 
 using namespace mlir;
 using namespace buddy::ime;
@@ -167,119 +167,306 @@ static Value checkGemvStrides(PatternRewriter &rewriter, Location loc,
   return memref::CastOp::create(rewriter, loc, checked, value);
 }
 
-struct TransposedBInfo {
-  Value source;
-  linalg::TransposeOp transposeOp;
-  memref::AllocOp allocOp;
-  SmallVector<memref::DeallocOp> deallocOps;
-};
+// At least one full output tile and a nonempty reduction are required.
+static bool canTileA100Gemm(int64_t M, int64_t K, int64_t N) {
+  return M >= 8 && K > 0 && K % 8 == 0 && N >= 32;
+}
 
-static bool hasUnitInnerStride(MemRefType type) {
+static bool isRowMajor2D(MemRefType ty, int64_t N) {
+  if (!ty.hasStaticShape() || ty.getRank() != 2)
+    return false;
   SmallVector<int64_t> strides;
   int64_t offset;
-  return type.hasStaticShape() && type.getRank() >= 1 &&
-         succeeded(type.getStridesAndOffset(strides, offset)) &&
-         strides.back() == 1;
+  return succeeded(ty.getStridesAndOffset(strides, offset)) &&
+         strides == SmallVector<int64_t>{N, 1};
 }
 
-static std::optional<TransposedBInfo> tryFindTransposedB(Value b,
-                                                         Operation *matmulOp) {
-  auto allocOp = b.getDefiningOp<memref::AllocOp>();
-  if (!allocOp)
-    return std::nullopt;
-  auto bType = dyn_cast<MemRefType>(b.getType());
-  if (!bType || !bType.hasStaticShape() || bType.getRank() != 2)
-    return std::nullopt;
+static bool isTransposeBBatchMatmul(linalg::BatchMatmulOp op) {
+  auto maps = op.getIndexingMapsArray();
+  if (maps.size() != 3)
+    return false;
+  auto ctx = op.getContext();
+  auto b = getAffineDimExpr(0, ctx);
+  auto m = getAffineDimExpr(1, ctx);
+  auto n = getAffineDimExpr(2, ctx);
+  auto k = getAffineDimExpr(3, ctx);
+  return maps == SmallVector<AffineMap>{AffineMap::get(4, 0, {b, m, k}, ctx),
+                                        AffineMap::get(4, 0, {b, n, k}, ctx),
+                                        AffineMap::get(4, 0, {b, m, n}, ctx)};
+}
 
-  TransposedBInfo info;
-  info.allocOp = allocOp;
-  bool seenMatmul = false;
-  for (Operation *user : b.getUsers()) {
-    if (user == matmulOp) {
-      if (seenMatmul)
-        return std::nullopt;
-      seenMatmul = true;
-      continue;
+// Emit register-resident 8x32 A100 FP16 IME GEMM for 2D memrefs:
+//   C[M, N] += A[M, K] * (transposeB ? B[N, K]^T : B[K, N])
+// Supports arbitrary M >= 8, K % 8 == 0, N >= 32 with vectorized FP32-acc
+// tails.
+static void emitA100FastGemmF16(PatternRewriter &rewriter, Location loc,
+                                Value A, Value B, Value C, int64_t M, int64_t K,
+                                int64_t N, bool transposeB, bool useParallel) {
+  auto AType = cast<MemRefType>(A.getType());
+  auto BType = cast<MemRefType>(B.getType());
+  auto CType = cast<MemRefType>(C.getType());
+  Type elemTy = AType.getElementType();
+  bool aUnit = AType.isLastDimUnitStride();
+  bool bUnit = BType.isLastDimUnitStride();
+
+  auto index = [&](int64_t value) -> Value {
+    return arith::ConstantIndexOp::create(rewriter, loc, value);
+  };
+  Value zero = index(0), one = index(1), eight = index(8),
+        thirtyTwo = index(32);
+  const int64_t tiledM = (M / 8) * 8;
+  const int64_t tiledN = (N / 32) * 32;
+  Value boundM = index(tiledM), boundK = index(K), boundN = index(tiledN);
+
+  Value packedA =
+      memref::AllocOp::create(rewriter, loc, MemRefType::get({M * K}, elemTy));
+  Operation *packRowsOp = nullptr;
+  Value rowVar;
+  if (useParallel) {
+    auto par = scf::ParallelOp::create(rewriter, loc, ValueRange{zero},
+                                       ValueRange{boundM}, ValueRange{eight});
+    rewriter.setInsertionPointToStart(par.getBody());
+    rowVar = par.getInductionVars()[0];
+    packRowsOp = par;
+  } else {
+    auto loop = scf::ForOp::create(rewriter, loc, zero, boundM, eight);
+    rewriter.setInsertionPointToStart(loop.getBody());
+    rowVar = loop.getInductionVar();
+    packRowsOp = loop;
+  }
+  Value rowBase = arith::MulIOp::create(rewriter, loc, rowVar, boundK);
+  auto packK = scf::ForOp::create(rewriter, loc, zero, boundK, eight);
+  rewriter.setInsertionPointToStart(packK.getBody());
+  Value kb = packK.getInductionVar();
+  Value block = arith::AddIOp::create(
+      rewriter, loc, arith::MulIOp::create(rewriter, loc, kb, eight), rowBase);
+  auto packRow = scf::ForOp::create(rewriter, loc, zero, eight, one);
+  rewriter.setInsertionPointToStart(packRow.getBody());
+  Value r = packRow.getInductionVar();
+  Value sourceRow = arith::AddIOp::create(rewriter, loc, rowVar, r);
+  Value offset = arith::AddIOp::create(
+      rewriter, loc, arith::MulIOp::create(rewriter, loc, r, eight), block);
+  if (aUnit) {
+    Value vec =
+        vector::LoadOp::create(rewriter, loc, VectorType::get({8}, elemTy), A,
+                               ValueRange{sourceRow, kb});
+    vector::StoreOp::create(rewriter, loc, vec, packedA, ValueRange{offset});
+  } else {
+    auto packKK = scf::ForOp::create(rewriter, loc, zero, eight, one);
+    rewriter.setInsertionPointToStart(packKK.getBody());
+    Value kk = packKK.getInductionVar();
+    Value val = memref::LoadOp::create(
+        rewriter, loc, A,
+        ValueRange{sourceRow, arith::AddIOp::create(rewriter, loc, kb, kk)});
+    memref::StoreOp::create(
+        rewriter, loc, val, packedA,
+        ValueRange{arith::AddIOp::create(rewriter, loc, offset, kk)});
+  }
+  rewriter.setInsertionPointAfter(packRowsOp);
+
+  Operation *columnsOp = nullptr;
+  Value colVar;
+  if (useParallel) {
+    auto par =
+        scf::ParallelOp::create(rewriter, loc, ValueRange{zero},
+                                ValueRange{boundN}, ValueRange{thirtyTwo});
+    rewriter.setInsertionPointToStart(par.getBody());
+    colVar = par.getInductionVars()[0];
+    columnsOp = par;
+  } else {
+    auto loop = scf::ForOp::create(rewriter, loc, zero, boundN, thirtyTwo);
+    rewriter.setInsertionPointToStart(loop.getBody());
+    colVar = loop.getInductionVar();
+    columnsOp = loop;
+  }
+  Value packedB =
+      memref::AllocOp::create(rewriter, loc, MemRefType::get({K * 32}, elemTy));
+  if (!transposeB) {
+    PackBF16Op::create(rewriter, loc, packedB, B, colVar,
+                       rewriter.getI64IntegerAttr(K));
+  } else {
+    auto packBK = scf::ForOp::create(rewriter, loc, zero, boundK, eight);
+    rewriter.setInsertionPointToStart(packBK.getBody());
+    Value kbB = packBK.getInductionVar();
+    Value kBlockOff = arith::MulIOp::create(rewriter, loc, kbB, thirtyTwo);
+    auto packBN = scf::ForOp::create(rewriter, loc, zero, thirtyTwo, one);
+    rewriter.setInsertionPointToStart(packBN.getBody());
+    Value localN = packBN.getInductionVar();
+    Value srcRow = arith::AddIOp::create(rewriter, loc, colVar, localN);
+    Value dstOff = arith::AddIOp::create(
+        rewriter, loc, kBlockOff,
+        arith::MulIOp::create(rewriter, loc, localN, eight));
+    if (bUnit) {
+      Value vec =
+          vector::LoadOp::create(rewriter, loc, VectorType::get({8}, elemTy), B,
+                                 ValueRange{srcRow, kbB});
+      vector::StoreOp::create(rewriter, loc, vec, packedB, ValueRange{dstOff});
+    } else {
+      auto packBKK = scf::ForOp::create(rewriter, loc, zero, eight, one);
+      rewriter.setInsertionPointToStart(packBKK.getBody());
+      Value kk = packBKK.getInductionVar();
+      Value val = memref::LoadOp::create(
+          rewriter, loc, B,
+          ValueRange{srcRow, arith::AddIOp::create(rewriter, loc, kbB, kk)});
+      memref::StoreOp::create(
+          rewriter, loc, val, packedB,
+          ValueRange{arith::AddIOp::create(rewriter, loc, dstOff, kk)});
     }
-    if (auto dealloc = dyn_cast<memref::DeallocOp>(user)) {
-      info.deallocOps.push_back(dealloc);
-      continue;
+    rewriter.setInsertionPointAfter(packBK);
+  }
+  auto rows = scf::ForOp::create(rewriter, loc, zero, boundM, eight);
+  rewriter.setInsertionPointToStart(rows.getBody());
+  GemmF16Op::create(rewriter, loc, C, packedA, packedB, rows.getInductionVar(),
+                    colVar, rewriter.getI64IntegerAttr(K),
+                    rewriter.getI64IntegerAttr(N));
+  rewriter.setInsertionPointAfter(rows);
+  memref::DeallocOp::create(rewriter, loc, packedB);
+  rewriter.setInsertionPointAfter(columnsOp);
+  memref::DeallocOp::create(rewriter, loc, packedA);
+
+  // Vectorized FP32-accumulating tail for any remaining M or N rows/columns.
+  auto emitTail = [&](int64_t mStart, int64_t mEnd, int64_t nStart,
+                      int64_t nEnd) {
+    if (mStart >= mEnd || nStart >= nEnd)
+      return;
+    Type f32Ty = rewriter.getF32Type();
+    if (transposeB && aUnit && bUnit) {
+      int64_t vf = (K % 32 == 0) ? 32 : ((K % 16 == 0) ? 16 : 8);
+      auto loadTy = VectorType::get({vf}, elemTy);
+      auto accTy = VectorType::get({vf}, f32Ty);
+      Value f0 = arith::ConstantFloatOp::create(
+          rewriter, loc, rewriter.getF32Type(), APFloat(0.0f));
+      Value vzero = vector::BroadcastOp::create(rewriter, loc, accTy, f0);
+      auto emitDot = [&](OpBuilder &b, Location l, Value i, Value j) {
+        auto kFor = scf::ForOp::create(
+            b, l, zero, boundK, index(vf), ValueRange{vzero},
+            [&](OpBuilder &fb, Location fl, Value kIdx, ValueRange it) {
+              Value aRaw = vector::LoadOp::create(fb, fl, loadTy, A,
+                                                  ValueRange{i, kIdx});
+              Value bRaw = vector::LoadOp::create(fb, fl, loadTy, B,
+                                                  ValueRange{j, kIdx});
+              Value aV = arith::ExtFOp::create(fb, fl, accTy, aRaw);
+              Value bV = arith::ExtFOp::create(fb, fl, accTy, bRaw);
+              Value acc = vector::FMAOp::create(fb, fl, aV, bV, it[0]);
+              scf::YieldOp::create(fb, fl, acc);
+            });
+        Value cur = memref::LoadOp::create(b, l, C, ValueRange{i, j});
+        Value curF32 = arith::ExtFOp::create(b, l, f32Ty, cur);
+        Value sumF32 = vector::ReductionOp::create(
+            b, l, vector::CombiningKind::ADD, kFor.getResult(0), curF32,
+            arith::FastMathFlags::reassoc);
+        Value out = arith::TruncFOp::create(b, l, elemTy, sumF32);
+        memref::StoreOp::create(b, l, out, C, ValueRange{i, j});
+      };
+      if (useParallel) {
+        scf::ParallelOp::create(
+            rewriter, loc, ValueRange{index(mStart), index(nStart)},
+            ValueRange{index(mEnd), index(nEnd)}, ValueRange{one, one},
+            [&](OpBuilder &pb, Location pl, ValueRange ivs) {
+              emitDot(pb, pl, ivs[0], ivs[1]);
+            });
+      } else {
+        auto mLoop =
+            scf::ForOp::create(rewriter, loc, index(mStart), index(mEnd), one);
+        rewriter.setInsertionPointToStart(mLoop.getBody());
+        auto nLoop =
+            scf::ForOp::create(rewriter, loc, index(nStart), index(nEnd), one);
+        rewriter.setInsertionPointToStart(nLoop.getBody());
+        emitDot(rewriter, loc, mLoop.getInductionVar(),
+                nLoop.getInductionVar());
+        rewriter.setInsertionPointAfter(mLoop);
+      }
+      return;
     }
-    auto transposeOp = dyn_cast<linalg::TransposeOp>(user);
-    if (!transposeOp || transposeOp->getBlock() != matmulOp->getBlock() ||
-        transposeOp.getInput() == Value() || transposeOp.getInit() != b ||
-        info.transposeOp)
-      return std::nullopt;
-    ArrayRef<int64_t> perm = transposeOp.getPermutation();
-    if (perm != ArrayRef<int64_t>{1, 0})
-      return std::nullopt;
-    info.transposeOp = transposeOp;
-    info.source = transposeOp.getInput();
-  }
-  if (!seenMatmul || !info.transposeOp)
-    return std::nullopt;
-  auto srcType = dyn_cast<MemRefType>(info.source.getType());
-  if (!srcType || !srcType.hasStaticShape() || srcType.getRank() != 2 ||
-      srcType.getElementType() != bType.getElementType() ||
-      srcType.getDimSize(0) != bType.getDimSize(1) ||
-      srcType.getDimSize(1) != bType.getDimSize(0))
-    return std::nullopt;
-  return info;
-}
 
-static void eraseDeadDeallocAndAlloc(RewriterBase &rewriter,
-                                     memref::AllocOp allocOp,
-                                     ArrayRef<memref::DeallocOp> deallocOps) {
-  for (memref::DeallocOp dealloc : deallocOps) {
-    Operation *parent = dealloc->getParentOp();
-    rewriter.eraseOp(dealloc);
-    if (auto ifOp = dyn_cast_or_null<scf::IfOp>(parent)) {
-      if (ifOp.getNumResults() == 0 && ifOp.getElseRegion().empty() &&
-          ifOp.thenBlock()->without_terminator().empty())
-        rewriter.eraseOp(ifOp);
+    if (!transposeB && bUnit && isRowMajor2D(CType, N) &&
+        (nEnd - nStart) >= 32 && (nEnd - nStart) % 32 == 0) {
+      auto loadTy = VectorType::get({32}, elemTy);
+      auto accTy = VectorType::get({32}, f32Ty);
+      auto emitVecRow = [&](OpBuilder &b, Location l, Value i, Value j) {
+        Value cRaw = vector::LoadOp::create(b, l, loadTy, C, ValueRange{i, j});
+        Value cInit = arith::ExtFOp::create(b, l, accTy, cRaw);
+        auto kFor = scf::ForOp::create(
+            b, l, zero, boundK, one, ValueRange{cInit},
+            [&](OpBuilder &fb, Location fl, Value kIdx, ValueRange it) {
+              Value aRaw =
+                  memref::LoadOp::create(fb, fl, A, ValueRange{i, kIdx});
+              Value aS = arith::ExtFOp::create(fb, fl, f32Ty, aRaw);
+              Value aV = vector::BroadcastOp::create(fb, fl, accTy, aS);
+              Value bRaw = vector::LoadOp::create(fb, fl, loadTy, B,
+                                                  ValueRange{kIdx, j});
+              Value bV = arith::ExtFOp::create(fb, fl, accTy, bRaw);
+              Value acc = vector::FMAOp::create(fb, fl, aV, bV, it[0]);
+              scf::YieldOp::create(fb, fl, acc);
+            });
+        Value out = arith::TruncFOp::create(b, l, loadTy, kFor.getResult(0));
+        vector::StoreOp::create(b, l, out, C, ValueRange{i, j});
+      };
+      if (useParallel) {
+        scf::ParallelOp::create(
+            rewriter, loc, ValueRange{index(mStart), index(nStart)},
+            ValueRange{index(mEnd), index(nEnd)}, ValueRange{one, thirtyTwo},
+            [&](OpBuilder &pb, Location pl, ValueRange ivs) {
+              emitVecRow(pb, pl, ivs[0], ivs[1]);
+            });
+      } else {
+        auto mLoop =
+            scf::ForOp::create(rewriter, loc, index(mStart), index(mEnd), one);
+        rewriter.setInsertionPointToStart(mLoop.getBody());
+        auto nLoop = scf::ForOp::create(rewriter, loc, index(nStart),
+                                        index(nEnd), thirtyTwo);
+        rewriter.setInsertionPointToStart(nLoop.getBody());
+        emitVecRow(rewriter, loc, mLoop.getInductionVar(),
+                   nLoop.getInductionVar());
+        rewriter.setInsertionPointAfter(mLoop);
+      }
+      return;
     }
-  }
-  if (allocOp && allocOp->use_empty())
-    rewriter.eraseOp(allocOp);
-}
 
-static Value createZeroCopyTransposedView(OpBuilder &builder, Location loc,
-                                          Value src) {
-  AffineExpr d0 = builder.getAffineDimExpr(0);
-  AffineExpr d1 = builder.getAffineDimExpr(1);
-  AffineMap perm = AffineMap::get(2, 0, {d1, d0}, builder.getContext());
-  return memref::TransposeOp::create(builder, loc, src,
-                                     AffineMapAttr::get(perm));
-}
+    auto emitScalar = [&](OpBuilder &b, Location l, Value i, Value j) {
+      Value cur = memref::LoadOp::create(b, l, C, ValueRange{i, j});
+      Value init = arith::ExtFOp::create(b, l, f32Ty, cur);
+      auto red = scf::ForOp::create(
+          b, l, zero, boundK, one, ValueRange{init},
+          [&](OpBuilder &fb, Location fl, Value kIdx, ValueRange it) {
+            Value lhs = memref::LoadOp::create(fb, fl, A, ValueRange{i, kIdx});
+            Value rhs =
+                transposeB
+                    ? memref::LoadOp::create(fb, fl, B, ValueRange{j, kIdx})
+                    : memref::LoadOp::create(fb, fl, B, ValueRange{kIdx, j});
+            Value lhsF32 = arith::ExtFOp::create(fb, fl, f32Ty, lhs);
+            Value rhsF32 = arith::ExtFOp::create(fb, fl, f32Ty, rhs);
+            Value prod = arith::MulFOp::create(fb, fl, lhsF32, rhsF32);
+            Value sum = arith::AddFOp::create(fb, fl, it[0], prod);
+            scf::YieldOp::create(fb, fl, sum);
+          });
+      Value out = arith::TruncFOp::create(b, l, elemTy, red.getResult(0));
+      memref::StoreOp::create(b, l, out, C, ValueRange{i, j});
+    };
+    if (useParallel) {
+      scf::ParallelOp::create(
+          rewriter, loc, ValueRange{index(mStart), index(nStart)},
+          ValueRange{index(mEnd), index(nEnd)}, ValueRange{one, one},
+          [&](OpBuilder &pb, Location pl, ValueRange ivs) {
+            emitScalar(pb, pl, ivs[0], ivs[1]);
+          });
+    } else {
+      auto mLoop =
+          scf::ForOp::create(rewriter, loc, index(mStart), index(mEnd), one);
+      rewriter.setInsertionPointToStart(mLoop.getBody());
+      auto nLoop =
+          scf::ForOp::create(rewriter, loc, index(nStart), index(nEnd), one);
+      rewriter.setInsertionPointToStart(nLoop.getBody());
+      emitScalar(rewriter, loc, mLoop.getInductionVar(),
+                 nLoop.getInductionVar());
+      rewriter.setInsertionPointAfter(mLoop);
+    }
+  };
 
-static void emitZeroFill1DF16(OpBuilder &builder, Location loc, Value buf,
-                              int64_t elements) {
-  Value c0 = arith::ConstantIndexOp::create(builder, loc, 0);
-  Value c1 = arith::ConstantIndexOp::create(builder, loc, 1);
-  Value zeroF16 = arith::ConstantOp::create(
-      builder, loc, builder.getF16Type(),
-      builder.getFloatAttr(builder.getF16Type(), 0.0));
-  int64_t vecEnd = (elements / 32) * 32;
-  if (vecEnd > 0) {
-    Value vEnd = arith::ConstantIndexOp::create(builder, loc, vecEnd);
-    Value c32 = arith::ConstantIndexOp::create(builder, loc, 32);
-    auto vecTy = VectorType::get({32}, builder.getF16Type());
-    Value vZero = vector::BroadcastOp::create(builder, loc, vecTy, zeroF16);
-    auto loop = scf::ForOp::create(builder, loc, c0, vEnd, c32);
-    OpBuilder::InsertionGuard g(builder);
-    builder.setInsertionPointToStart(loop.getBody());
-    vector::StoreOp::create(builder, loc, vZero, buf,
-                            ValueRange{loop.getInductionVar()});
-  }
-  if (vecEnd < elements) {
-    Value vEnd = arith::ConstantIndexOp::create(builder, loc, vecEnd);
-    Value total = arith::ConstantIndexOp::create(builder, loc, elements);
-    auto tail = scf::ForOp::create(builder, loc, vEnd, total, c1);
-    OpBuilder::InsertionGuard g(builder);
-    builder.setInsertionPointToStart(tail.getBody());
-    memref::StoreOp::create(builder, loc, zeroF16, buf,
-                            ValueRange{tail.getInductionVar()});
-  }
+  if (tiledN != N)
+    emitTail(0, tiledM, tiledN, N);
+  if (tiledM != M)
+    emitTail(tiledM, M, 0, N);
 }
 
 class MatmulToIMELowering : public OpRewritePattern<linalg::MatmulOp> {
@@ -392,216 +579,24 @@ public:
     if (packedWidth && (M != 1 || N % packedWidth != 0))
       return rewriter.notifyMatchFailure(
           matmulOp, "packed IME requires M=1 and N divisible by packed width");
-    std::optional<TransposedBInfo> transposedB;
-    bool isM1TransposedGemv = false;
-    if (fastGemm) {
-      transposedB = tryFindTransposedB(B, matmulOp);
-      if (M == 1) {
-        if (!a100 || !isFloatMatmul || !CElemType.isF16() || packedWidth ||
-            K % 64 != 0 || !hasUnitInnerStride(AType) ||
-            !CType.getLayout().isIdentity() || !transposedB)
-          return rewriter.notifyMatchFailure(
-              matmulOp,
-              "A100 GEMM requires M>=8 or M=1 (K%64=0) with transposed [N,K] "
-              "weights");
-        isM1TransposedGemv = true;
-      } else if (!a100 || !isFloatMatmul || !CElemType.isF16() || packedWidth ||
-                 M < 8 || K % 8 != 0 || N < 32 ||
-                 !AType.getLayout().isIdentity() ||
-                 !CType.getLayout().isIdentity()) {
-        return rewriter.notifyMatchFailure(
-            matmulOp,
-            "A100 GEMM requires contiguous FP16 A/C, M>=8, K%8=0, N>=32");
-      }
-    }
+    // PackBF16 and GemmF16 also require static B and C descriptors.
+    if (fastGemm &&
+        (!a100 || !isFloatMatmul || !CElemType.isF16() || packedWidth ||
+         !canTileA100Gemm(M, K, N) || N % 32 ||
+         !AType.getLayout().isIdentity() || BShape[0] != K ||
+         !BType.isStrided() || CType.getShape() != ArrayRef<int64_t>{M, N} ||
+         !CType.getLayout().isIdentity()))
+      return rewriter.notifyMatchFailure(
+          matmulOp, "A100 GEMM requires static FP16 matrices, contiguous A/C, "
+                    "M>=8, positive K%8=0 and positive N%32=0");
     if (verifyFP16 && isFloatMatmul)
       insertFP16IMECheck(rewriter, loc, matmulOp->getParentOfType<ModuleOp>(),
                          a100, matmulOp->getParentOfType<func::FuncOp>());
 
-    if (fastGemm && isM1TransposedGemv) {
-      Value src = transposedB->source;
-      auto meta = memref::ExtractStridedMetadataOp::create(rewriter, loc, src);
-      Value one = arith::ConstantIndexOp::create(rewriter, loc, 1);
-      Value zero = arith::ConstantIndexOp::create(rewriter, loc, 0);
-      Value stride1 = meta.getStrides()[1];
-      Value isUnit = arith::CmpIOp::create(
-          rewriter, loc, arith::CmpIPredicate::eq, stride1, one);
-      cf::AssertOp::create(
-          rewriter, loc, isUnit,
-          "M=1 transposed [N,K] GEMV requires unit inner weight stride");
-      auto flatLayout =
-          StridedLayoutAttr::get(rewriter.getContext(), ShapedType::kDynamic,
-                                 ArrayRef<int64_t>{ShapedType::kDynamic, 1});
-      auto flatType = MemRefType::get({N, K}, BElemType, flatLayout);
-      Value flatSrc = memref::ReinterpretCastOp::create(
-          rewriter, loc, flatType, meta.getBaseBuffer(), meta.getOffset(),
-          SmallVector<OpFoldResult>{rewriter.getIndexAttr(N),
-                                    rewriter.getIndexAttr(K)},
-          SmallVector<OpFoldResult>{meta.getStrides()[0],
-                                    rewriter.getIndexAttr(1)});
-
-      Value boundN = arith::ConstantIndexOp::create(rewriter, loc, N);
-      Value boundK = arith::ConstantIndexOp::create(rewriter, loc, K);
-      Value c32 = arith::ConstantIndexOp::create(rewriter, loc, 32);
-      Value c64 = arith::ConstantIndexOp::create(rewriter, loc, 64);
-      auto vec16Ty = VectorType::get({32}, AElemType);
-      auto vec32Ty = VectorType::get({32}, rewriter.getF32Type());
-      Value zeroF32 = arith::ConstantOp::create(
-          rewriter, loc, rewriter.getF32Type(),
-          rewriter.getFloatAttr(rewriter.getF32Type(), 0.0));
-      Value zeroVec =
-          vector::BroadcastOp::create(rewriter, loc, vec32Ty, zeroF32);
-
-      auto nLoop = scf::ParallelOp::create(rewriter, loc, ValueRange{zero},
-                                           ValueRange{boundN}, ValueRange{one});
-      rewriter.setInsertionPointToStart(nLoop.getBody());
-      Value nIdx = nLoop.getInductionVars()[0];
-      auto kLoop = scf::ForOp::create(rewriter, loc, zero, boundK, c64,
-                                      ValueRange{zeroVec, zeroVec});
-      rewriter.setInsertionPointToStart(kLoop.getBody());
-      Value kIdx = kLoop.getInductionVar();
-      Value kHalf = arith::AddIOp::create(rewriter, loc, kIdx, c32);
-      Value aLo = vector::LoadOp::create(rewriter, loc, vec16Ty, A,
-                                         ValueRange{zero, kIdx});
-      Value aHi = vector::LoadOp::create(rewriter, loc, vec16Ty, A,
-                                         ValueRange{zero, kHalf});
-      Value bLo = vector::LoadOp::create(rewriter, loc, vec16Ty, flatSrc,
-                                         ValueRange{nIdx, kIdx});
-      Value bHi = vector::LoadOp::create(rewriter, loc, vec16Ty, flatSrc,
-                                         ValueRange{nIdx, kHalf});
-      Value aLo32 = arith::ExtFOp::create(rewriter, loc, vec32Ty, aLo);
-      Value aHi32 = arith::ExtFOp::create(rewriter, loc, vec32Ty, aHi);
-      Value bLo32 = arith::ExtFOp::create(rewriter, loc, vec32Ty, bLo);
-      Value bHi32 = arith::ExtFOp::create(rewriter, loc, vec32Ty, bHi);
-      Value accLo = vector::FMAOp::create(rewriter, loc, aLo32, bLo32,
-                                          kLoop.getRegionIterArgs()[0]);
-      Value accHi = vector::FMAOp::create(rewriter, loc, aHi32, bHi32,
-                                          kLoop.getRegionIterArgs()[1]);
-      scf::YieldOp::create(rewriter, loc, ValueRange{accLo, accHi});
-
-      rewriter.setInsertionPointAfter(kLoop);
-      Value sumVec = arith::AddFOp::create(rewriter, loc, kLoop.getResult(0),
-                                           kLoop.getResult(1));
-      Value dot = vector::ReductionOp::create(
-          rewriter, loc, vector::CombiningKind::ADD, sumVec);
-      Value cVal =
-          memref::LoadOp::create(rewriter, loc, C, ValueRange{zero, nIdx});
-      Value cF32 =
-          arith::ExtFOp::create(rewriter, loc, rewriter.getF32Type(), cVal);
-      Value total = arith::AddFOp::create(rewriter, loc, cF32, dot);
-      Value outVal = arith::TruncFOp::create(rewriter, loc, CElemType, total);
-      memref::StoreOp::create(rewriter, loc, outVal, C, ValueRange{zero, nIdx});
-
-      rewriter.setInsertionPointAfter(nLoop);
-      TransposedBInfo info = *transposedB;
-      rewriter.eraseOp(matmulOp);
-      rewriter.eraseOp(info.transposeOp);
-      eraseDeadDeallocAndAlloc(rewriter, info.allocOp, info.deallocOps);
-      return success();
-    }
-
     if (fastGemm) {
-      Value bSource = B;
-      if (transposedB)
-        bSource =
-            createZeroCopyTransposedView(rewriter, loc, transposedB->source);
-      auto index = [&](int64_t value) -> Value {
-        return arith::ConstantIndexOp::create(rewriter, loc, value);
-      };
-      const int64_t tiledM = (M / 8) * 8;
-      const int64_t tiledN = (N / gemmPanelWidth) * gemmPanelWidth;
-      Value zero = index(0), eight = index(8), one = index(1);
-      Value boundM = index(tiledM), boundK = index(K), boundN = index(tiledN);
-      Value packedA = memref::AllocOp::create(
-          rewriter, loc, MemRefType::get({tiledM * K}, AElemType));
-      auto packRows =
-          scf::ParallelOp::create(rewriter, loc, ValueRange{zero},
-                                  ValueRange{boundM}, ValueRange{eight});
-      rewriter.setInsertionPointToStart(packRows.getBody());
-      Value row = packRows.getInductionVars()[0];
-      Value rowBase = arith::MulIOp::create(rewriter, loc, row, boundK);
-      auto packK = scf::ForOp::create(rewriter, loc, zero, boundK, eight);
-      rewriter.setInsertionPointToStart(packK.getBody());
-      Value kb = packK.getInductionVar();
-      Value block = arith::MulIOp::create(rewriter, loc, kb, eight);
-      block = arith::AddIOp::create(rewriter, loc, block, rowBase);
-      auto packRow = scf::ForOp::create(rewriter, loc, zero, eight, one);
-      rewriter.setInsertionPointToStart(packRow.getBody());
-      Value r = packRow.getInductionVar();
-      Value sourceRow = arith::AddIOp::create(rewriter, loc, row, r);
-      Value offset = arith::MulIOp::create(rewriter, loc, r, eight);
-      offset = arith::AddIOp::create(rewriter, loc, offset, block);
-      Value vector =
-          vector::LoadOp::create(rewriter, loc, VectorType::get({8}, AElemType),
-                                 A, ValueRange{sourceRow, kb});
-      vector::StoreOp::create(rewriter, loc, vector, packedA,
-                              ValueRange{offset});
-      rewriter.setInsertionPointAfter(packRows);
-
-      auto columns = scf::ParallelOp::create(rewriter, loc, ValueRange{zero},
-                                             ValueRange{boundN},
-                                             ValueRange{index(gemmPanelWidth)});
-      rewriter.setInsertionPointToStart(columns.getBody());
-      Value column = columns.getInductionVars()[0];
-      Value packedB = memref::AllocOp::create(
-          rewriter, loc, MemRefType::get({K * gemmPanelWidth}, BElemType));
-      PackBF16Op::create(rewriter, loc, packedB, bSource, column,
-                         rewriter.getI64IntegerAttr(K));
-      auto rows = scf::ForOp::create(rewriter, loc, zero, boundM, eight);
-      rewriter.setInsertionPointToStart(rows.getBody());
-      GemmF16Op::create(
-          rewriter, loc, C, packedA, packedB, rows.getInductionVar(), column,
-          rewriter.getI64IntegerAttr(K), rewriter.getI64IntegerAttr(N));
-      rewriter.setInsertionPointAfter(rows);
-      memref::DeallocOp::create(rewriter, loc, packedB);
-      rewriter.setInsertionPointAfter(columns);
-      memref::DeallocOp::create(rewriter, loc, packedA);
-      // Compute M % 8 or N % 32 tail elements with the same FP32 accumulation
-      // used by GemmF16Op.
-      auto emitFP32Tail = [&](int64_t rowBegin, int64_t rowEnd,
-                              int64_t colBegin, int64_t colEnd) {
-        auto tail = scf::ParallelOp::create(
-            rewriter, loc, ValueRange{index(rowBegin), index(colBegin)},
-            ValueRange{index(rowEnd), index(colEnd)}, ValueRange{one, one});
-        rewriter.setInsertionPointToStart(tail.getBody());
-        Value i = tail.getInductionVars()[0];
-        Value j = tail.getInductionVars()[1];
-        Value current =
-            memref::LoadOp::create(rewriter, loc, C, ValueRange{i, j});
-        Value initial = arith::ExtFOp::create(rewriter, loc,
-                                              rewriter.getF32Type(), current);
-        auto reduction = scf::ForOp::create(rewriter, loc, zero, boundK, one,
-                                            ValueRange{initial});
-        rewriter.setInsertionPointToStart(reduction.getBody());
-        Value k = reduction.getInductionVar();
-        Value lhs = memref::LoadOp::create(rewriter, loc, A, ValueRange{i, k});
-        Value rhs =
-            memref::LoadOp::create(rewriter, loc, bSource, ValueRange{k, j});
-        Value lhsF32 =
-            arith::ExtFOp::create(rewriter, loc, rewriter.getF32Type(), lhs);
-        Value rhsF32 =
-            arith::ExtFOp::create(rewriter, loc, rewriter.getF32Type(), rhs);
-        Value product = arith::MulFOp::create(rewriter, loc, lhsF32, rhsF32);
-        Value sum = arith::AddFOp::create(
-            rewriter, loc, reduction.getRegionIterArgs()[0], product);
-        scf::YieldOp::create(rewriter, loc, sum);
-        rewriter.setInsertionPointAfter(reduction);
-        Value result = arith::TruncFOp::create(
-            rewriter, loc, rewriter.getF16Type(), reduction.getResult(0));
-        memref::StoreOp::create(rewriter, loc, result, C, ValueRange{i, j});
-        rewriter.setInsertionPointAfter(tail);
-      };
-      if (tiledN != N)
-        emitFP32Tail(0, tiledM, tiledN, N);
-      if (tiledM != M)
-        emitFP32Tail(tiledM, M, 0, N);
-
+      emitA100FastGemmF16(rewriter, loc, A, B, C, M, K, N,
+                          /*transposeB=*/false, /*useParallel=*/true);
       rewriter.eraseOp(matmulOp);
-      if (transposedB) {
-        rewriter.eraseOp(transposedB->transposeOp);
-        eraseDeadDeallocAndAlloc(rewriter, transposedB->allocOp,
-                                 transposedB->deallocOps);
-      }
       return success();
     }
 
@@ -1848,10 +1843,18 @@ public:
           "Use packed Prefill panels and register-resident 8x32 GEMM"),
       llvm::cl::init(false)};
 
+  Option<bool> fuseAttention{
+      *this, "fuse-attention",
+      llvm::cl::desc("Tile FP16 attention with FP32 softmax on A100"),
+      llvm::cl::init(false)};
+  Option<bool> patchEmbedding{
+      *this, "patch-embedding",
+      llvm::cl::desc("Lower non-overlapping patch projections on A100"),
+      llvm::cl::init(false)};
+
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<IMEDialect>();
+    registry.insert<IMEDialect, math::MathDialect>();
     registry.insert<linalg::LinalgDialect>();
-    registry.insert<math::MathDialect>();
     registry.insert<scf::SCFDialect>();
     registry.insert<arith::ArithDialect>();
     registry.insert<memref::MemRefDialect>();
@@ -1863,45 +1866,352 @@ public:
 };
 } // namespace
 
-static Value stripToZeroInitOp(Value buf, Operation *consumerOp,
-                               Operation *&initOpOut) {
-  initOpOut = nullptr;
-  auto alloc = buf.getDefiningOp<memref::AllocOp>();
-  if (!alloc)
-    return Value{};
-  for (Operation *user : buf.getUsers()) {
-    if (user == consumerOp || isa<memref::DeallocOp>(user))
-      continue;
-    if (user->getBlock() != consumerOp->getBlock())
-      return Value{};
-    if (auto copyOp = dyn_cast<memref::CopyOp>(user)) {
-      if (copyOp.getTarget() != buf || initOpOut ||
-          !copyOp->isBeforeInBlock(consumerOp))
-        return Value{};
-      initOpOut = copyOp;
-      continue;
+class MatmulTransposeBFastGemmLowering
+    : public OpRewritePattern<linalg::MatmulOp> {
+public:
+  MatmulTransposeBFastGemmLowering(MLIRContext *context, StringRef shapes,
+                                   bool verifyFP16)
+      : OpRewritePattern(context), shapes(shapes.str()),
+        verifyFP16(verifyFP16) {}
+
+  LogicalResult matchAndRewrite(linalg::MatmulOp op,
+                                PatternRewriter &rewriter) const override {
+    if (!isa<linalg::MatmulTransposeBOp>(op.getOperation()) ||
+        !op.hasPureBufferSemantics())
+      return failure();
+    Value A = op.getInputs()[0];
+    Value B = op.getInputs()[1];
+    Value C = op.getOutputs()[0];
+    auto AType = dyn_cast<MemRefType>(A.getType());
+    auto BType = dyn_cast<MemRefType>(B.getType());
+    auto CType = dyn_cast<MemRefType>(C.getType());
+    if (!AType || !BType || !CType || !AType.hasStaticShape() ||
+        !BType.hasStaticShape() || !CType.hasStaticShape())
+      return failure();
+    if (AType.getRank() != 2 || BType.getRank() != 2 || CType.getRank() != 2)
+      return failure();
+    if (!AType.getElementType().isF16() || !BType.getElementType().isF16() ||
+        !CType.getElementType().isF16())
+      return failure();
+    int64_t M = AType.getDimSize(0);
+    int64_t K = AType.getDimSize(1);
+    int64_t N = BType.getDimSize(0);
+    if (BType.getDimSize(1) != K || CType.getDimSize(0) != M ||
+        CType.getDimSize(1) != N)
+      return failure();
+    if (!canTileA100Gemm(M, K, N) || !isRowMajor2D(CType, N))
+      return failure();
+    if (!shapes.empty()) {
+      SmallVector<StringRef> selected;
+      StringRef(shapes).split(selected, ',', -1, false);
+      std::string shape = std::to_string(K) + "x" + std::to_string(N);
+      if (!llvm::is_contained(selected, StringRef(shape)))
+        return failure();
     }
-    if (auto fillOp = dyn_cast<linalg::FillOp>(user)) {
-      if (fillOp.getOutputs().size() != 1 || fillOp.getOutputs()[0] != buf ||
-          initOpOut || !fillOp->isBeforeInBlock(consumerOp))
-        return Value{};
-      initOpOut = fillOp;
-      continue;
-    }
+    if (verifyFP16)
+      insertFP16IMECheck(rewriter, op.getLoc(), op->getParentOfType<ModuleOp>(),
+                         /*a100=*/true, op->getParentOfType<func::FuncOp>());
+    emitA100FastGemmF16(rewriter, op.getLoc(), A, B, C, M, K, N,
+                        /*transposeB=*/true, /*useParallel=*/true);
+    rewriter.eraseOp(op);
+    return success();
   }
-  return buf;
+
+private:
+  std::string shapes;
+  bool verifyFP16;
+};
+
+class BatchMatmulTransposeBFastGemmLowering
+    : public OpRewritePattern<linalg::BatchMatmulOp> {
+public:
+  BatchMatmulTransposeBFastGemmLowering(MLIRContext *context, bool verifyFP16)
+      : OpRewritePattern(context), verifyFP16(verifyFP16) {}
+
+  LogicalResult matchAndRewrite(linalg::BatchMatmulOp op,
+                                PatternRewriter &rewriter) const override {
+    if (!op.hasPureBufferSemantics() || !isTransposeBBatchMatmul(op))
+      return failure();
+    Location loc = op.getLoc();
+    Value A = op.getInputs()[0];
+    Value B = op.getInputs()[1];
+    Value C = op.getOutputs()[0];
+    auto AType = dyn_cast<MemRefType>(A.getType());
+    auto BType = dyn_cast<MemRefType>(B.getType());
+    auto CType = dyn_cast<MemRefType>(C.getType());
+    if (!AType || !BType || !CType || !AType.hasStaticShape() ||
+        !BType.hasStaticShape() || !CType.hasStaticShape())
+      return failure();
+    if (AType.getRank() != 3 || BType.getRank() != 3 || CType.getRank() != 3)
+      return failure();
+    if (!AType.getElementType().isF16() || !BType.getElementType().isF16() ||
+        !CType.getElementType().isF16())
+      return failure();
+    int64_t Batch = AType.getDimSize(0);
+    int64_t M = AType.getDimSize(1);
+    int64_t K = AType.getDimSize(2);
+    int64_t N = BType.getDimSize(1);
+    if (BType.getDimSize(0) != Batch || BType.getDimSize(2) != K ||
+        CType.getDimSize(0) != Batch || CType.getDimSize(1) != M ||
+        CType.getDimSize(2) != N)
+      return failure();
+    if (Batch < 1 || !canTileA100Gemm(M, K, N))
+      return failure();
+    SmallVector<int64_t> aStrides, bStrides, cStrides;
+    int64_t aOff, bOff, cOff;
+    if (failed(AType.getStridesAndOffset(aStrides, aOff)) ||
+        failed(BType.getStridesAndOffset(bStrides, bOff)) ||
+        failed(CType.getStridesAndOffset(cStrides, cOff)))
+      return failure();
+    if (cStrides[1] != N || cStrides[2] != 1)
+      return failure();
+
+    if (verifyFP16)
+      insertFP16IMECheck(rewriter, loc, op->getParentOfType<ModuleOp>(),
+                         /*a100=*/true, op->getParentOfType<func::FuncOp>());
+
+    Value c0 = arith::ConstantIndexOp::create(rewriter, loc, 0);
+    Value c1 = arith::ConstantIndexOp::create(rewriter, loc, 1);
+    Value batchBound = arith::ConstantIndexOp::create(rewriter, loc, Batch);
+    bool parBatch = Batch >= 8;
+
+    auto buildSlice = [&](Value mem, MemRefType ty, ArrayRef<int64_t> strides,
+                          Value bIdx) -> Value {
+      auto subLayout =
+          StridedLayoutAttr::get(rewriter.getContext(), ShapedType::kDynamic,
+                                 ArrayRef<int64_t>{strides[1], strides[2]});
+      auto subType =
+          MemRefType::get({ty.getDimSize(1), ty.getDimSize(2)},
+                          ty.getElementType(), subLayout, ty.getMemorySpace());
+      return memref::SubViewOp::create(
+          rewriter, loc, subType, mem,
+          ArrayRef<OpFoldResult>{bIdx, rewriter.getIndexAttr(0),
+                                 rewriter.getIndexAttr(0)},
+          ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1),
+                                 rewriter.getIndexAttr(ty.getDimSize(1)),
+                                 rewriter.getIndexAttr(ty.getDimSize(2))},
+          ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1),
+                                 rewriter.getIndexAttr(1),
+                                 rewriter.getIndexAttr(1)});
+    };
+
+    Operation *batchOp = nullptr;
+    Value bIdx;
+    if (parBatch) {
+      auto par =
+          scf::ParallelOp::create(rewriter, loc, ValueRange{c0},
+                                  ValueRange{batchBound}, ValueRange{c1});
+      rewriter.setInsertionPointToStart(par.getBody());
+      bIdx = par.getInductionVars()[0];
+      batchOp = par;
+    } else {
+      auto loop = scf::ForOp::create(rewriter, loc, c0, batchBound, c1);
+      rewriter.setInsertionPointToStart(loop.getBody());
+      bIdx = loop.getInductionVar();
+      batchOp = loop;
+    }
+
+    Value subA = buildSlice(A, AType, aStrides, bIdx);
+    Value subB = buildSlice(B, BType, bStrides, bIdx);
+    Value subC = buildSlice(C, CType, cStrides, bIdx);
+    emitA100FastGemmF16(rewriter, loc, subA, subB, subC, M, K, N,
+                        /*transposeB=*/true, /*useParallel=*/!parBatch);
+    rewriter.setInsertionPointAfter(batchOp);
+    rewriter.eraseOp(op);
+    return success();
+  }
+
+private:
+  bool verifyFP16;
+};
+
+class Conv1dNcwFcwToIMELowering
+    : public OpRewritePattern<linalg::Conv1DNcwFcwOp> {
+public:
+  Conv1dNcwFcwToIMELowering(MLIRContext *context, bool verifyFP16)
+      : OpRewritePattern(context), verifyFP16(verifyFP16) {}
+
+  LogicalResult matchAndRewrite(linalg::Conv1DNcwFcwOp op,
+                                PatternRewriter &rewriter) const override {
+    if (!op.hasPureBufferSemantics())
+      return failure();
+    auto stridesAttr = op.getStrides();
+    auto dilationsAttr = op.getDilations();
+    int64_t stride = stridesAttr.getValues<APInt>()[0].getSExtValue();
+    int64_t dilation = dilationsAttr.getValues<APInt>()[0].getSExtValue();
+    if (dilation != 1 || stride < 1)
+      return failure();
+
+    Value input = op.getInputs()[0];
+    Value filter = op.getInputs()[1];
+    Value output = op.getOutputs()[0];
+    auto inTy = dyn_cast<MemRefType>(input.getType());
+    auto fltTy = dyn_cast<MemRefType>(filter.getType());
+    auto outTy = dyn_cast<MemRefType>(output.getType());
+    if (!inTy || !fltTy || !outTy || !inTy.hasStaticShape() ||
+        !fltTy.hasStaticShape() || !outTy.hasStaticShape())
+      return failure();
+    if (!inTy.getElementType().isF16() || !fltTy.getElementType().isF16() ||
+        !outTy.getElementType().isF16())
+      return failure();
+    int64_t N = inTy.getDimSize(0);
+    int64_t IC = inTy.getDimSize(1);
+    int64_t OC = fltTy.getDimSize(0);
+    int64_t KW = fltTy.getDimSize(2);
+    int64_t OW = outTy.getDimSize(2);
+    int64_t K = IC * KW;
+    if (N != 1 || fltTy.getDimSize(1) != IC || outTy.getDimSize(0) != 1 ||
+        outTy.getDimSize(1) != OC || !canTileA100Gemm(OW, K, OC))
+      return failure();
+
+    Location loc = op.getLoc();
+    if (verifyFP16)
+      insertFP16IMECheck(rewriter, loc, op->getParentOfType<ModuleOp>(),
+                         /*a100=*/true, op->getParentOfType<func::FuncOp>());
+
+    Type f16Ty = rewriter.getF16Type();
+    auto index = [&](int64_t v) -> Value {
+      return arith::ConstantIndexOp::create(rewriter, loc, v);
+    };
+    Value c0 = index(0), c1 = index(1), cKW = index(KW),
+          cStride = index(stride);
+    Value cIC = index(IC), cOC = index(OC), cOW = index(OW);
+
+    // 1. Build im2col[OW, IC * KW] in parallel over OW.
+    Value im2col =
+        memref::AllocOp::create(rewriter, loc, MemRefType::get({OW, K}, f16Ty));
+    auto im2colPar = scf::ParallelOp::create(rewriter, loc, ValueRange{c0},
+                                             ValueRange{cOW}, ValueRange{c1});
+    rewriter.setInsertionPointToStart(im2colPar.getBody());
+    Value ow = im2colPar.getInductionVars()[0];
+    Value inBase = arith::MulIOp::create(rewriter, loc, ow, cStride);
+    auto icLoop = scf::ForOp::create(rewriter, loc, c0, cIC, c1);
+    rewriter.setInsertionPointToStart(icLoop.getBody());
+    Value ic = icLoop.getInductionVar();
+    Value kBase = arith::MulIOp::create(rewriter, loc, ic, cKW);
+    for (int64_t kw = 0; kw < KW; ++kw) {
+      Value kwVal = index(kw);
+      Value iw = arith::AddIOp::create(rewriter, loc, inBase, kwVal);
+      Value kIdx = arith::AddIOp::create(rewriter, loc, kBase, kwVal);
+      Value v =
+          memref::LoadOp::create(rewriter, loc, input, ValueRange{c0, ic, iw});
+      memref::StoreOp::create(rewriter, loc, v, im2col, ValueRange{ow, kIdx});
+    }
+    rewriter.setInsertionPointAfter(im2colPar);
+
+    // 2. Pack filter[OC, IC, KW] into contiguous W2d[OC, IC * KW] in parallel.
+    Value W2d =
+        memref::AllocOp::create(rewriter, loc, MemRefType::get({OC, K}, f16Ty));
+    auto wPar = scf::ParallelOp::create(rewriter, loc, ValueRange{c0},
+                                        ValueRange{cOC}, ValueRange{c1});
+    rewriter.setInsertionPointToStart(wPar.getBody());
+    Value ocW = wPar.getInductionVars()[0];
+    auto wIcLoop = scf::ForOp::create(rewriter, loc, c0, cIC, c1);
+    rewriter.setInsertionPointToStart(wIcLoop.getBody());
+    Value icW = wIcLoop.getInductionVar();
+    Value kBaseW = arith::MulIOp::create(rewriter, loc, icW, cKW);
+    for (int64_t kw = 0; kw < KW; ++kw) {
+      Value kwVal = index(kw);
+      Value kIdx = arith::AddIOp::create(rewriter, loc, kBaseW, kwVal);
+      Value v = memref::LoadOp::create(rewriter, loc, filter,
+                                       ValueRange{ocW, icW, kwVal});
+      memref::StoreOp::create(rewriter, loc, v, W2d, ValueRange{ocW, kIdx});
+    }
+    rewriter.setInsertionPointAfter(wPar);
+
+    // 3. Allocate and zero-fill Y2d[OW, OC].
+    Value Y2d = memref::AllocOp::create(rewriter, loc,
+                                        MemRefType::get({OW, OC}, f16Ty));
+    Value zeroF16 = arith::ConstantOp::create(rewriter, loc, f16Ty,
+                                              rewriter.getZeroAttr(f16Ty));
+    auto zPar = scf::ParallelOp::create(rewriter, loc, ValueRange{c0},
+                                        ValueRange{cOW}, ValueRange{c1});
+    rewriter.setInsertionPointToStart(zPar.getBody());
+    Value owZ = zPar.getInductionVars()[0];
+    if (OC % 32 == 0) {
+      auto zVecTy = VectorType::get({32}, f16Ty);
+      Value zVec = vector::BroadcastOp::create(rewriter, loc, zVecTy, zeroF16);
+      auto zCol = scf::ForOp::create(rewriter, loc, c0, cOC, index(32));
+      rewriter.setInsertionPointToStart(zCol.getBody());
+      vector::StoreOp::create(rewriter, loc, zVec, Y2d,
+                              ValueRange{owZ, zCol.getInductionVar()});
+    } else {
+      auto zCol = scf::ForOp::create(rewriter, loc, c0, cOC, c1);
+      rewriter.setInsertionPointToStart(zCol.getBody());
+      memref::StoreOp::create(rewriter, loc, zeroF16, Y2d,
+                              ValueRange{owZ, zCol.getInductionVar()});
+    }
+    rewriter.setInsertionPointAfter(zPar);
+
+    // 4. Compute Y2d[OW, OC] = im2col[OW, K] * W2d[OC, K]^T using A100 IME.
+    emitA100FastGemmF16(rewriter, loc, im2col, W2d, Y2d, OW, K, OC,
+                        /*transposeB=*/true, /*useParallel=*/true);
+
+    // 5. Accumulate Y2d[ow, oc] into output[0, oc, ow] in parallel over OC.
+    auto outPar = scf::ParallelOp::create(rewriter, loc, ValueRange{c0},
+                                          ValueRange{cOC}, ValueRange{c1});
+    rewriter.setInsertionPointToStart(outPar.getBody());
+    Value ocO = outPar.getInductionVars()[0];
+    auto owLoop = scf::ForOp::create(rewriter, loc, c0, cOW, c1);
+    rewriter.setInsertionPointToStart(owLoop.getBody());
+    Value owO = owLoop.getInductionVar();
+    Value yVal =
+        memref::LoadOp::create(rewriter, loc, Y2d, ValueRange{owO, ocO});
+    Value curVal =
+        memref::LoadOp::create(rewriter, loc, output, ValueRange{c0, ocO, owO});
+    Value sumVal = arith::AddFOp::create(rewriter, loc, curVal, yVal);
+    memref::StoreOp::create(rewriter, loc, sumVal, output,
+                            ValueRange{c0, ocO, owO});
+    rewriter.setInsertionPointAfter(outPar);
+
+    memref::DeallocOp::create(rewriter, loc, Y2d);
+    memref::DeallocOp::create(rewriter, loc, W2d);
+    memref::DeallocOp::create(rewriter, loc, im2col);
+    rewriter.eraseOp(op);
+    return success();
+  }
+
+private:
+  bool verifyFP16;
+};
+
+static Value createZeroCopyTransposedView(OpBuilder &builder, Location loc,
+                                          Value src) {
+  AffineExpr d0 = builder.getAffineDimExpr(0);
+  AffineExpr d1 = builder.getAffineDimExpr(1);
+  AffineMap perm = AffineMap::get(2, 0, {d1, d0}, builder.getContext());
+  return memref::TransposeOp::create(builder, loc, src,
+                                     AffineMapAttr::get(perm));
 }
 
-static bool isDefaultBmmTransposeBMaps(linalg::BatchMatmulOp op) {
-  auto maps = op.getIndexingMapsArray();
-  if (maps.size() != 3)
-    return false;
-  MLIRContext *ctx = op.getContext();
-  AffineExpr b = getAffineDimExpr(0, ctx), m = getAffineDimExpr(1, ctx);
-  AffineExpr n = getAffineDimExpr(2, ctx), d = getAffineDimExpr(3, ctx);
-  return maps[0] == AffineMap::get(4, 0, {b, m, d}, ctx) &&
-         maps[1] == AffineMap::get(4, 0, {b, n, d}, ctx) &&
-         maps[2] == AffineMap::get(4, 0, {b, m, n}, ctx);
+static void emitZeroFill1DF16(OpBuilder &builder, Location loc, Value buf,
+                              int64_t elements) {
+  Value c0 = arith::ConstantIndexOp::create(builder, loc, 0);
+  Value c1 = arith::ConstantIndexOp::create(builder, loc, 1);
+  Value zeroF16 = arith::ConstantOp::create(
+      builder, loc, builder.getF16Type(),
+      builder.getFloatAttr(builder.getF16Type(), 0.0));
+  int64_t vecEnd = (elements / 32) * 32;
+  if (vecEnd > 0) {
+    Value vEnd = arith::ConstantIndexOp::create(builder, loc, vecEnd);
+    Value c32 = arith::ConstantIndexOp::create(builder, loc, 32);
+    auto vecTy = VectorType::get({32}, builder.getF16Type());
+    Value vZero = vector::BroadcastOp::create(builder, loc, vecTy, zeroF16);
+    auto loop = scf::ForOp::create(builder, loc, c0, vEnd, c32);
+    OpBuilder::InsertionGuard g(builder);
+    builder.setInsertionPointToStart(loop.getBody());
+    vector::StoreOp::create(builder, loc, vZero, buf,
+                            ValueRange{loop.getInductionVar()});
+  }
+  if (vecEnd < elements) {
+    Value vEnd = arith::ConstantIndexOp::create(builder, loc, vecEnd);
+    Value total = arith::ConstantIndexOp::create(builder, loc, elements);
+    auto tail = scf::ForOp::create(builder, loc, vEnd, total, c1);
+    OpBuilder::InsertionGuard g(builder);
+    builder.setInsertionPointToStart(tail.getBody());
+    memref::StoreOp::create(builder, loc, zeroF16, buf,
+                            ValueRange{tail.getInductionVar()});
+  }
 }
 
 static bool isDefaultBmmMaps(linalg::BatchMatmulOp op) {
@@ -2129,43 +2439,60 @@ static void rewritePatchEmbeddingConvs(ModuleOp module, bool verifyFP16) {
 }
 
 namespace {
+
 struct FlashAttentionChain {
-  linalg::BatchMatmulOp bmm1;
-  Operation *bmm1Init = nullptr;
-  linalg::GenericOp scaleOp;
-  linalg::FillOp maxFill;
-  linalg::ReduceOp maxReduce;
-  Operation *maxView = nullptr;
-  linalg::GenericOp exp1Op;
-  linalg::FillOp sumFill;
-  linalg::ReduceOp sumReduce;
-  Operation *sumView = nullptr;
-  linalg::GenericOp logAddOp;
-  linalg::GenericOp exp2Op;
+  linalg::BatchMatmulOp bmm1, bmm2;
+  Operation *bmm1Init;
   linalg::FillOp bmm2Fill;
-  linalg::BatchMatmulOp bmm2;
-
+  linalg::GenericOp scaleOp;
+  linalg::SoftmaxOp softmax;
   Value Q, K, V, mask, O;
-  int64_t B = 0, M = 0, N = 0, D = 0;
-
-  SmallVector<Value> deadBuffers;
+  int64_t B, M, N, D;
   SmallVector<memref::AllocOp> deadAllocs;
   SmallVector<memref::DeallocOp> deadDeallocs;
 };
 } // namespace
 
-static bool isPureViewOf(Operation *op, Value src) {
-  if (auto r = dyn_cast<memref::ReinterpretCastOp>(op))
-    return r.getSource() == src;
-  if (auto e = dyn_cast<memref::ExpandShapeOp>(op))
-    return e.getSrc() == src;
-  return false;
+// Only consume an explicit last-axis softmax. Recognition of decomposed
+// reductions and their neutral elements belongs to fuse-attention-softmax,
+// before bufferization. A matching shape alone cannot prove the operation.
+static bool isZeroFill(linalg::FillOp fill, Value output) {
+  APFloat seed(0.0f);
+  return fill && fill.getOutputs()[0] == output &&
+         matchPattern(fill.getInputs()[0], m_ConstantFloat(&seed)) &&
+         seed.isZero();
+}
+
+// One-shot bufferization can share a large zero tensor across layers.
+// A copy is a neutral seed only if its source is a private zero-filled
+// allocation with no other writers or escaping views before that copy.
+static bool copiesZero(memref::CopyOp copy, Value output) {
+  if (!copy || copy.getTarget() != output)
+    return false;
+  Value src = copy.getSource();
+  if (!src.getDefiningOp<memref::AllocOp>() || src == output)
+    return false;
+  bool filled = false;
+  for (Operation *user : src.getUsers()) {
+    if (isa<memref::DeallocOp>(user))
+      continue;
+    if (user->getBlock() != copy->getBlock())
+      return false;
+    if (!user->isBeforeInBlock(copy))
+      continue;
+    if (auto read = dyn_cast<memref::CopyOp>(user))
+      if (read.getSource() == src && read.getTarget() != src)
+        continue;
+    if (!isZeroFill(dyn_cast<linalg::FillOp>(user), src))
+      return false;
+    filled = true;
+  }
+  return filled;
 }
 
 static bool matchFlashAttentionChain(linalg::BatchMatmulOp bmm1,
                                      FlashAttentionChain &chain) {
-  if (!isDefaultBmmTransposeBMaps(bmm1) || bmm1.getNumDpsInputs() != 2 ||
-      bmm1.getNumDpsInits() != 1)
+  if (!isTransposeBBatchMatmul(bmm1))
     return false;
   Value Q = bmm1.getInputs()[0], K = bmm1.getInputs()[1],
         S0 = bmm1.getOutputs()[0];
@@ -2187,27 +2514,36 @@ static bool matchFlashAttentionChain(linalg::BatchMatmulOp bmm1,
       s0Ty.getDimSize(2) != N || D < 8 || D % 8 != 0 || M < 1 || N < 1)
     return false;
 
-  Operation *bmm1Init = nullptr;
-  if (!stripToZeroInitOp(S0, bmm1, bmm1Init) || !bmm1Init)
+  // Limit per-thread scratch space and avoid tiles with empty dimensions.
+  if (B <= 0 || M < 8 || N > 4096 || D > 256)
+    return false;
+  Operation *bmm1Init = bmm1->getPrevNode();
+  if (!isZeroFill(dyn_cast_or_null<linalg::FillOp>(bmm1Init), S0) &&
+      !copiesZero(dyn_cast_or_null<memref::CopyOp>(bmm1Init), S0))
     return false;
 
-  // Find scaleOp consuming S0.
-  linalg::GenericOp scaleOp;
-  for (Operation *u : S0.getUsers()) {
-    if (u == bmm1 || u == bmm1Init || isa<memref::DeallocOp>(u))
-      continue;
-    if (auto g = dyn_cast<linalg::GenericOp>(u)) {
-      if (scaleOp)
-        return false;
-      scaleOp = g;
-    } else {
-      return false;
+  // Keep the read of Q/K/mask on the same side of every unknown write,
+  // call and deallocation. Intermediate buffers must be private allocations.
+  Operation *cursor = bmm1;
+  auto next = [&]() -> Operation * {
+    while ((cursor = cursor->getNextNode())) {
+      if (isa<memref::AllocOp, memref::DeallocOp>(cursor) ||
+          isMemoryEffectFree(cursor))
+        continue;
+      return cursor;
     }
-  }
-  if (!scaleOp || scaleOp->getBlock() != bmm1->getBlock() ||
-      scaleOp.getNumDpsInits() != 1 || scaleOp.getNumLoops() != 3 ||
-      scaleOp.getNumParallelLoops() != 3)
+    return nullptr;
+  };
+  auto scaleOp = dyn_cast_or_null<linalg::GenericOp>(next());
+  if (!scaleOp || scaleOp.getNumDpsInits() != 1 || scaleOp.getNumLoops() != 3 ||
+      scaleOp.getNumParallelLoops() != 3 ||
+      !scaleOp.getBody()->getArguments().back().use_empty())
     return false;
+  for (Operation &op : scaleOp.getBody()->without_terminator())
+    if (!isa<arith::MulFOp, arith::AddFOp, arith::DivFOp, arith::SubFOp,
+             arith::MinimumFOp, arith::MaximumFOp, arith::ConstantOp,
+             arith::ExtFOp, arith::TruncFOp>(op))
+      return false;
   auto scaleMaps = scaleOp.getIndexingMapsArray();
   if (scaleOp.getNumDpsInputs() < 1 || scaleOp.getNumDpsInputs() > 2 ||
       scaleOp.getInputs()[0] != S0 || !isIdentity3DMap(scaleMaps[0]) ||
@@ -2224,204 +2560,47 @@ static bool matchFlashAttentionChain(linalg::BatchMatmulOp bmm1,
       return false;
   }
   Value S1 = scaleOp.getOutputs()[0];
-  auto s1Alloc = S1.getDefiningOp<memref::AllocOp>();
-  if (!s1Alloc || S1.getType() != s0Ty)
-    return false;
 
-  // From S1: locate maxReduce, exp1Op, exp2Op.
-  linalg::ReduceOp maxReduce;
-  linalg::GenericOp exp1Op, exp2Op;
-  for (Operation *u : S1.getUsers()) {
-    if (u == scaleOp || isa<memref::DeallocOp>(u))
-      continue;
-    if (auto r = dyn_cast<linalg::ReduceOp>(u)) {
-      if (maxReduce)
-        return false;
-      maxReduce = r;
-    } else if (auto g = dyn_cast<linalg::GenericOp>(u)) {
-      bool hasExp = false;
-      g->walk([&](math::ExpOp) { hasExp = true; });
-      if (!hasExp || g.getNumDpsInputs() != 2 || g.getNumDpsInits() != 1 ||
-          g.getNumLoops() != 3 || g.getNumParallelLoops() != 3)
-        return false;
-      if (!exp1Op)
-        exp1Op = g;
-      else if (!exp2Op)
-        exp2Op = g;
-      else
-        return false;
-    } else {
-      return false;
-    }
-  }
-  if (!maxReduce || !exp1Op || !exp2Op)
+  auto softmax = dyn_cast_or_null<linalg::SoftmaxOp>(next());
+  if (!softmax || softmax.getDimension() != 2 || softmax.getInput() != S1 ||
+      S1.getType() != s0Ty || softmax.getOutput().getType() != s0Ty)
     return false;
-  // Disambiguate exp1Op vs exp2Op: exp1Op's output feeds sumReduce; exp2Op's
-  // output feeds bmm2.
-  auto getSingleNonDeallocLinalgUser = [&](Value v) -> Operation * {
-    Operation *found = nullptr;
-    for (Operation *u : v.getUsers()) {
-      if (isa<memref::DeallocOp>(u) || u->getResultTypes().empty() == false)
-        continue;
-      if (u == exp1Op || u == exp2Op)
-        continue;
-      if (found)
-        return nullptr;
-      found = u;
-    }
-    return found;
-  };
-  (void)getSingleNonDeallocLinalgUser;
-  auto hasReduceUser = [](Value v) {
-    for (Operation *u : v.getUsers())
-      if (isa<linalg::ReduceOp>(u))
-        return true;
-    return false;
-  };
-  if (hasReduceUser(exp2Op.getOutputs()[0]))
-    std::swap(exp1Op, exp2Op);
-
-  Value maxBuf = maxReduce.getInits()[0];
-  auto maxAlloc = maxBuf.getDefiningOp<memref::AllocOp>();
-  Operation *maxFillOp = nullptr;
-  if (!maxAlloc || !stripToZeroInitOp(maxBuf, maxReduce, maxFillOp))
-    return false;
-  auto maxFill = dyn_cast_or_null<linalg::FillOp>(maxFillOp);
-  if (!maxFill)
-    return false;
-  Operation *maxView = nullptr;
-  for (Operation *u : maxBuf.getUsers()) {
-    if (u == maxReduce || u == maxFill || isa<memref::DeallocOp>(u))
-      continue;
-    if (isPureViewOf(u, maxBuf) && !maxView)
-      maxView = u;
-    else
-      return false;
-  }
-  if (!maxView)
-    return false;
-  Value maxViewVal = maxView->getResult(0);
-
-  Value exp1Buf = exp1Op.getOutputs()[0];
-  auto exp1Alloc = exp1Buf.getDefiningOp<memref::AllocOp>();
-  if (!exp1Alloc || exp1Buf.getType() != s0Ty ||
-      exp1Op.getInputs()[1] != maxViewVal)
-    return false;
-
-  linalg::ReduceOp sumReduce;
-  for (Operation *u : exp1Buf.getUsers()) {
-    if (u == exp1Op || isa<memref::DeallocOp>(u))
-      continue;
-    if (auto r = dyn_cast<linalg::ReduceOp>(u)) {
-      if (sumReduce)
-        return false;
-      sumReduce = r;
-    } else {
-      return false;
-    }
-  }
-  if (!sumReduce)
-    return false;
-  Value sumBuf = sumReduce.getInits()[0];
-  auto sumAlloc = sumBuf.getDefiningOp<memref::AllocOp>();
-  Operation *sumFillOp = nullptr;
-  if (!sumAlloc || !stripToZeroInitOp(sumBuf, sumReduce, sumFillOp))
-    return false;
-  auto sumFill = dyn_cast_or_null<linalg::FillOp>(sumFillOp);
-  if (!sumFill)
-    return false;
-  Operation *sumView = nullptr;
-  for (Operation *u : sumBuf.getUsers()) {
-    if (u == sumReduce || u == sumFill || isa<memref::DeallocOp>(u))
-      continue;
-    if (isPureViewOf(u, sumBuf) && !sumView)
-      sumView = u;
-    else
-      return false;
-  }
-  if (!sumView)
-    return false;
-  Value sumViewVal = sumView->getResult(0);
-
-  linalg::GenericOp logAddOp;
-  for (Operation *u : sumViewVal.getUsers()) {
-    if (auto g = dyn_cast<linalg::GenericOp>(u)) {
-      if (logAddOp)
-        return false;
-      logAddOp = g;
-    } else {
-      return false;
-    }
-  }
-  if (!logAddOp || logAddOp.getNumDpsInputs() != 2 ||
-      logAddOp.getNumDpsInits() != 1 || logAddOp.getInputs()[0] != maxViewVal ||
-      logAddOp.getInputs()[1] != sumViewVal)
-    return false;
-  Value logBuf = logAddOp.getOutputs()[0];
-  auto logAlloc = logBuf.getDefiningOp<memref::AllocOp>();
-  if (!logAlloc || exp2Op.getInputs()[1] != logBuf)
-    return false;
-  for (Operation *u : maxViewVal.getUsers())
-    if (u != exp1Op && u != logAddOp)
-      return false;
-  for (Operation *u : logBuf.getUsers())
-    if (u != logAddOp && u != exp2Op && !isa<memref::DeallocOp>(u))
-      return false;
-
-  Value P = exp2Op.getOutputs()[0];
-  auto pAlloc = P.getDefiningOp<memref::AllocOp>();
-  if (!pAlloc || P.getType() != s0Ty)
-    return false;
-  linalg::BatchMatmulOp bmm2;
-  for (Operation *u : P.getUsers()) {
-    if (u == exp2Op || isa<memref::DeallocOp>(u))
-      continue;
-    if (auto bm = dyn_cast<linalg::BatchMatmulOp>(u)) {
-      if (bmm2)
-        return false;
-      bmm2 = bm;
-    } else {
-      return false;
-    }
-  }
-  if (!bmm2 || bmm2->getBlock() != bmm1->getBlock() ||
-      !isDefaultBmmMaps(bmm2) || bmm2.getNumDpsInputs() != 2 ||
-      bmm2.getInputs()[0] != P || bmm2.getNumDpsInits() != 1)
-    return false;
-  Value V = bmm2.getInputs()[1], O = bmm2.getOutputs()[0];
-  auto vTy = dyn_cast<MemRefType>(V.getType()),
-       oTy = dyn_cast<MemRefType>(O.getType());
-  if (!vTy || !oTy || !vTy.hasStaticShape() || !oTy.hasStaticShape() ||
-      vTy.getRank() != 3 || oTy.getRank() != 3 || vTy != kTy || oTy != qTy ||
-      !vTy.getLayout().isIdentity() || !oTy.getLayout().isIdentity())
-    return false;
-  Operation *bmm2FillOp = nullptr;
-  for (Operation *u : O.getUsers()) {
-    if (auto f = dyn_cast<linalg::FillOp>(u)) {
-      if (f->getBlock() == bmm2->getBlock() && f->isBeforeInBlock(bmm2) &&
-          f.getOutputs()[0] == O) {
-        if (bmm2FillOp)
-          return false;
-        bmm2FillOp = f;
-      }
-    }
-  }
-  auto bmm2Fill = dyn_cast_or_null<linalg::FillOp>(bmm2FillOp);
+  Value P = softmax.getOutput();
+  auto bmm2Fill = dyn_cast_or_null<linalg::FillOp>(next());
   if (!bmm2Fill)
     return false;
+  auto bmm2 = dyn_cast_or_null<linalg::BatchMatmulOp>(next());
+  if (!bmm2 || !isDefaultBmmMaps(bmm2) || bmm2.getInputs()[0] != P)
+    return false;
+  Value V = bmm2.getInputs()[1], O = bmm2.getOutputs()[0];
+  if (V.getType() != kTy || O.getType() != qTy || !isZeroFill(bmm2Fill, O) ||
+      !O.getDefiningOp<memref::AllocOp>() || O == V || O == Q || O == K)
+    return false;
+
+  for (Value buf : {S0, S1, P}) {
+    auto alloc = buf.getDefiningOp<memref::AllocOp>();
+    if (!alloc || buf == V || buf == mask || buf == O || buf == Q || buf == K)
+      return false;
+    if (llvm::is_contained(chain.deadAllocs, alloc))
+      continue;
+    chain.deadAllocs.push_back(alloc);
+    for (Operation *user : buf.getUsers()) {
+      if (auto free = dyn_cast<memref::DeallocOp>(user))
+        chain.deadDeallocs.push_back(free);
+      else if (user != bmm1Init && user != bmm1 && user != scaleOp &&
+               user != softmax && user != bmm2)
+        return false;
+    }
+  }
+  for (Operation *op = bmm1->getNextNode(); op != bmm2; op = op->getNextNode())
+    if (auto free = dyn_cast<memref::DeallocOp>(op))
+      if (!llvm::is_contained(chain.deadDeallocs, free))
+        return false;
 
   chain.bmm1 = bmm1;
   chain.bmm1Init = bmm1Init;
   chain.scaleOp = scaleOp;
-  chain.maxFill = maxFill;
-  chain.maxReduce = maxReduce;
-  chain.maxView = maxView;
-  chain.exp1Op = exp1Op;
-  chain.sumFill = sumFill;
-  chain.sumReduce = sumReduce;
-  chain.sumView = sumView;
-  chain.logAddOp = logAddOp;
-  chain.exp2Op = exp2Op;
+  chain.softmax = softmax;
   chain.bmm2Fill = bmm2Fill;
   chain.bmm2 = bmm2;
   chain.Q = Q;
@@ -2433,19 +2612,7 @@ static bool matchFlashAttentionChain(linalg::BatchMatmulOp bmm1,
   chain.M = M;
   chain.N = N;
   chain.D = D;
-  chain.deadBuffers = {
-      P, exp2Op.getOutputs()[0], logBuf, exp1Buf, sumBuf, maxBuf, S1, S0};
-  // Deduplicate P/exp2Op.getOutputs()[0] in deadAllocs:
-  SmallPtrSet<Operation *, 8> seenAllocs;
-  for (Value buf : {S0, S1, maxBuf, exp1Buf, sumBuf, logBuf, P}) {
-    auto alloc = buf.getDefiningOp<memref::AllocOp>();
-    if (alloc && seenAllocs.insert(alloc).second) {
-      chain.deadAllocs.push_back(alloc);
-      for (Operation *u : buf.getUsers())
-        if (auto dealloc = dyn_cast<memref::DeallocOp>(u))
-          chain.deadDeallocs.push_back(dealloc);
-    }
-  }
+
   return true;
 }
 
@@ -2532,7 +2699,7 @@ static void rewriteFlashAttentionBlocks(ModuleOp module, bool verifyFP16) {
       Value bOff = arith::MulIOp::create(rewriter, loc, b, vN);
       Value kSlice = memref::SubViewOp::create(
           rewriter, loc, kFlat, SmallVector<OpFoldResult>{bOff, idx0},
-          SmallVector<OpFoldResult>{rewriter.getIndexAttr(N),
+          SmallVector<OpFoldResult>{rewriter.getIndexAttr(tiledN32 * 32),
                                     rewriter.getIndexAttr(D)},
           SmallVector<OpFoldResult>{idx1, idx1});
       Value ktView = createZeroCopyTransposedView(rewriter, loc, kSlice);
@@ -2606,7 +2773,7 @@ static void rewriteFlashAttentionBlocks(ModuleOp module, bool verifyFP16) {
         Value vSlice = memref::SubViewOp::create(
             rewriter, loc, vFlat, SmallVector<OpFoldResult>{bOff, idx0},
             SmallVector<OpFoldResult>{rewriter.getIndexAttr(completeN8),
-                                      rewriter.getIndexAttr(D)},
+                                      rewriter.getIndexAttr(tiledD32 * 32)},
             SmallVector<OpFoldResult>{idx1, idx1});
         Value subPanel = memref::SubViewOp::create(
             rewriter, loc, vPanel, SmallVector<OpFoldResult>{idx0},
@@ -3009,24 +3176,13 @@ static void rewriteFlashAttentionBlocks(ModuleOp module, bool verifyFP16) {
     memref::DeallocOp::create(rewriter, loc, packedK);
 
     // Erase the materialized Attention intermediate ops & heap allocations.
-    SmallVector<Operation *> toErase = {
-        c.bmm2,    c.bmm2Fill, c.exp2Op, c.logAddOp,  c.sumReduce,
-        c.sumFill, c.sumView,  c.exp1Op, c.maxReduce, c.maxFill,
-        c.maxView, c.scaleOp,  c.bmm1,   c.bmm1Init};
-    for (Operation *op : toErase)
-      if (op)
-        rewriter.eraseOp(op);
-    for (memref::DeallocOp dealloc : c.deadDeallocs) {
-      Operation *parent = dealloc->getParentOp();
+    for (Operation *op : SmallVector<Operation *>{
+             c.bmm2, c.bmm2Fill, c.softmax, c.scaleOp, c.bmm1, c.bmm1Init})
+      rewriter.eraseOp(op);
+    for (auto dealloc : c.deadDeallocs)
       rewriter.eraseOp(dealloc);
-      if (auto ifOp = dyn_cast_or_null<scf::IfOp>(parent))
-        if (ifOp.getNumResults() == 0 && ifOp.getElseRegion().empty() &&
-            ifOp.thenBlock()->without_terminator().empty())
-          rewriter.eraseOp(ifOp);
-    }
-    for (memref::AllocOp alloc : c.deadAllocs)
-      if (alloc && alloc->use_empty())
-        rewriter.eraseOp(alloc);
+    for (auto alloc : c.deadAllocs)
+      rewriter.eraseOp(alloc);
   }
 }
 
@@ -3055,13 +3211,23 @@ void LowerLinalgToIMEPass::runOnOperation() {
         "A100 FP16 kernels require target=k3 and compatible kernel options");
     return signalPassFailure();
   }
-  if (a100FP16 && a100Gemm && matmulShapes.empty() && packedVectorSize == 0) {
-    rewritePatchEmbeddingConvs(module, verifyFP16);
-    rewriteFlashAttentionBlocks(module, verifyFP16);
+  if (a100Gemm && matmulShapes.empty()) {
+    if (patchEmbedding)
+      rewritePatchEmbeddingConvs(module, verifyFP16);
+    if (fuseAttention)
+      rewriteFlashAttentionBlocks(module, verifyFP16);
   }
   patterns.add<MatmulToIMELowering>(context, k3, matmulShapes, packedVectorSize,
                                     parallelTiles, verifyFP16, a100FP16,
                                     a100Gemv, a100Gemm, gemmPanelWidth);
+  if (a100Gemm) {
+    patterns.add<MatmulTransposeBFastGemmLowering>(context, matmulShapes,
+                                                   verifyFP16);
+    if (matmulShapes.empty()) {
+      patterns.add<BatchMatmulTransposeBFastGemmLowering,
+                   Conv1dNcwFcwToIMELowering>(context, verifyFP16);
+    }
+  }
   // Selected packed matmuls must not redirect attention or generic operations.
   if (matmulShapes.empty() && packedVectorSize == 0 && !a100FP16) {
     patterns

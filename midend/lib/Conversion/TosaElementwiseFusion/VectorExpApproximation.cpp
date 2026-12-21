@@ -34,6 +34,13 @@ class PrefillElementwiseFusionPass
                          OperationPass<func::FuncOp>> {
 public:
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PrefillElementwiseFusionPass)
+  PrefillElementwiseFusionPass() = default;
+  PrefillElementwiseFusionPass(const PrefillElementwiseFusionPass &other)
+      : PassWrapper(other) {}
+  Option<bool> sameShapeOnly{
+      *this, "same-shape-only",
+      llvm::cl::desc("Restrict fusion to same-shape, non-broadcast edges"),
+      llvm::cl::init(false)};
   StringRef getArgument() const final { return "fuse-prefill-elementwise"; }
   StringRef getDescription() const final {
     return "Fuse parallel generic kernels while preserving named contractions";
@@ -45,19 +52,18 @@ public:
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
     linalg::populateElementwiseOpsFusionPatterns(
-        patterns, [](OpOperand *operand) {
+        patterns, [strict = bool(sameShapeOnly)](OpOperand *operand) {
           auto producer = operand->get().getDefiningOp<linalg::GenericOp>();
           auto consumer = dyn_cast<linalg::GenericOp>(operand->getOwner());
-          if (!producer || !consumer || !producer->hasOneUse() ||
-              producer->getNumResults() != 1 || consumer->getNumResults() != 1)
+          if (!producer || !consumer || !producer->hasOneUse())
             return false;
-          auto prodType =
-              dyn_cast<ShapedType>(producer->getResult(0).getType());
-          auto consType =
-              dyn_cast<ShapedType>(consumer->getResult(0).getType());
-          if (!prodType || !consType ||
-              prodType.getShape() != consType.getShape() ||
-              !consumer.getMatchingIndexingMap(operand).isPermutation())
+          if (strict &&
+              (producer->getNumResults() != 1 ||
+               consumer->getNumResults() != 1 ||
+               cast<ShapedType>(producer->getResult(0).getType()).getShape() !=
+                   cast<ShapedType>(consumer->getResult(0).getType())
+                       .getShape() ||
+               !consumer.getMatchingIndexingMap(operand).isPermutation()))
             return false;
           auto parallel = [](linalg::GenericOp op) {
             return llvm::none_of(op.getIteratorTypesArray(),

@@ -124,7 +124,7 @@ For a **new family**, define a **custom spec schema** and teach **`gen_config`**
 |--------|------|
 | CLI plugin loading | `tools/buddy-cli/buddy-cli.cpp` |
 | Runner API | `runtime/include/buddy/runtime/core/InferenceRunner.h` |
-| DeepSeek reference | `models/deepseek_r1/DeepSeekR1Runner.cpp`, `include/buddy/runtime/models/DeepSeekR1Runner.h` |
+| DeepSeek reference | `models/deepseek_r1/DeepSeekR1Runner.cpp`, `models/deepseek_r1/include/buddy/runtime/models/DeepSeekR1Runner.h` |
 | CMake integration | `models/deepseek_r1/CMakeLists.txt`, `tools/buddy-codegen/cmake/buddy_model.cmake` |
 | JSON → full config | `tools/buddy-codegen/gen_config.py`, `models/deepseek_r1/specs/*.json` |
 | Session / manifest gen | `tools/buddy-codegen/gen_session.py`, `gen_manifest.py` |

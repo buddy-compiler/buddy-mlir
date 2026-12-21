@@ -13,43 +13,9 @@
 // limitations under the License.
 //
 //===----------------------------------------------------------------------===//
-//
-// PaddleOCR-VL-0.9B OCR vision-language runner (single_forward).
-//
-// Loads the compiled `paddleocr_model.so` and `arg0.data` weights through the
-// `.rax` manifest (or explicit paths), builds the fixed-shape OCR input
-// (972 image tokens + 10 text tokens, see below), invokes the AOT forward
-// graph, and emits the last-token logits.
-//
-// ─────────────────────────────────────────────────────────────────────────────
-// FORWARD ABI (from codegen/import_paddleocr.py, verified against forward.mlir)
-// ─────────────────────────────────────────────────────────────────────────────
-//   forward(weights:      memref<905601730 x f32>,
-//           input_ids:     memref<1 x 982 x i64>,
-//           pixel_values:  memref<3888 x 3 x 14 x 14 x f32>,
-//           attention_mask: memref<1 x 982 x i64>,
-//           position_ids:  memref<3 x 1 x 982 x i64>)
-//     -> (logits:         memref<1 x 982 x 103424 x f32>)
-//
-// The C wrapper `_mlir_ciface_forward` takes ONE pointer per result memref
-// (single result -> a direct MemRef pointer), then ONE pointer per input
-// memref in declaration order: weights, input_ids, pixel_values,
-// attention_mask, position_ids.
-//
-// Input layout (matches the reference HF trace / validate_accuracy.py):
-//   - positions [0:972]   = image tokens  (id = image_token_id = 100295)
-//   - positions [972:982] = text tokens   (10 slots)
-//   - pixel_values        = fixed-size zeros (3888 x 3 x 14 x 14) — the
-//     runner does NOT decode images; it is deterministic by design.
-//   - attention_mask      = all ones
-//   - position_ids        = all zeros (3 x 1 x 982; 3D mRoPE section)
-// The 10 text slots are filled with a simplified, deterministic byte->token
-// mapping of cfg.prompt (or pad id 1 when no prompt is given). This is NOT a
-// full Qwen byte-level-BPE tokenizer; the model was traced with these fixed
-// text positions, and exact prompt tokenization is out of scope for the
-// single_forward integration (see README.md Notes).
-//
-//===----------------------------------------------------------------------===//
+// The FP16 KV package contains fixed prompt and position tensors. Pixel
+// values are generated from the caller's image at runtime. The F32 variant
+// retains the fixed-shape synthetic single-forward smoke test.
 
 #include "buddy/runtime/models/PaddleocrRunner.h"
 #include "buddy/runtime/core/ModelManifest.h"
@@ -69,6 +35,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -295,15 +262,53 @@ void encodeText(const std::string &prompt, size_t textSlots, int64_t *ids) {
   }
 }
 
+struct FixedInputs {
+  std::string ids, mask, positions;
+};
+
+template <typename Scalar>
+void loadImage(const std::string &path, const FixedInputs &fixed,
+               size_t maxSeqLen, size_t gridH, size_t gridW, size_t patchSize,
+               MemRef<int64_t, 2> &inputIds, MemRef<Scalar, 4> &pixelValues,
+               MemRef<int64_t, 2> &attentionMask,
+               MemRef<int64_t, 3> &positionIds) {
+  namespace fs = std::filesystem;
+  const fs::path imagePath(path);
+  const bool preprocessed = fs::is_directory(imagePath);
+  auto tensorPath = [&](const char *name, const std::string &embedded) {
+    return preprocessed ? imagePath / name : fs::path(embedded);
+  };
+  readExact(tensorPath("input_ids.i64", fixed.ids), inputIds.getData(),
+            maxSeqLen * sizeof(int64_t));
+  readExact(tensorPath("attention_mask.i64", fixed.mask),
+            attentionMask.getData(), maxSeqLen * sizeof(int64_t));
+  readExact(tensorPath("position_ids.i64", fixed.positions),
+            positionIds.getData(), 3 * maxSeqLen * sizeof(int64_t));
+  if (preprocessed) {
+    readExact(imagePath / (sizeof(Scalar) == 2 ? "pixel_values.f16"
+                                               : "pixel_values.f32"),
+              pixelValues.getData(), pixelValues.getSize() * sizeof(Scalar));
+  } else {
+    if (!gridH || !gridW ||
+        gridH * gridW * 3 * patchSize * patchSize != pixelValues.getSize())
+      throw std::runtime_error("PaddleocrRunner: inconsistent image grid");
+    std::vector<float> pixels;
+    paddleocr_image::preprocessImage(imagePath.string(), gridH, gridW,
+                                     patchSize, pixels);
+    for (size_t i = 0; i < pixels.size(); ++i)
+      pixelValues.getData()[i] = static_cast<Scalar>(pixels[i]);
+  }
+}
+
 template <typename Scalar>
 std::vector<float>
 executeForward(void *symbol, const std::string &weightsPath,
                const std::string &f32WeightsPath, size_t paramsF32Size,
-               const RunConfig &cfg, const std::string &prompt,
-               size_t paramsSize, size_t maxSeqLen, size_t logitsSeqLen,
-               size_t vocabSize, size_t numImagePatches, size_t numImageTokens,
-               size_t patchSize, size_t gridH, size_t gridW,
-               double &forwardSeconds, bool suppress) {
+               const RunConfig &cfg, const FixedInputs &fixed,
+               const std::string &prompt, size_t paramsSize, size_t maxSeqLen,
+               size_t logitsSeqLen, size_t vocabSize, size_t numImagePatches,
+               size_t numImageTokens, size_t patchSize, size_t gridH,
+               size_t gridW, double &forwardSeconds, bool suppress) {
   namespace fs = std::filesystem;
   const size_t weightBytes = paramsSize * sizeof(Scalar);
   if (fs::file_size(weightsPath) != weightBytes)
@@ -323,34 +328,9 @@ executeForward(void *symbol, const std::string &weightsPath,
   MemRef<Scalar, 4> pixelValues({numImagePatches, 3, patchSize, patchSize}, 0);
   MemRef<int64_t, 2> attentionMask({1, maxSeqLen}, 1);
   MemRef<int64_t, 3> positionIds({3, 1, maxSeqLen}, 0);
-  if (!cfg.imagePath.empty()) {
-    const fs::path imagePath(cfg.imagePath);
-    const bool preprocessed = fs::is_directory(imagePath);
-    if (!preprocessed &&
-        (!fs::is_regular_file(imagePath) || cfg.raxPath.empty()))
-      throw std::runtime_error("PaddleocrRunner: invalid --image path");
-    const fs::path inputDir =
-        preprocessed ? imagePath : fs::path(cfg.raxPath).parent_path();
-    readExact(inputDir / "input_ids.i64", inputIds.getData(),
-              maxSeqLen * sizeof(int64_t));
-    if (preprocessed) {
-      readExact(inputDir / (sizeof(Scalar) == 2 ? "pixel_values.f16"
-                                                : "pixel_values.f32"),
-                pixelValues.getData(), pixelValues.getSize() * sizeof(Scalar));
-    } else {
-      if (gridH * gridW != numImagePatches)
-        throw std::runtime_error("PaddleocrRunner: image grid mismatch");
-      std::vector<float> pixels;
-      paddleocr_image::preprocessImage(imagePath.string(), gridH, gridW,
-                                       patchSize, pixels);
-      for (size_t i = 0; i < pixels.size(); ++i)
-        pixelValues.getData()[i] = static_cast<Scalar>(pixels[i]);
-    }
-    readExact(inputDir / "attention_mask.i64", attentionMask.getData(),
-              maxSeqLen * sizeof(int64_t));
-    readExact(inputDir / "position_ids.i64", positionIds.getData(),
-              3 * maxSeqLen * sizeof(int64_t));
-  }
+  if (!cfg.imagePath.empty())
+    loadImage(cfg.imagePath, fixed, maxSeqLen, gridH, gridW, patchSize,
+              inputIds, pixelValues, attentionMask, positionIds);
 
   MemRef<Scalar, 3> logits({1, logitsSeqLen, vocabSize},
                            /*needMalloc=*/false, 0);
@@ -391,6 +371,7 @@ executeForward(void *symbol, const std::string &weightsPath,
 struct KvGenerationOutput {
   std::vector<float> firstLogits;
   std::vector<int64_t> generatedTokens;
+  double imageSeconds = 0.0;
   double prefillSeconds = 0.0;
   double decodeSeconds = 0.0;
 };
@@ -398,11 +379,11 @@ struct KvGenerationOutput {
 KvGenerationOutput executeKvGenerationF16(
     void *prefillSym, void *decodeSym, const std::string &weightsPath,
     const std::string &f32WeightsPath, size_t paramsF32Size,
-    const RunConfig &cfg, const std::string &prompt, size_t paramsSize,
+    const RunConfig &cfg, const FixedInputs &fixed, size_t paramsSize,
     size_t maxSeqLen, size_t vocabSize, size_t numImagePatches,
-    size_t numImageTokens, size_t patchSize, size_t gridH, size_t gridW,
-    size_t numLayers, size_t numKvHeads, size_t headDim, size_t maxCacheLen,
-    size_t maxNewTokens, int64_t eosTokenId, bool suppress) {
+    size_t patchSize, size_t gridH, size_t gridW, size_t numLayers,
+    size_t numKvHeads, size_t headDim, size_t maxCacheLen, size_t maxNewTokens,
+    int64_t eosTokenId, bool suppress) {
   namespace fs = std::filesystem;
   const size_t weightBytes = paramsSize * sizeof(_Float16);
   if (fs::file_size(weightsPath) != weightBytes)
@@ -418,45 +399,18 @@ KvGenerationOutput executeKvGenerationF16(
   readExact(f32WeightsPath, f32Params.getData(), paramsF32Size * sizeof(float));
   printLog("Weights loaded", suppress);
 
-  const size_t textSlots = maxSeqLen - numImageTokens;
   MemRef<int64_t, 2> inputIds({1, maxSeqLen});
-  for (size_t i = 0; i < maxSeqLen; ++i)
-    inputIds.getData()[i] = i < numImageTokens ? kImageTokenId : kPadTokenId;
-  encodeText(prompt, textSlots, inputIds.getData() + numImageTokens);
-
   MemRef<_Float16, 4> pixelValues({numImagePatches, 3, patchSize, patchSize},
                                   0);
   MemRef<int64_t, 2> attentionMask({1, maxSeqLen}, 1);
   MemRef<int64_t, 3> positionIds({3, 1, maxSeqLen}, 0);
-  if (!cfg.imagePath.empty()) {
-    const fs::path imagePath(cfg.imagePath);
-    const bool preprocessed = fs::is_directory(imagePath);
-    if (!preprocessed &&
-        (!fs::is_regular_file(imagePath) || cfg.raxPath.empty()))
-      throw std::runtime_error("PaddleocrRunner: invalid --image path");
-    const fs::path inputDir =
-        preprocessed ? imagePath : fs::path(cfg.raxPath).parent_path();
-    readExact(inputDir / "input_ids.i64", inputIds.getData(),
-              maxSeqLen * sizeof(int64_t));
-    if (preprocessed) {
-      readExact(inputDir / "pixel_values.f16", pixelValues.getData(),
-                pixelValues.getSize() * sizeof(_Float16));
-    } else {
-      if (gridH * gridW != numImagePatches)
-        throw std::runtime_error("PaddleocrRunner: image grid mismatch");
-      std::vector<float> pixels;
-      paddleocr_image::preprocessImage(imagePath.string(), gridH, gridW,
-                                       patchSize, pixels);
-      for (size_t i = 0; i < pixels.size(); ++i)
-        pixelValues.getData()[i] = static_cast<_Float16>(pixels[i]);
-    }
-    readExact(inputDir / "attention_mask.i64", attentionMask.getData(),
-              maxSeqLen * sizeof(int64_t));
-    readExact(inputDir / "position_ids.i64", positionIds.getData(),
-              3 * maxSeqLen * sizeof(int64_t));
-  }
-
+  const auto start = std::chrono::steady_clock::now();
+  loadImage(cfg.imagePath, fixed, maxSeqLen, gridH, gridW, patchSize, inputIds,
+            pixelValues, attentionMask, positionIds);
   KvGenerationOutput out;
+  out.imageSeconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+          .count();
   KvForwardResult<_Float16> prefillRes{
       MemRef<_Float16, 3>({1, 1, vocabSize}, /*needMalloc=*/false, 0),
       MemRef<_Float16, 4>({numLayers, numKvHeads, maxSeqLen, headDim},
@@ -600,6 +554,7 @@ void PaddleocrRunner::run(const RunConfig &cfg) {
   std::string fixedPrompt;
   std::string vocabPath;
   bool kvCache = false;
+  FixedInputs fixed;
   size_t maxCacheLen = 384;
   size_t maxNewTokens = 64;
   int64_t eosTokenId = 2;
@@ -609,6 +564,9 @@ void PaddleocrRunner::run(const RunConfig &cfg) {
 
   if (!cfg.raxPath.empty()) {
     ModelManifest manifest = ModelManifest::loadFromRax(cfg.raxPath);
+    fixed = {findConstantPath(manifest, "fixed_input_ids"),
+             findConstantPath(manifest, "fixed_attention_mask"),
+             findConstantPath(manifest, "fixed_position_ids")};
     soPath = manifest.soPath;
     vocabPath = manifest.vocabPath;
     weightsPath = findConstantPath(manifest, "params");
@@ -656,10 +614,20 @@ void PaddleocrRunner::run(const RunConfig &cfg) {
   if (cfg.maxNewTokens > 0)
     maxNewTokens =
         std::min(maxNewTokens, static_cast<size_t>(cfg.maxNewTokens));
-  if (vocabPath.empty() && !cfg.raxPath.empty()) {
-    fs::path candidate = fs::path(cfg.raxPath).parent_path() / "tokenizer.json";
-    if (fs::is_regular_file(candidate))
-      vocabPath = candidate.string();
+  if (maxSeqLen <= numImageTokens || logitsSeqLen == 0 || vocabSize < 5)
+    throw std::runtime_error("PaddleocrRunner: invalid sequence dimensions");
+  PaddleocrTokenizer tokenizer;
+  if (kvCache) {
+    if (precision != "f16" || logitsSeqLen != 1 || !maxNewTokens ||
+        maxCacheLen <= maxSeqLen || !numLayers || !numKvHeads || !headDim ||
+        !gridH || !gridW || gridH * gridW != numImagePatches)
+      throw std::runtime_error("PaddleocrRunner: invalid KV configuration");
+    if (cfg.imagePath.empty() || (!fs::is_regular_file(cfg.imagePath) &&
+                                  !fs::is_directory(cfg.imagePath)))
+      throw std::runtime_error(
+          "PaddleocrRunner: KV inference requires --image");
+    if (!tokenizer.load(vocabPath))
+      throw std::runtime_error("PaddleocrRunner: invalid tokenizer");
   }
 
   const std::string prompt =
@@ -684,47 +652,51 @@ void PaddleocrRunner::run(const RunConfig &cfg) {
   if (!handle)
     throw std::runtime_error("PaddleocrRunner: dlopen failed: " + soPath +
                              ": " + dlerror());
+  auto closeLibrary = [](void *lib) { dlclose(lib); };
+  std::unique_ptr<void, decltype(closeLibrary)> library(handle, closeLibrary);
   dlerror();
   void *forward = dlsym(handle, "_mlir_ciface_forward");
   if (const char *err = dlerror()) {
-    dlclose(handle);
     throw std::runtime_error(
         "PaddleocrRunner: missing _mlir_ciface_forward in " + soPath + ": " +
         std::string(err));
   }
 
-  if (maxSeqLen <= numImageTokens || logitsSeqLen == 0)
-    throw std::runtime_error("PaddleocrRunner: invalid sequence dimensions");
   void *forwardDecode = dlsym(handle, "_mlir_ciface_forward_decode");
   double forwardSeconds = 0.0;
+  double imageSeconds = 0.0, postprocessSeconds = 0.0;
   double decodeSeconds = 0.0;
   std::vector<float> lastLogits;
   std::vector<int64_t> generatedTokens;
   std::string decodedText;
-  const bool useKvDecode =
-      kvCache && precision == "f16" && forwardDecode != nullptr;
+  if (kvCache && !forwardDecode)
+    throw std::runtime_error(
+        "PaddleocrRunner: missing _mlir_ciface_forward_decode");
 
-  if (useKvDecode) {
+  if (kvCache) {
     KvGenerationOutput kvOut = executeKvGenerationF16(
         forward, forwardDecode, weightsPath, f32WeightsPath, paramsF32Size, cfg,
-        prompt, paramsSize, maxSeqLen, vocabSize, numImagePatches,
-        numImageTokens, patchSize, gridH, gridW, numLayers, numKvHeads, headDim,
-        maxCacheLen, maxNewTokens, eosTokenId, suppress);
+        fixed, paramsSize, maxSeqLen, vocabSize, numImagePatches, patchSize,
+        gridH, gridW, numLayers, numKvHeads, headDim, maxCacheLen, maxNewTokens,
+        eosTokenId, suppress);
     lastLogits = std::move(kvOut.firstLogits);
     generatedTokens = std::move(kvOut.generatedTokens);
     forwardSeconds = kvOut.prefillSeconds;
     decodeSeconds = kvOut.decodeSeconds;
-    PaddleocrTokenizer tokenizer;
-    if (tokenizer.load(vocabPath))
-      decodedText = tokenizer.decode(generatedTokens, eosTokenId);
+    imageSeconds = kvOut.imageSeconds;
+    const auto start = std::chrono::steady_clock::now();
+    decodedText = tokenizer.decode(generatedTokens, eosTokenId);
+    postprocessSeconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count();
   } else if (precision == "f16") {
     lastLogits = executeForward<_Float16>(
-        forward, weightsPath, f32WeightsPath, paramsF32Size, cfg, prompt,
+        forward, weightsPath, f32WeightsPath, paramsF32Size, cfg, fixed, prompt,
         paramsSize, maxSeqLen, logitsSeqLen, vocabSize, numImagePatches,
         numImageTokens, patchSize, gridH, gridW, forwardSeconds, suppress);
   } else if (precision == "f32") {
     lastLogits = executeForward<float>(
-        forward, weightsPath, f32WeightsPath, paramsF32Size, cfg, prompt,
+        forward, weightsPath, f32WeightsPath, paramsF32Size, cfg, fixed, prompt,
         paramsSize, maxSeqLen, logitsSeqLen, vocabSize, numImagePatches,
         numImageTokens, patchSize, gridH, gridW, forwardSeconds, suppress);
   } else {
@@ -758,7 +730,7 @@ void PaddleocrRunner::run(const RunConfig &cfg) {
       [](const auto &a, const auto &b) { return a.first > b.first; });
   topK.resize(5);
 
-  if (useKvDecode) {
+  if (kvCache) {
     const double totalSeconds = forwardSeconds + decodeSeconds;
     const size_t decodeSteps =
         generatedTokens.size() > 1 ? generatedTokens.size() - 1 : 0;
@@ -782,6 +754,8 @@ void PaddleocrRunner::run(const RunConfig &cfg) {
       std::cout << generatedTokens[i];
     }
     std::cout << "],\n";
+    std::cout << " \"image_time_s\": " << imageSeconds << ",\n";
+    std::cout << " \"postprocess_time_s\": " << postprocessSeconds << ",\n";
     std::cout << " \"prefill_time_s\": " << forwardSeconds << ",\n";
     std::cout << " \"decode_time_s\": " << decodeSeconds << ",\n";
     std::cout << " \"total_time_s\": " << totalSeconds << ",\n";
@@ -818,8 +792,6 @@ void PaddleocrRunner::run(const RunConfig &cfg) {
     }
     std::cout << "]}\n";
   }
-
-  dlclose(handle);
 }
 
 } // namespace runtime

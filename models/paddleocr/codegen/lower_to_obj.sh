@@ -2,10 +2,7 @@
 # Lower PaddleOCR-VL subgraph0.mlir to a relocatable object file.
 # Invoked by buddy_add_model (LOWER_SCRIPT) from models/paddleocr/CMakeLists.txt.
 #
-# When BUDDY_PADDLEOCR_IME=ON (or a .paddleocr_ime_enabled marker exists next to
-# the output object), lowers every linalg.matmul in the FP16 graph to SpacemiT
-# K3 A100 FP16 IME (FP32 accumulation), parallelizes attention batch_matmul ops,
-# skips unsafe affine-loop-fusion, and targets -mcpu=spacemit-a100 (+xsmtvdotii).
+# K3 IME is selected explicitly by the model's CMake lowering environment.
 #
 # Usage: lower_to_obj.sh <buddy-opt> <llvm-bin-dir> <in.mlir> <out.o> [threads] [llc-attrs...]
 set -euo pipefail
@@ -24,8 +21,13 @@ fi
 LLC_ATTRS=("$@")
 
 USE_IME="${BUDDY_PADDLEOCR_IME:-OFF}"
-if [[ "$USE_IME" != ON && -f "$(dirname "$OUT")/.paddleocr_ime_enabled" ]]; then
-  USE_IME=ON
+if [[ "$IN" == *_forward.mlir ]]; then
+  "$BUDDY_OPT" "$IN" -llvm-request-c-wrappers -expand-strided-metadata \
+    -lower-affine -convert-arith-to-llvm -finalize-memref-to-llvm \
+    -convert-func-to-llvm -reconcile-unrealized-casts \
+    | "$LLVM_BIN/mlir-translate" -mlir-to-llvmir \
+    | "$LLVM_BIN/llc" "${LLC_ATTRS[@]}" -filetype=obj -relocation-model=pic -O0 -o "$OUT"
+  exit
 fi
 
 TOSA_PIPELINE="builtin.module(func.func(tosa-to-linalg-named, tosa-to-linalg, tosa-to-tensor, tosa-to-arith))"
@@ -46,23 +48,25 @@ except ValueError as e:
   # Decode graphs keep small M=1 softmax reductions where affine-parallelize
   # can race on reduction accumulators, and pass per-layer KV-cache subviews
   # whose strided offsets must not be dropped by staticize-memref-layout;
-  # heavy M=1 GEMVs are already parallelized by lower-linalg-to-ime.
+  # packed weights and cache rows have unit inner stride in the wrapper ABI.
+  # Preserve descriptor offsets while enabling transpose-B vectorization.
   AFFINE_PASSES=(-convert-linalg-to-affine-loops -affine-parallelize -lower-affine)
   STATICIZE_PASSES=(-staticize-memref-layout)
-  if [[ "${BUDDY_PADDLEOCR_NO_AFFINE:-OFF}" == ON ]] || grep -q '@subgraph_decode' "$IN"; then
+  if [[ "${BUDDY_PADDLEOCR_NO_AFFINE:-OFF}" == ON ]] || [[ "${IN##*/}" == decode_subgraph.mlir ]]; then
     AFFINE_PASSES=(-convert-linalg-to-loops)
-    STATICIZE_PASSES=()
+    STATICIZE_PASSES=(-assume-tight-memref-layout)
   fi
 
   "$BUDDY_OPT" "$IN" -simplify-tosa-reshape -silu-fusion \
     | "$LLVM_BIN/mlir-opt" -pass-pipeline "$TOSA_PIPELINE" \
     | "$LLVM_BIN/mlir-opt" -test-linalg-transform-patterns=test-decompose-pad-tensor \
     | "$BUDDY_OPT" \
-        -fuse-prefill-elementwise \
+        -fuse-attention-softmax -fuse-prefill-elementwise=same-shape-only=true \
         -arith-expand \
         -eliminate-empty-tensors \
         -convert-elementwise-to-linalg \
-        -fuse-prefill-elementwise \
+        -fuse-prefill-elementwise=same-shape-only=true \
+        -eliminate-large-zero-constants -fuse-matmul-transpose-b \
         -empty-tensor-to-alloc-tensor \
         -one-shot-bufferize=bufferize-function-boundaries \
         -expand-strided-metadata \
@@ -70,15 +74,15 @@ except ValueError as e:
         -buffer-deallocation-simplification \
         -bufferization-lower-deallocations \
         "${STATICIZE_PASSES[@]}" \
-        '-lower-linalg-to-ime=target=k3 a100-fp16=true a100-gemm=true verify-fp16=true' \
-        -lower-ime \
+        '-lower-linalg-to-ime=target=k3 a100-fp16=true a100-gemm=true verify-fp16=true fuse-attention=true patch-embedding=true' \
+        -lower-ime=target=k3 \
+        -lower-vector-softmax-erf=approximate-erf=true \
+        '-matmul-transpose-b-vectorization-decode=vector-size=32 unroll=2 n-tile=4' \
         -expand-strided-metadata \
         -matmul-vectorization-decode=vector-size=64 \
         '-matmul-vectorization-blis=vector-size=64 target-vlen-bits=1024' \
         -batchmatmul-optimize=vector-size=64 \
         '-batchmatmul-transpose-b-vectorization=vector-size=64 parallel=true' \
-        -lower-linalg-to-vir=exp-only=true \
-        -lower-vir-to-vector=vector-width=32 \
         -approximate-vector-exp \
         "${AFFINE_PASSES[@]}" \
         "-convert-scf-to-openmp=num-threads=${THREADS}" \

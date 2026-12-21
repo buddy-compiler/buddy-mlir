@@ -18,13 +18,8 @@
 # PaddleOCR-VL-0.9B (lvyufeng/PaddleOCR-VL-0.9B) AOT importer for the buddy-codegen
 # `single_forward` interface: `--spec <spec.json> --output-dir <dir>`.
 #
-# Adapted from the original PR's `import_model.py` (which traced prefill+decode
-# graphs and wrote into `layer_partitioned/`) to the new single_forward format:
-#   - ONE Dynamo trace of `model.forward` over the fixed-shape OCR input
-#     (972 vision tokens + 10 text tokens, 982 total).
-#   - Fusion uses ONLY `graph.fuse_ops([simply_fuse])`.
-#   - Writes `subgraph0.mlir`, `forward.mlir` and `arg0.data` into the
-#     output-directory ROOT (not layer_partitioned/).
+# KV variants export prefill and decode wrappers with a shared weight layout.
+# Single-stage variants export forward.mlir and subgraph0.mlir.
 #
 # The HuggingFace remote modeling code (`modeling_paddleocr_vl.py`) is staged
 # under /tmp and patched (same edits the original PR applied) so the whole
@@ -55,8 +50,12 @@ import torch._dynamo
 
 torch._dynamo.config.suppress_errors = True
 from buddy.compiler.frontend import DynamoCompiler  # noqa: E402
-from buddy.compiler.graph import GraphDriver  # noqa: E402
-from buddy.compiler.graph.operation import *  # noqa: E402, F403
+from buddy.compiler.graph import (  # noqa: E402
+    Graph,
+    GraphDriver,
+    NodeType,
+    PlaceholderOp,
+)
 from buddy.compiler.graph.transform import simply_fuse  # noqa: E402
 from buddy.compiler.graph.type import DeviceType  # noqa: E402
 from buddy.compiler.ops import tosa  # noqa: E402
@@ -114,20 +113,15 @@ if not os.path.isfile(snapshot_path):
 #   - load from the staged dir.
 # transformers then copies the (already-patched) modeling file into its
 # `transformers_modules/<staged-basename>/` cache once and never re-copies it.
-staged_dir = os.environ.get("PADDLEOCR_IMPORT_STAGE_DIR") or os.path.join(
-    tempfile.gettempdir(), "paddleocr_model_stage"
-)
-os.makedirs(staged_dir, exist_ok=True)
-for _name in os.listdir(model_path):
-    _src = os.path.join(model_path, _name)
-    _dst = os.path.join(staged_dir, _name)
-    if os.path.lexists(_dst):
-        os.remove(_dst)
-    os.symlink(_src, _dst)
-
+stage = tempfile.TemporaryDirectory(prefix="paddleocr_model_")
+staged_dir = stage.name
+for name in os.listdir(model_path):
+    if name not in ("modeling_paddleocr_vl.py", "__pycache__"):
+        os.symlink(
+            os.path.abspath(os.path.join(model_path, name)),
+            os.path.join(staged_dir, name),
+        )
 hf_file_path = os.path.join(staged_dir, "modeling_paddleocr_vl.py")
-if os.path.lexists(hf_file_path):
-    os.remove(hf_file_path)
 shutil.copy(snapshot_path, hf_file_path)
 print(f"[PaddleOCR-Import] Staged model dir: {staged_dir}")
 
@@ -250,22 +244,6 @@ else:
 
 with open(hf_file_path, "w", encoding="utf-8") as f:
     f.write(code)
-
-# Clear Python bytecode caches (both the staged dir and the transformers
-# modules cache) to force the patched file to be recompiled.
-for _pyc in (
-    os.path.join(os.path.dirname(hf_file_path), "__pycache__"),
-    os.path.join(
-        os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")),
-        "modules",
-        "transformers_modules",
-        os.path.basename(staged_dir),
-        "__pycache__",
-    ),
-):
-    if os.path.exists(_pyc):
-        shutil.rmtree(_pyc)
-        print(f"   -> Cleared {_pyc} to force recompile.")
 
 print("[PaddleOCR-Import] HF model patched successfully.\n")
 
@@ -592,9 +570,21 @@ driver.subgraphs[0].lower_to_top_level_ir()
 
 print(f"\n[PaddleOCR-Import] Writing MLIR files to: {output_dir}")
 
-with open(os.path.join(output_dir, "subgraph0.mlir"), "w") as module_file:
+with open(
+    os.path.join(
+        output_dir,
+        "prefill_subgraph.mlir" if kv_cache_enabled else "subgraph0.mlir",
+    ),
+    "w",
+) as module_file:
     print(driver.subgraphs[0]._imported_module, file=module_file)
-with open(os.path.join(output_dir, "forward.mlir"), "w") as module_file:
+with open(
+    os.path.join(
+        output_dir,
+        "prefill_forward.mlir" if kv_cache_enabled else "forward.mlir",
+    ),
+    "w",
+) as module_file:
     print(driver.construct_main_graph(True), file=module_file)
 
 print("[PaddleOCR-Import] Writing weight data...")
@@ -603,18 +593,10 @@ print("[PaddleOCR-Import] Writing weight data...")
 dtypes = sorted({param.dtype for param in params}, key=str)
 if len(dtypes) > 2:
     raise RuntimeError(f"Unsupported parameter dtypes: {dtypes}")
-prefill_param_map = {}
-prefill_totals = {}
 for index, dtype in enumerate(dtypes):
     if dtype not in (torch.float16, torch.float32):
         raise RuntimeError(f"Unsupported parameter dtype: {dtype}")
     dtype_params = [param for param in params if param.dtype == dtype]
-    offset = 0
-    for param in dtype_params:
-        key = (param.data_ptr(), param.numel())
-        prefill_param_map.setdefault(key, (index, offset))
-        offset += param.numel()
-    prefill_totals[index] = offset
     packed = numpy.concatenate(
         [param.detach().numpy().reshape([-1]) for param in dtype_params]
     )
@@ -668,125 +650,34 @@ if kv_cache_enabled:
         f"[PaddleOCR-Import] Decode graph captured. Params: {len(dec_params)} "
         f"tensors, {sum(p.numel() for p in dec_params):,} elements."
     )
-    dec_graph.fuse_ops([simply_fuse])
-    dec_graph.op_groups["subgraph0"] = dec_graph.op_groups.pop("subgraph0")
-    dec_graph.group_map_device["subgraph0"] = DeviceType.CPU
-    dec_driver = GraphDriver(dec_graph)
+    # Both traces use the same model. Preserve the prefill parameter order
+    # and its vision-only slots before GraphDriver computes typed subviews.
+    nodes = dict(zip(dec_params, dec_graph.params, strict=True))
+    if len(nodes) != len(dec_params) or not nodes.keys() <= set(params):
+        raise ValueError("Decode weights must be a subset of prefill weights")
+    shared = Graph(dec_graph._ops_registry, dec_graph._func_name)
+    for index, (param, meta) in enumerate(
+        zip(params, graph.params_shapes, strict=True)
+    ):
+        node = nodes.pop(param, None)
+        if node is None:
+            node = PlaceholderOp()
+            node.name = f"unused_prefill_weight_{index}"
+            node.tensor_meta = meta
+        shared.add_node(node, NodeType.FakeNode)
+    for node in dec_graph.inputs:
+        shared.add_node(node, NodeType.InputNode)
+    for node in dec_graph.body:
+        if not isinstance(node, PlaceholderOp):
+            shared.add_node(node)
+    shared.fuse_ops([simply_fuse])
+    shared.op_groups["subgraph_decode"] = shared.op_groups.pop("subgraph0")
+    shared.group_map_device["subgraph_decode"] = DeviceType.CPU
+    dec_driver = GraphDriver(shared)
     dec_driver.subgraphs[0].lower_to_top_level_ir()
-
-    dec_subgraph_ir = str(dec_driver.subgraphs[0]._imported_module).replace(
-        "@subgraph0", "@subgraph_decode"
-    )
-    dec_forward_ir = str(dec_driver.construct_main_graph(True)).replace(
-        "@subgraph0", "@subgraph_decode"
-    )
-
-    # Remap decode_forward.mlir parameter subview offsets to share Prefill's
-    # arg0.data / arg1.data without duplicating weights on disk or in RAM.
-    dec_dtypes = sorted({param.dtype for param in dec_params}, key=str)
-    mlir_type_names = {torch.float16: "f16", torch.float32: "f32"}
-    dec_lines = dec_forward_ir.splitlines()
-
-    def _row_major_strides(dims):
-        strides = [1] * len(dims)
-        for k in range(len(dims) - 2, -1, -1):
-            strides[k] = strides[k + 1] * dims[k + 1]
-        return strides
-
-    def _strided_type(dims_str, ty, off):
-        if off == 0:
-            return f"memref<{dims_str}x{ty}>"
-        dims = [int(d) for d in dims_str.split("x")]
-        st = ", ".join(str(s) for s in _row_major_strides(dims))
-        return f"memref<{dims_str}x{ty}, strided<[{st}], offset: {off}>>"
-
-    for dec_arg_idx, dtype in enumerate(dec_dtypes):
-        dtype_params = [param for param in dec_params if param.dtype == dtype]
-        dec_total = sum(p.numel() for p in dtype_params)
-        prefill_arg_idx = dtypes.index(dtype)
-        prefill_total = prefill_totals[prefill_arg_idx]
-        mlir_ty = mlir_type_names[dtype]
-        offset_map = {}
-        old_off = 0
-        for param in dtype_params:
-            key = (param.data_ptr(), param.numel())
-            if key not in prefill_param_map:
-                raise RuntimeError(
-                    f"Decode param ({dtype}, numel={param.numel()}) not found in Prefill params"
-                )
-            p_arg, p_off = prefill_param_map[key]
-            assert p_arg == prefill_arg_idx
-            offset_map[(old_off, param.numel())] = p_off
-            old_off += param.numel()
-
-        # Track SSA values whose static offset changed so expand_shape/cast match.
-        ssa_remap = {}
-        new_lines = []
-        subview_pat = re.compile(
-            rf"^(\s*)(%\S+)\s*=\s*memref\.subview\s+%arg{dec_arg_idx}\[(\d+)\]\s+\[(\d+)\]\s+\[1\]\s*:\s*memref<{dec_total}x{mlir_ty}>\s+to\s+(.+)$"
-        )
-        expand_pat = re.compile(
-            rf"^(\s*)(%\S+)\s*=\s*memref\.expand_shape\s+(%\S+)\s+(\[.+?\]\s+output_shape\s+\[.+?\])\s*:\s*(memref<.+?>)\s+into\s+memref<([\dx]+)x{mlir_ty}(?:,\s*strided<\[[^\]]+\],\s*offset:\s*\d+>)?>\s*$"
-        )
-        cast_pat = re.compile(
-            r"^(\s*)(%\S+)\s*=\s*memref\.cast\s+(%\S+)\s*:\s*(memref<.+?>)\s+to\s+(.+)$"
-        )
-
-        for line in dec_lines:
-            if f"%arg{dec_arg_idx}: memref<{dec_total}x{mlir_ty}>" in line:
-                line = line.replace(
-                    f"%arg{dec_arg_idx}: memref<{dec_total}x{mlir_ty}>",
-                    f"%arg{dec_arg_idx}: memref<{prefill_total}x{mlir_ty}>",
-                )
-                new_lines.append(line)
-                continue
-            m = subview_pat.match(line)
-            if m:
-                indent, res, o_str, s_str, _ = m.groups()
-                o_val, s_val = int(o_str), int(s_str)
-                if (o_val, s_val) not in offset_map:
-                    raise RuntimeError(
-                        f"Unmapped decode subview offset={o_val} size={s_val} on %arg{dec_arg_idx}"
-                    )
-                new_o = offset_map[(o_val, s_val)]
-                new_ty = _strided_type(str(s_val), mlir_ty, new_o)
-                ssa_remap[res] = (new_o, new_ty)
-                new_lines.append(
-                    f"{indent}{res} = memref.subview %arg{dec_arg_idx}[{new_o}] [{s_val}] [1] "
-                    f": memref<{prefill_total}x{mlir_ty}> to {new_ty}"
-                )
-                continue
-            m = expand_pat.match(line)
-            if m and m.group(3) in ssa_remap:
-                indent, res, src_ssa, middle, _, out_dims = m.groups()
-                new_o, src_ty = ssa_remap[src_ssa]
-                out_ty = _strided_type(out_dims, mlir_ty, new_o)
-                ssa_remap[res] = (new_o, out_ty)
-                new_lines.append(
-                    f"{indent}{res} = memref.expand_shape {src_ssa} {middle} "
-                    f": {src_ty} into {out_ty}"
-                )
-                continue
-            m = cast_pat.match(line)
-            if m and m.group(3) in ssa_remap:
-                indent, res, src_ssa, _, dst_ty = m.groups()
-                _, src_ty = ssa_remap[src_ssa]
-                new_lines.append(
-                    f"{indent}{res} = memref.cast {src_ssa} : {src_ty} to {dst_ty}"
-                )
-                continue
-            new_lines.append(line)
-        dec_lines = new_lines
-
-    dec_forward_ir = "\n".join(dec_lines) + "\n"
-
-    with open(os.path.join(output_dir, "decode_subgraph0.mlir"), "w") as f:
-        f.write(dec_subgraph_ir)
+    with open(os.path.join(output_dir, "decode_subgraph.mlir"), "w") as f:
+        print(dec_driver.subgraphs[0]._imported_module, file=f)
     with open(os.path.join(output_dir, "decode_forward.mlir"), "w") as f:
-        f.write(dec_forward_ir)
-    print(
-        "[PaddleOCR-Import] Written decode_subgraph0.mlir and decode_forward.mlir "
-        "(sharing Prefill arg0.data/arg1.data)."
-    )
+        print(dec_driver.construct_main_graph(True), file=f)
 
 print(f"[PaddleOCR-Import] Done! {n_param_elems:,} total elements.")

@@ -19,7 +19,7 @@ file(READ "${BUDDY_PADDLEOCR_SPEC}" _paddleocr_spec_json)
 string(JSON _paddleocr_f32_aux_size ERROR_VARIABLE _paddleocr_json_error
   GET "${_paddleocr_spec_json}" params_f32_size)
 if(NOT _paddleocr_json_error AND _paddleocr_f32_aux_size GREATER 0)
-  set(_paddleocr_extra_weights arg1.data)
+  set(_paddleocr_payloads arg1.data)
 endif()
 
 set(_paddleocr_ime OFF)
@@ -35,7 +35,23 @@ else()
   endif()
 endif()
 
-set(_paddleocr_ime_marker "${CMAKE_CURRENT_BINARY_DIR}/.paddleocr_ime_enabled")
+string(JSON _paddleocr_kv ERROR_VARIABLE _kv_err GET "${_paddleocr_spec_json}" kv_cache)
+if(NOT _kv_err AND _paddleocr_kv)
+  foreach(_field precision last_token_only max_seq_len max_cache_len max_new_tokens sample_image)
+    string(JSON _${_field} GET "${_paddleocr_spec_json}" "${_field}")
+  endforeach()
+  if(NOT _precision STREQUAL "f16" OR NOT _last_token_only OR NOT _sample_image
+     OR NOT _paddleocr_f32_aux_size GREATER 0 OR NOT _max_cache_len GREATER _max_seq_len
+     OR NOT _max_new_tokens GREATER 0)
+    message(FATAL_ERROR "PaddleOCR KV requires FP16, auxiliary weights, fixed image inputs, last-token logits and a positive decode budget")
+  endif()
+  set(_paddleocr_stages prefill decode)
+endif()
+string(JSON _paddleocr_sample ERROR_VARIABLE _sample_err GET "${_paddleocr_spec_json}" sample_image)
+if(NOT _sample_err AND _paddleocr_sample)
+  list(APPEND _paddleocr_payloads input_ids.i64 attention_mask.i64 position_ids.i64)
+endif()
+
 if(_paddleocr_ime)
   if(NOT IS_RVV_CROSSCOMPILE AND NOT HAVE_LOCAL_RVV)
     message(FATAL_ERROR
@@ -51,9 +67,9 @@ if(_paddleocr_ime)
     message(FATAL_ERROR
       "BUDDY_PADDLEOCR_K3_IME requires a spec with precision=f16")
   endif()
-  file(WRITE "${_paddleocr_ime_marker}" "ON\n")
-else()
-  file(REMOVE "${_paddleocr_ime_marker}")
+  if(NOT BUDDY_RISCV_ENABLE_ZFH_ZVFH)
+    message(FATAL_ERROR "PaddleOCR K3 requires BUDDY_RISCV_ENABLE_ZFH_ZVFH=ON")
+  endif()
 endif()
 
 string(JSON _paddleocr_num_threads ERROR_VARIABLE _paddleocr_threads_err
@@ -76,7 +92,9 @@ buddy_add_model(
   LOWER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/codegen/lower_to_obj.sh"
   MANIFEST_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/codegen/gen_paddleocr_manifest.py"
   MODEL_SO_NAME paddleocr_model.so
-  EXTRA_WEIGHT_FILES ${_paddleocr_extra_weights}
+  SINGLE_FORWARD_STAGES ${_paddleocr_stages}
+  LOWER_ENV "BUDDY_PADDLEOCR_IME=${_paddleocr_ime}"
+  IMPORT_PAYLOADS ${_paddleocr_payloads}
   ASSET_FILES
     "${BUDDY_PADDLEOCR_MODEL_PATH}/tokenizer.json"
 )
