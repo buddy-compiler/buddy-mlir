@@ -45,3 +45,9 @@ _add_test_executable(buddy-serving-generation-test
 target_include_directories(buddy-serving-generation-test PRIVATE
   ${BUDDY_SOURCE_DIR}/runtime/llm
 )
+
+_add_test_executable(buddy-kv-cache-manager-test
+  KVCacheManagerTest.cpp
+  LINK_LIBS
+    buddy_runtime_core
+)
