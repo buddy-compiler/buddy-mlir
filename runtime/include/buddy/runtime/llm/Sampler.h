@@ -1,5 +1,4 @@
-//===- Sampler.h
-//-----------------------------------------------------------===//
+//===- Sampler.h ----------------------------------------------------------===//
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,8 +16,10 @@
 //
 // Token sampler for LLM inference.
 //
-// Supports greedy (argmax), temperature scaling, top-K, top-P (nucleus),
-// min-P filtering, and repetition penalty.
+// Supports greedy (argmax), temperature scaling, top-K (O(V) partial
+// selection via std::nth_element), top-P (nucleus), min-P pre-pruning,
+// repetition penalty, RISC-V RVV 1.0 acceleration, and optional logit-mask
+// constrained decoding (e.g., RFC 8259 JSON grammar via JsonGrammar.h).
 //
 //===----------------------------------------------------------------------===//
 
@@ -33,6 +34,10 @@
 #include <numeric>
 #include <random>
 #include <vector>
+
+#if defined(__riscv_vector)
+#include <riscv_vector.h>
+#endif
 
 namespace buddy {
 
@@ -96,7 +101,56 @@ public:
     // Step 2: Temperature scaling.
     applyTemperature(work);
 
-    // Step 3-5: Filtering (top-K, top-P, min-P) + softmax + sampling.
+    // Step 3-5: Filtering (min-P, top-K, top-P) + softmax + sampling.
+    return filteredSample(work);
+  }
+
+  /// Constrained decoding overload: masks disallowed tokens (where
+  /// `allowedMask[i] == 0`) to -infinity before greedy or filtered sampling.
+  /// If `allowedMask` is empty or masks out every token, falls back to
+  /// unconstrained sampling to avoid NaN probabilities.
+  int sample(const float *logits, size_t vocabSize,
+             const std::vector<int> &recentTokens,
+             const std::vector<uint8_t> &allowedMask) {
+    assert(logits && "logits pointer must not be null");
+    assert(vocabSize > 0 && "vocabSize must be positive");
+
+    if (allowedMask.empty()) {
+      return sample(logits, vocabSize, recentTokens);
+    }
+    assert(allowedMask.size() >= vocabSize &&
+           "allowedMask must cover vocabSize");
+
+    bool anyAllowed = false;
+    for (size_t i = 0; i < vocabSize; ++i) {
+      if (allowedMask[i]) {
+        anyAllowed = true;
+        break;
+      }
+    }
+    if (!anyAllowed) {
+      return sample(logits, vocabSize, recentTokens);
+    }
+
+    std::vector<float> work(logits, logits + vocabSize);
+    const bool applyPenalty =
+        config_.repeatPenalty != 1.0f && !recentTokens.empty();
+    if (applyPenalty) {
+      applyRepeatPenalty(work, recentTokens);
+    }
+
+    const float negInf = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < vocabSize; ++i) {
+      if (!allowedMask[i]) {
+        work[i] = negInf;
+      }
+    }
+
+    if (config_.temperature == 0.0f) {
+      return greedySample(work.data(), vocabSize);
+    }
+
+    applyTemperature(work);
     return filteredSample(work);
   }
 
@@ -109,16 +163,40 @@ private:
   /// Index of the largest logit: the first one if several are equal, and 0
   /// if logits[0] is NaN (a NaN never compares greater). This is the index
   /// std::max_element returns.
-  ///
-  /// Greedy decoding runs this over the whole vocabulary (~150K logits) for
-  /// every token. std::max_element is one dependent compare chain; here the
-  /// maximum is kept as kLanes independent running maxima, and its first
-  /// index is searched kLanes logits at a time. Compilers vectorize both
-  /// loops.
   int greedySample(const float *logits, size_t vocabSize) {
-    constexpr size_t kLanes = 64;
     if (vocabSize == 0)
       return 0;
+
+#if defined(__riscv_vector)
+    if (std::isnan(logits[0]))
+      return 0;
+
+    const size_t vlmax = __riscv_vsetvlmax_e32m4();
+    vfloat32m4_t vmax = __riscv_vfmv_v_f_f32m4(logits[0], vlmax);
+    size_t i = 0;
+    while (i < vocabSize) {
+      const size_t vl = __riscv_vsetvl_e32m4(vocabSize - i);
+      vfloat32m4_t v = __riscv_vle32_v_f32m4(logits + i, vl);
+      vmax = __riscv_vfmax_vv_f32m4_tu(vmax, vmax, v, vl);
+      i += vl;
+    }
+    vfloat32m1_t vscalar = __riscv_vfmv_s_f_f32m1(logits[0], 1);
+    vscalar = __riscv_vfredmax_vs_f32m4_f32m1(vmax, vscalar, vlmax);
+    const float best = __riscv_vfmv_f_s_f32m1_f32(vscalar);
+
+    i = 0;
+    while (i < vocabSize) {
+      const size_t vl = __riscv_vsetvl_e32m4(vocabSize - i);
+      vfloat32m4_t v = __riscv_vle32_v_f32m4(logits + i, vl);
+      vbool8_t eq = __riscv_vmfeq_vf_f32m4_b8(v, best, vl);
+      const long first = __riscv_vfirst_m_b8(eq, vl);
+      if (first >= 0)
+        return static_cast<int>(i + static_cast<size_t>(first));
+      i += vl;
+    }
+    return 0;
+#else
+    constexpr size_t kLanes = 64;
 
     // The maximum.
     float lane[kLanes];
@@ -140,22 +218,26 @@ private:
       for (size_t j = 0; j < kLanes; ++j)
         found |= logits[i + j] == best;
       if (found)
-        break;
+        for (size_t j = 0; j < kLanes; ++j)
+          if (logits[i + j] == best)
+            return static_cast<int>(i + j);
     }
     for (; i < vocabSize; ++i)
       if (logits[i] == best)
         return static_cast<int>(i);
-    // logits[0] is NaN: so is best, and no logit compares equal to it.
     return 0;
+#endif
   }
 
+  /// Apply repetition penalty to tokens in the recent window.
+  /// Positive logits are divided by penalty; negative logits are multiplied.
   void applyRepeatPenalty(std::vector<float> &logits,
                           const std::vector<int> &recentTokens) {
-    int windowStart =
-        static_cast<int>(recentTokens.size()) - config_.repeatLastN;
-    if (windowStart < 0)
-      windowStart = 0;
-
+    size_t windowStart = 0;
+    if (config_.repeatLastN > 0 &&
+        recentTokens.size() > static_cast<size_t>(config_.repeatLastN)) {
+      windowStart = recentTokens.size() - config_.repeatLastN;
+    }
     for (size_t i = windowStart; i < recentTokens.size(); ++i) {
       int tokenId = recentTokens[i];
       if (tokenId < 0 || tokenId >= static_cast<int>(logits.size()))
@@ -169,48 +251,104 @@ private:
   }
 
   void applyTemperature(std::vector<float> &logits) {
-    float invTemp = 1.0f / config_.temperature;
+    const float invTemp = 1.0f / config_.temperature;
+#if defined(__riscv_vector)
+    float *data = logits.data();
+    const size_t n = logits.size();
+    size_t i = 0;
+    while (i < n) {
+      const size_t vl = __riscv_vsetvl_e32m4(n - i);
+      vfloat32m4_t v = __riscv_vle32_v_f32m4(data + i, vl);
+      v = __riscv_vfmul_vf_f32m4(v, invTemp, vl);
+      __riscv_vse32_v_f32m4(data + i, v, vl);
+      i += vl;
+    }
+#else
     for (float &val : logits) {
       val *= invTemp;
     }
+#endif
   }
 
-  /// Combined top-K, top-P, min-P filtering followed by softmax and sampling.
+  /// Combined min-P, top-K (O(V) partial selection), and top-P filtering
+  /// followed by softmax and weighted sampling.
   int filteredSample(std::vector<float> &logits) {
-    size_t vocabSize = logits.size();
+    const size_t vocabSize = logits.size();
+    const int bestIdx = greedySample(logits.data(), vocabSize);
+    const float maxLogit = logits[bestIdx];
 
-    // Build index-value pairs for sorting.
-    std::vector<std::pair<int, float>> candidates(vocabSize);
-    for (size_t i = 0; i < vocabSize; ++i) {
-      candidates[i] = {static_cast<int>(i), logits[i]};
+    // Pre-prune candidates in O(V) before sorting:
+    //  - Exclude -inf masked tokens whenever maxLogit is finite (exact, since
+    //    exp(-inf - maxLogit) == 0).
+    //  - When minP in (0, 1), exp(l - maxLogit) >= minP iff
+    //    l >= maxLogit + log(minP). This drops >99% of a 150K vocabulary
+    //    before sorting while preserving the exact candidate set.
+    const bool finiteMax = std::isfinite(maxLogit);
+    const bool useMinPThreshold =
+        finiteMax && config_.minP > 0.0f && config_.minP < 1.0f;
+    const float minLogitThreshold =
+        useMinPThreshold ? (maxLogit + std::log(config_.minP))
+                         : -std::numeric_limits<float>::infinity();
+
+    std::vector<std::pair<int, float>> candidates;
+    if (useMinPThreshold) {
+      candidates.reserve(std::min<size_t>(vocabSize, 1024));
+      for (size_t i = 0; i < vocabSize; ++i) {
+        if (logits[i] >= minLogitThreshold) {
+          candidates.push_back({static_cast<int>(i), logits[i]});
+        }
+      }
+    } else if (finiteMax) {
+      candidates.reserve(vocabSize);
+      const float negInf = -std::numeric_limits<float>::infinity();
+      for (size_t i = 0; i < vocabSize; ++i) {
+        if (logits[i] > negInf) {
+          candidates.push_back({static_cast<int>(i), logits[i]});
+        }
+      }
     }
 
-    // Sort descending by logit value.
-    std::sort(candidates.begin(), candidates.end(),
-              [](const auto &a, const auto &b) { return a.second > b.second; });
+    if (candidates.empty()) {
+      candidates.resize(vocabSize);
+      for (size_t i = 0; i < vocabSize; ++i) {
+        candidates[i] = {static_cast<int>(i), logits[i]};
+      }
+    }
 
-    // Top-K: keep only the top K candidates.
+    auto descOrder = [](const std::pair<int, float> &a,
+                        const std::pair<int, float> &b) {
+      if (a.second != b.second)
+        return a.second > b.second;
+      return a.first < b.first;
+    };
+
+    // Top-K: O(N) partial partition via std::nth_element, then sort only the
+    // surviving K candidates in O(K log K) instead of sorting the full vocab.
     size_t limit = candidates.size();
     if (config_.topK > 0 && static_cast<size_t>(config_.topK) < limit) {
       limit = static_cast<size_t>(config_.topK);
+      std::nth_element(candidates.begin(), candidates.begin() + limit,
+                       candidates.end(), descOrder);
+      candidates.resize(limit);
     }
+    std::sort(candidates.begin(), candidates.end(), descOrder);
 
     // Softmax over the kept candidates for probability computation.
-    // Subtract max for numerical stability (max is candidates[0] after sort).
-    float maxLogit = candidates[0].second;
+    const float topLogit = candidates[0].second;
     std::vector<float> probs(limit);
     float sumExp = 0.0f;
     for (size_t i = 0; i < limit; ++i) {
-      probs[i] = std::exp(candidates[i].second - maxLogit);
+      probs[i] = std::exp(candidates[i].second - topLogit);
       sumExp += probs[i];
     }
     for (size_t i = 0; i < limit; ++i) {
       probs[i] /= sumExp;
     }
 
-    // Min-P: discard tokens with prob < minP * max_prob.
+    // Min-P guard (handles edge cases like minP >= 1.0f or rounding at the
+    // boundary).
     if (config_.minP > 0.0f) {
-      float threshold = config_.minP * probs[0]; // probs[0] is the max
+      const float threshold = config_.minP * probs[0];
       size_t newLimit = limit;
       for (size_t i = 0; i < limit; ++i) {
         if (probs[i] < threshold) {
