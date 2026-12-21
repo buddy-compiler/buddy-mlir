@@ -20,6 +20,8 @@ set(LinkedLibs
   BuddyXTAMETransforms
   BuddyAME
   BuddyAMETransforms
+  BuddyBDLAME
+  BuddyBDLAMETransforms
   BuddyXSAIAME
   BuddyXSAIAMETransforms
   BuddyRHAL

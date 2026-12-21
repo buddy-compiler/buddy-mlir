@@ -38,6 +38,8 @@
 #include "AME/AMEDialect.h"
 #include "AME/AMEOps.h"
 #include "AME/Transform.h"
+#include "BDLAME/BDLAMEDialect.h"
+#include "BDLAME/Transform.h"
 #include "BOSCAME/BOSCAMEDialect.h"
 #include "BOSCAME/BOSCAMEOps.h"
 #include "BOSCAME/Transform.h"
@@ -205,6 +207,7 @@ int main(int argc, char **argv) {
   mlir::buddy::registerLowerLinalgToIMEPass();
   mlir::buddy::registerLowerIMEPass();
   mlir::buddy::registerLowerAMEPass();
+  mlir::buddy::registerLowerBDLAMEPass();
   mlir::buddy::registerLowerXSAIAMEPass();
   mlir::buddy::registerLinalgToXSAIAMEPass();
   mlir::buddy::registerLinalgTensorMatmulPadTilePass();
@@ -285,6 +288,7 @@ int main(int argc, char **argv) {
                   buddy::boscame::BOSCAMEDialect,
                   buddy::xtame::XTAMEDialect,
                   buddy::ame::AMEDialect,
+                  buddy::bdlame::BDLAMEDialect,
                   buddy::tile::TileDialect,
                   buddy::trace::BuddyTraceDialect,
                   buddy::rvuk::RVUKDialect,
