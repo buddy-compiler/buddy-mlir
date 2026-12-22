@@ -89,9 +89,10 @@ buddy_add_model(
   MODEL_KIND single_forward
   SPEC "${BUDDY_PADDLEOCR_SPEC}"
   NUM_THREADS "${_paddleocr_num_threads}"
-  RUNNER_SRC PaddleocrRunner.cpp
-  RUNNER_PLUGIN_SRC PaddleocrRunnerPlugin.cpp
-  RUNNER_HDR include/buddy/runtime/models/PaddleocrRunner.h
+  RUNNER_SRC PaddleOCRRunner.cpp
+  EXTRA_SRCS PaddleOCRRuntime.cpp
+  RUNNER_PLUGIN_SRC PaddleOCRRunnerPlugin.cpp
+  RUNNER_HDR include/buddy/runtime/models/PaddleOCRRunner.h
   LOCAL_MODEL "${BUDDY_PADDLEOCR_MODEL_PATH}"
   LOCAL_MODEL_ENV PADDLEOCR_MODEL_PATH
   IMPORT_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/codegen/import_paddleocr.py"
@@ -99,9 +100,9 @@ buddy_add_model(
   MANIFEST_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/codegen/gen_paddleocr_manifest.py"
   MODEL_SO_NAME paddleocr_model.so
   SINGLE_FORWARD_STAGES ${_paddleocr_stages}
-  LOWER_ENV "BUDDY_PADDLEOCR_IME=${_paddleocr_ime}" "BUDDY_MODEL_SPEC=${BUDDY_PADDLEOCR_SPEC}"
+  LOWER_ENV "BUDDY_PADDLEOCR_IME=${_paddleocr_ime}"
   IMPORT_ABI "${_paddleocr_abi}"
-  IMPORT_DEPS "${CMAKE_CURRENT_SOURCE_DIR}/codegen/kv_abi.py" ${_paddleocr_inputs}
+  IMPORT_DEPS "${CMAKE_CURRENT_SOURCE_DIR}/codegen/gen_paddleocr_manifest.py" ${_paddleocr_inputs}
   IMPORT_PAYLOADS ${_paddleocr_payloads}
   ASSET_FILES
     "${BUDDY_PADDLEOCR_MODEL_PATH}/tokenizer.json"

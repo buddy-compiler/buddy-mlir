@@ -1,4 +1,4 @@
-//===- PaddleocrRunner.cpp - PaddleOCR-VL single-shot OCR runner ----------===//
+//===- PaddleOCRRuntime.cpp - PaddleOCR-VL inference ----------------------===//
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,19 +13,20 @@
 // limitations under the License.
 //
 //===----------------------------------------------------------------------===//
+
 // The FP16 KV package contains fixed prompt and position tensors. Pixel
 // values are generated from the caller's image at runtime. The F32 variant
 // retains the fixed-shape synthetic single-forward smoke test.
 
-#include "buddy/runtime/models/PaddleocrRunner.h"
+#include "PaddleOCRRuntime.h"
 #include "buddy/runtime/core/ModelManifest.h"
 
-#include "PaddleocrKv.h"
+#include "PaddleOCRKvCacheABI.h"
 #include "buddy/Core/Container.h"
 #include "llvm/Support/JSON.h"
 
 #define STB_IMAGE_IMPLEMENTATION
-#include "PaddleocrImagePreprocess.h"
+#include "ImagePreprocess.h"
 
 #include <algorithm>
 #include <chrono>
@@ -54,7 +55,6 @@ namespace {
 // Defaults from models/paddleocr/specs/f32.json (overridden by manifest attrs).
 constexpr size_t kDefaultParamsSize = 905601730;
 constexpr size_t kDefaultMaxSeqLen = 982;
-constexpr size_t kDefaultHiddenSize = 1024;
 constexpr size_t kDefaultVocabSize = 103424;
 constexpr size_t kDefaultNumImagePatches = 3888;
 constexpr size_t kDefaultPatchSize = 14;
@@ -75,31 +75,7 @@ using ForwardF16Fn = void (*)(MemRef<_Float16, 3> *, MemRef<_Float16, 1> *,
                               MemRef<_Float16, 4> *, MemRef<int64_t, 2> *,
                               MemRef<int64_t, 3> *);
 
-template <typename Scalar> struct KvForwardResult {
-  MemRef<Scalar, 3> logits;
-  MemRef<Scalar, 4> k;
-  MemRef<Scalar, 4> v;
-
-  void validate(size_t vocab, size_t layers, size_t heads, size_t tokens,
-                size_t dim) {
-    paddleocr::requireDense(logits, {1, 1, vocab});
-    paddleocr::requireDense(k, {layers, heads, tokens, dim});
-    paddleocr::requireDense(v, {layers, heads, tokens, dim});
-  }
-};
-
-using PrefillKvF16Fn = void (*)(KvForwardResult<_Float16> *,
-                                MemRef<_Float16, 1> *, MemRef<float, 1> *,
-                                MemRef<int64_t, 2> *, MemRef<_Float16, 4> *,
-                                MemRef<int64_t, 2> *, MemRef<int64_t, 3> *);
-
-using DecodeKvF16Fn = void (*)(KvForwardResult<_Float16> *,
-                               MemRef<_Float16, 1> *, MemRef<float, 1> *,
-                               MemRef<int64_t, 2> *, MemRef<int64_t, 3> *,
-                               MemRef<_Float16, 4> *, MemRef<_Float16, 4> *,
-                               MemRef<_Float16, 4> *);
-
-class PaddleocrTokenizer {
+class PaddleOCRTokenizer {
 public:
   bool load(const std::string &path) {
     if (path.empty())
@@ -189,39 +165,6 @@ private:
   std::unordered_set<int64_t> specialIds_;
 };
 
-std::string escapeJson(const std::string &s) {
-  std::string out;
-  out.reserve(s.size() + 8);
-  for (unsigned char c : s) {
-    switch (c) {
-    case '"':
-      out += "\\\"";
-      break;
-    case '\\':
-      out += "\\\\";
-      break;
-    case '\n':
-      out += "\\n";
-      break;
-    case '\r':
-      out += "\\r";
-      break;
-    case '\t':
-      out += "\\t";
-      break;
-    default:
-      if (c < 0x20) {
-        char buf[8];
-        std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
-        out += buf;
-      } else {
-        out.push_back(static_cast<char>(c));
-      }
-    }
-  }
-  return out;
-}
-
 void printLog(const std::string &msg, bool suppress) {
   if (!suppress)
     std::cerr << "\033[34;1m[Log] \033[0m" << msg << "\n";
@@ -247,12 +190,12 @@ std::string findConstantPath(const ModelManifest &manifest,
 void readExact(const std::filesystem::path &path, void *data, size_t bytes) {
   std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file || static_cast<size_t>(file.tellg()) != bytes)
-    throw std::runtime_error("PaddleocrRunner: invalid input tensor: " +
+    throw std::runtime_error("PaddleOCRRunner: invalid input tensor: " +
                              path.string());
   file.seekg(0);
   file.read(static_cast<char *>(data), bytes);
   if (!file)
-    throw std::runtime_error("PaddleocrRunner: short input tensor: " +
+    throw std::runtime_error("PaddleOCRRunner: short input tensor: " +
                              path.string());
 }
 
@@ -299,7 +242,7 @@ void loadImage(const std::string &path, const FixedInputs &fixed,
   } else {
     if (!gridH || !gridW ||
         gridH * gridW * 3 * patchSize * patchSize != pixelValues.getSize())
-      throw std::runtime_error("PaddleocrRunner: inconsistent image grid");
+      throw std::runtime_error("PaddleOCRRunner: inconsistent image grid");
     std::vector<float> pixels;
     paddleocr_image::preprocessImage(imagePath.string(), gridH, gridW,
                                      patchSize, pixels);
@@ -308,19 +251,49 @@ void loadImage(const std::string &path, const FixedInputs &fixed,
   }
 }
 
+struct Model {
+  std::string soPath;
+  std::string weightsPath;
+  std::string f32WeightsPath;
+  size_t paramsSize = kDefaultParamsSize;
+  size_t paramsF32Size = 0;
+  size_t maxSeqLen = kDefaultMaxSeqLen;
+  size_t logitsSeqLen = maxSeqLen;
+  size_t vocabSize = kDefaultVocabSize;
+  size_t numImagePatches = kDefaultNumImagePatches;
+  size_t numImageTokens = kNumImageTokens;
+  size_t patchSize = kDefaultPatchSize;
+  size_t gridH = 54, gridW = 72;
+  std::string precision = "f32";
+  std::string fixedPrompt;
+  std::string vocabPath;
+  bool kvCache = false;
+  FixedInputs fixed;
+  size_t maxCacheLen = 0;
+  size_t maxNewTokens = 0;
+  int64_t eosTokenId = 2;
+  size_t numLayers = 0;
+  size_t numKvHeads = 0;
+  size_t headDim = 0;
+
+  template <typename Scalar>
+  std::vector<float> executeForward(void *symbol, const RunConfig &cfg,
+                                    const std::string &prompt,
+                                    double &forwardSeconds) const;
+  PaddleOCRResult generate(void *prefillSym, void *decodeSym,
+                           const RunConfig &cfg) const;
+  PaddleOCRResult run(const RunConfig &cfg);
+};
+
 template <typename Scalar>
-std::vector<float>
-executeForward(void *symbol, const std::string &weightsPath,
-               const std::string &f32WeightsPath, size_t paramsF32Size,
-               const RunConfig &cfg, const FixedInputs &fixed,
-               const std::string &prompt, size_t paramsSize, size_t maxSeqLen,
-               size_t logitsSeqLen, size_t vocabSize, size_t numImagePatches,
-               size_t numImageTokens, size_t patchSize, size_t gridH,
-               size_t gridW, double &forwardSeconds, bool suppress) {
+std::vector<float> Model::executeForward(void *symbol, const RunConfig &cfg,
+                                         const std::string &prompt,
+                                         double &forwardSeconds) const {
+  const bool suppress = cfg.suppressStats;
   namespace fs = std::filesystem;
   const size_t weightBytes = paramsSize * sizeof(Scalar);
   if (fs::file_size(weightsPath) != weightBytes)
-    throw std::runtime_error("PaddleocrRunner: weight file size does not "
+    throw std::runtime_error("PaddleOCRRunner: weight file size does not "
                              "match manifest precision");
   printLog("Loading weights", suppress);
   MemRef<Scalar, 1> params({paramsSize});
@@ -346,7 +319,7 @@ executeForward(void *symbol, const std::string &weightsPath,
   if constexpr (std::is_same_v<Scalar, _Float16>) {
     if (paramsF32Size == 0 || f32WeightsPath.empty())
       throw std::runtime_error(
-          "PaddleocrRunner: missing FP32 auxiliary weights");
+          "PaddleOCRRunner: missing FP32 auxiliary weights");
     MemRef<float, 1> f32Params({paramsF32Size});
     readExact(f32WeightsPath, f32Params.getData(),
               paramsF32Size * sizeof(float));
@@ -376,29 +349,16 @@ executeForward(void *symbol, const std::string &weightsPath,
   return result;
 }
 
-struct KvGenerationOutput {
-  std::vector<float> firstLogits;
-  std::vector<int64_t> generatedTokens;
-  double imageSeconds = 0.0;
-  double prefillSeconds = 0.0;
-  double decodeSeconds = 0.0;
-};
-
-KvGenerationOutput executeKvGenerationF16(
-    void *prefillSym, void *decodeSym, const std::string &weightsPath,
-    const std::string &f32WeightsPath, size_t paramsF32Size,
-    const RunConfig &cfg, const FixedInputs &fixed, size_t paramsSize,
-    size_t maxSeqLen, size_t vocabSize, size_t numImagePatches,
-    size_t patchSize, size_t gridH, size_t gridW, size_t numLayers,
-    size_t numKvHeads, size_t headDim, size_t maxCacheLen, size_t maxNewTokens,
-    int64_t eosTokenId, bool suppress) {
+PaddleOCRResult Model::generate(void *prefillSym, void *decodeSym,
+                                const RunConfig &cfg) const {
+  const bool suppress = cfg.suppressStats;
   namespace fs = std::filesystem;
   const size_t weightBytes = paramsSize * sizeof(_Float16);
   if (fs::file_size(weightsPath) != weightBytes)
-    throw std::runtime_error("PaddleocrRunner: weight file size does not "
+    throw std::runtime_error("PaddleOCRRunner: weight file size does not "
                              "match manifest precision");
   if (paramsF32Size == 0 || f32WeightsPath.empty())
-    throw std::runtime_error("PaddleocrRunner: missing FP32 auxiliary weights");
+    throw std::runtime_error("PaddleOCRRunner: missing FP32 auxiliary weights");
 
   printLog("Loading weights", suppress);
   MemRef<_Float16, 1> params({paramsSize});
@@ -415,19 +375,19 @@ KvGenerationOutput executeKvGenerationF16(
   const auto start = std::chrono::steady_clock::now();
   loadImage(cfg.imagePath, fixed, maxSeqLen, gridH, gridW, patchSize, inputIds,
             pixelValues, attentionMask, positionIds);
-  KvGenerationOutput out;
+  PaddleOCRResult out;
   out.imageSeconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
           .count();
-  KvForwardResult<_Float16> prefillRes{
+  paddleocr::KvForwardResult prefillRes{
       MemRef<_Float16, 3>({1, 1, vocabSize}, /*needMalloc=*/false, 0),
       MemRef<_Float16, 4>({numLayers, numKvHeads, maxSeqLen, headDim},
                           /*needMalloc=*/false, 0),
       MemRef<_Float16, 4>({numLayers, numKvHeads, maxSeqLen, headDim},
                           /*needMalloc=*/false, 0)};
 
-  auto prefillFn = reinterpret_cast<PrefillKvF16Fn>(prefillSym);
-  auto decodeFn = reinterpret_cast<DecodeKvF16Fn>(decodeSym);
+  auto prefillFn = reinterpret_cast<paddleocr::PrefillKvF16Fn>(prefillSym);
+  auto decodeFn = reinterpret_cast<paddleocr::DecodeKvF16Fn>(decodeSym);
 
   printLog("Calling _mlir_ciface_forward (Prefill + KV cache)", suppress);
   const auto t0 = std::chrono::steady_clock::now();
@@ -494,7 +454,7 @@ KvGenerationOutput executeKvGenerationF16(
     decPosIds.getData()[1] = nextPos;
     decPosIds.getData()[2] = nextPos;
 
-    KvForwardResult<_Float16> decRes{
+    paddleocr::KvForwardResult decRes{
         MemRef<_Float16, 3>({1, 1, vocabSize}, /*needMalloc=*/false, 0),
         MemRef<_Float16, 4>({numLayers, numKvHeads, 1, headDim},
                             /*needMalloc=*/false, 0),
@@ -541,36 +501,9 @@ KvGenerationOutput executeKvGenerationF16(
   return out;
 }
 
-} // namespace
-
-void PaddleocrRunner::run(const RunConfig &cfg) {
+PaddleOCRResult Model::run(const RunConfig &cfg) {
   namespace fs = std::filesystem;
   const bool suppress = cfg.suppressStats;
-
-  std::string soPath;
-  std::string weightsPath;
-  std::string f32WeightsPath;
-  size_t paramsSize = kDefaultParamsSize;
-  size_t paramsF32Size = 0;
-  size_t maxSeqLen = kDefaultMaxSeqLen;
-  size_t logitsSeqLen = maxSeqLen;
-  size_t hiddenSize = kDefaultHiddenSize;
-  size_t vocabSize = kDefaultVocabSize;
-  size_t numImagePatches = kDefaultNumImagePatches;
-  size_t numImageTokens = kNumImageTokens;
-  size_t patchSize = kDefaultPatchSize;
-  size_t gridH = 54, gridW = 72;
-  std::string precision = "f32";
-  std::string fixedPrompt;
-  std::string vocabPath;
-  bool kvCache = false;
-  FixedInputs fixed;
-  size_t maxCacheLen = 0;
-  size_t maxNewTokens = 0;
-  int64_t eosTokenId = 2;
-  size_t numLayers = 0;
-  size_t numKvHeads = 0;
-  size_t headDim = 0;
 
   if (!cfg.raxPath.empty()) {
     ModelManifest manifest = ModelManifest::loadFromRax(cfg.raxPath);
@@ -583,13 +516,12 @@ void PaddleocrRunner::run(const RunConfig &cfg) {
     if (weightsPath.empty() && !manifest.weightPaths.empty())
       weightsPath = manifest.weightPaths.front();
     if (weightsPath.empty())
-      throw std::runtime_error("PaddleocrRunner: manifest has no weight file");
+      throw std::runtime_error("PaddleOCRRunner: manifest has no weight file");
     paramsSize = parseSizeAttr(manifest, "params_size", paramsSize);
     paramsF32Size = parseSizeAttr(manifest, "params_f32_size", 0);
     f32WeightsPath = findConstantPath(manifest, "params_f32");
     maxSeqLen = parseSizeAttr(manifest, "max_seq_len", maxSeqLen);
     logitsSeqLen = parseSizeAttr(manifest, "logits_seq_len", maxSeqLen);
-    hiddenSize = parseSizeAttr(manifest, "hidden_size", hiddenSize);
     vocabSize = parseSizeAttr(manifest, "vocab_size", vocabSize);
     numImagePatches =
         parseSizeAttr(manifest, "num_image_patches", numImagePatches);
@@ -617,7 +549,7 @@ void PaddleocrRunner::run(const RunConfig &cfg) {
   } else {
     if (cfg.modelSoPath.empty() || cfg.weightsPath.empty())
       throw std::runtime_error(
-          "PaddleocrRunner: legacy mode requires --model-so and --weights");
+          "PaddleOCRRunner: legacy mode requires --model-so and --weights");
     soPath = cfg.modelSoPath;
     weightsPath = cfg.weightsPath;
   }
@@ -625,26 +557,26 @@ void PaddleocrRunner::run(const RunConfig &cfg) {
     maxNewTokens =
         std::min(maxNewTokens, static_cast<size_t>(cfg.maxNewTokens));
   if (maxSeqLen <= numImageTokens || logitsSeqLen == 0 || vocabSize < 5)
-    throw std::runtime_error("PaddleocrRunner: invalid sequence dimensions");
-  PaddleocrTokenizer tokenizer;
+    throw std::runtime_error("PaddleOCRRunner: invalid sequence dimensions");
+  PaddleOCRTokenizer tokenizer;
   if (kvCache) {
     if (precision != "f16" || logitsSeqLen != 1 || !maxNewTokens ||
         maxCacheLen <= maxSeqLen || !numLayers || !numKvHeads || !headDim ||
         !gridH || !gridW || gridH * gridW != numImagePatches)
-      throw std::runtime_error("PaddleocrRunner: invalid KV configuration");
+      throw std::runtime_error("PaddleOCRRunner: invalid KV configuration");
     if (cfg.imagePath.empty() || (!fs::is_regular_file(cfg.imagePath) &&
                                   !fs::is_directory(cfg.imagePath)))
       throw std::runtime_error(
-          "PaddleocrRunner: KV inference requires --image");
+          "PaddleOCRRunner: KV inference requires --image");
     if (!tokenizer.load(vocabPath))
-      throw std::runtime_error("PaddleocrRunner: invalid tokenizer");
+      throw std::runtime_error("PaddleOCRRunner: invalid tokenizer");
   }
 
   const std::string prompt =
       !cfg.prompts.empty() ? cfg.prompts.front() : cfg.prompt;
   if (!cfg.imagePath.empty() && !fixedPrompt.empty() && !prompt.empty() &&
       prompt != fixedPrompt)
-    throw std::runtime_error("PaddleocrRunner: this package requires prompt " +
+    throw std::runtime_error("PaddleOCRRunner: this package requires prompt " +
                              fixedPrompt);
   const size_t textSlots =
       (maxSeqLen > numImageTokens) ? (maxSeqLen - numImageTokens) : 0;
@@ -660,7 +592,7 @@ void PaddleocrRunner::run(const RunConfig &cfg) {
   printLog("Loading model shared library", suppress);
   void *handle = dlopen(soPath.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (!handle)
-    throw std::runtime_error("PaddleocrRunner: dlopen failed: " + soPath +
+    throw std::runtime_error("PaddleOCRRunner: dlopen failed: " + soPath +
                              ": " + dlerror());
   auto closeLibrary = [](void *lib) { dlclose(lib); };
   std::unique_ptr<void, decltype(closeLibrary)> library(handle, closeLibrary);
@@ -668,141 +600,41 @@ void PaddleocrRunner::run(const RunConfig &cfg) {
   void *forward = dlsym(handle, "_mlir_ciface_forward");
   if (const char *err = dlerror()) {
     throw std::runtime_error(
-        "PaddleocrRunner: missing _mlir_ciface_forward in " + soPath + ": " +
+        "PaddleOCRRunner: missing _mlir_ciface_forward in " + soPath + ": " +
         std::string(err));
   }
 
-  void *forwardDecode = dlsym(handle, "_mlir_ciface_forward_decode");
-  double forwardSeconds = 0.0;
-  double imageSeconds = 0.0, postprocessSeconds = 0.0;
-  double decodeSeconds = 0.0;
-  std::vector<float> lastLogits;
-  std::vector<int64_t> generatedTokens;
-  std::string decodedText;
-  if (kvCache && !forwardDecode)
-    throw std::runtime_error(
-        "PaddleocrRunner: missing _mlir_ciface_forward_decode");
-
+  PaddleOCRResult out;
   if (kvCache) {
-    KvGenerationOutput kvOut = executeKvGenerationF16(
-        forward, forwardDecode, weightsPath, f32WeightsPath, paramsF32Size, cfg,
-        fixed, paramsSize, maxSeqLen, vocabSize, numImagePatches, patchSize,
-        gridH, gridW, numLayers, numKvHeads, headDim, maxCacheLen, maxNewTokens,
-        eosTokenId, suppress);
-    lastLogits = std::move(kvOut.firstLogits);
-    generatedTokens = std::move(kvOut.generatedTokens);
-    forwardSeconds = kvOut.prefillSeconds;
-    decodeSeconds = kvOut.decodeSeconds;
-    imageSeconds = kvOut.imageSeconds;
+    void *forwardDecode = dlsym(handle, "_mlir_ciface_forward_decode");
+    if (!forwardDecode)
+      throw std::runtime_error(
+          "PaddleOCRRunner: missing _mlir_ciface_forward_decode");
+
+    out = generate(forward, forwardDecode, cfg);
     const auto start = std::chrono::steady_clock::now();
-    decodedText = tokenizer.decode(generatedTokens, eosTokenId);
-    postprocessSeconds =
+    out.decodedText = tokenizer.decode(out.generatedTokens, eosTokenId);
+    out.postprocessSeconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
             .count();
   } else if (precision == "f16") {
-    lastLogits = executeForward<_Float16>(
-        forward, weightsPath, f32WeightsPath, paramsF32Size, cfg, fixed, prompt,
-        paramsSize, maxSeqLen, logitsSeqLen, vocabSize, numImagePatches,
-        numImageTokens, patchSize, gridH, gridW, forwardSeconds, suppress);
+
+    out.firstLogits =
+        executeForward<_Float16>(forward, cfg, prompt, out.prefillSeconds);
   } else if (precision == "f32") {
-    lastLogits = executeForward<float>(
-        forward, weightsPath, f32WeightsPath, paramsF32Size, cfg, fixed, prompt,
-        paramsSize, maxSeqLen, logitsSeqLen, vocabSize, numImagePatches,
-        numImageTokens, patchSize, gridH, gridW, forwardSeconds, suppress);
+    out.firstLogits =
+        executeForward<float>(forward, cfg, prompt, out.prefillSeconds);
   } else {
-    throw std::runtime_error("PaddleocrRunner: unsupported precision " +
+    throw std::runtime_error("PaddleOCRRunner: unsupported precision " +
                              precision);
   }
 
-  if (const char *dumpPath = std::getenv("BUDDY_PADDLEOCR_LOGITS_DUMP")) {
-    std::ofstream dump(dumpPath, std::ios::binary);
-    dump.write(reinterpret_cast<const char *>(lastLogits.data()),
-               vocabSize * sizeof(float));
-    if (!dump)
-      throw std::runtime_error("PaddleocrRunner: failed to dump logits");
-  }
-
-  double sum = 0.0, sumSq = 0.0;
-  float maxV = lastLogits.front();
-  for (size_t v = 0; v < vocabSize; ++v) {
-    sum += lastLogits[v];
-    sumSq += static_cast<double>(lastLogits[v]) * lastLogits[v];
-    maxV = std::max(maxV, lastLogits[v]);
-  }
-  const double mean = sum / static_cast<double>(vocabSize);
-
-  std::vector<std::pair<float, int64_t>> topK;
-  topK.reserve(vocabSize);
-  for (size_t v = 0; v < vocabSize; ++v)
-    topK.emplace_back(lastLogits[v], static_cast<int64_t>(v));
-  std::partial_sort(
-      topK.begin(), topK.begin() + 5, topK.end(),
-      [](const auto &a, const auto &b) { return a.first > b.first; });
-  topK.resize(5);
-
-  if (kvCache) {
-    const double totalSeconds = forwardSeconds + decodeSeconds;
-    const size_t decodeSteps =
-        generatedTokens.size() > 1 ? generatedTokens.size() - 1 : 0;
-    if (!suppress) {
-      std::cerr << "\033[33;1mPaddleOCR-VL OCR Result\033[0m\n";
-      std::cerr << "  prefill time : " << forwardSeconds << "s\n";
-      std::cerr << "  decode time  : " << decodeSeconds << "s (" << decodeSteps
-                << " tokens";
-      if (decodeSeconds > 0.0 && decodeSteps > 0)
-        std::cerr << ", " << (static_cast<double>(decodeSteps) / decodeSeconds)
-                  << " tok/s";
-      std::cerr << ")\n";
-      std::cerr << "  total time   : " << totalSeconds << "s\n";
-      std::cerr << "  text         :\n" << decodedText << "\n";
-    }
-    std::cout << "{\"text\": \"" << escapeJson(decodedText) << "\",\n";
-    std::cout << " \"generated_tokens\": [";
-    for (size_t i = 0; i < generatedTokens.size(); ++i) {
-      if (i)
-        std::cout << ", ";
-      std::cout << generatedTokens[i];
-    }
-    std::cout << "],\n";
-    std::cout << " \"image_time_s\": " << imageSeconds << ",\n";
-    std::cout << " \"postprocess_time_s\": " << postprocessSeconds << ",\n";
-    std::cout << " \"prefill_time_s\": " << forwardSeconds << ",\n";
-    std::cout << " \"decode_time_s\": " << decodeSeconds << ",\n";
-    std::cout << " \"total_time_s\": " << totalSeconds << ",\n";
-    std::cout << " \"logits_shape\": [1, " << logitsSeqLen << ", " << vocabSize
-              << "],\n";
-    std::cout << " \"top5\": [";
-    for (size_t i = 0; i < topK.size(); ++i) {
-      if (i)
-        std::cout << ", ";
-      std::cout << "{\"token\": " << topK[i].second
-                << ", \"logit\": " << topK[i].first << "}";
-    }
-    std::cout << "]}\n";
-  } else {
-    if (!suppress) {
-      std::cerr << "\033[33;1mPaddleOCR-VL Last-Token Logits\033[0m\n";
-      std::cerr << "  logits shape : 1 x " << logitsSeqLen << " x " << vocabSize
-                << "\n";
-      std::cerr << "  time         : " << forwardSeconds << "s\n";
-    }
-    std::cout << "{\"logits_shape\": [1, " << logitsSeqLen << ", " << vocabSize
-              << "],\n";
-    std::cout << " \"last_logits_sum\": " << sum << ",\n";
-    std::cout << " \"last_logits_mean\": " << mean << ",\n";
-    std::cout << " \"last_logits_max\": " << maxV << ",\n";
-    std::cout << " \"last_logits_rms\": " << std::sqrt(sumSq / vocabSize)
-              << ",\n";
-    std::cout << " \"top5\": [";
-    for (size_t i = 0; i < topK.size(); ++i) {
-      if (i)
-        std::cout << ", ";
-      std::cout << "{\"token\": " << topK[i].second
-                << ", \"logit\": " << topK[i].first << "}";
-    }
-    std::cout << "]}\n";
-  }
+  out.logitsSeqLen = logitsSeqLen;
+  return out;
 }
+} // namespace
+
+PaddleOCRResult runPaddleOCR(const RunConfig &cfg) { return Model{}.run(cfg); }
 
 } // namespace runtime
 } // namespace buddy

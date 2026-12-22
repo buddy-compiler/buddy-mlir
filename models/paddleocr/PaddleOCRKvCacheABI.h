@@ -1,4 +1,4 @@
-//===- PaddleocrKv.h -------------------------------------===//
+//===- PaddleOCRKvCacheABI.h -------------------------------------===//
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,8 +14,8 @@
 //
 //===----------------------------------------------------------------------===//
 
-#ifndef BUDDY_MODELS_PADDLEOCR_KV_H
-#define BUDDY_MODELS_PADDLEOCR_KV_H
+#ifndef BUDDY_MODELS_PADDLEOCR_KV_CACHE_ABI_H
+#define BUDDY_MODELS_PADDLEOCR_KV_CACHE_ABI_H
 
 #include "buddy/Core/Container.h"
 #include <array>
@@ -35,12 +35,35 @@ void requireDense(MemRef<T, Rank> &ref, std::array<size_t, Rank> expected) {
         ref.getSizes()[i] != static_cast<intptr_t>(expected[i]) ||
         ref.getStrides()[i] != static_cast<intptr_t>(stride))
       throw std::runtime_error(
-          "PaddleocrRunner: unexpected KV result shape or stride");
+          "PaddleOCRRunner: unexpected KV result shape or stride");
     stride *= expected[i];
   }
   if (!ref.getData())
-    throw std::runtime_error("PaddleocrRunner: null KV result");
+    throw std::runtime_error("PaddleOCRRunner: null KV result");
 }
+
+struct KvForwardResult {
+  MemRef<_Float16, 3> logits;
+  MemRef<_Float16, 4> k;
+  MemRef<_Float16, 4> v;
+
+  void validate(size_t vocab, size_t layers, size_t heads, size_t tokens,
+                size_t dim) {
+    requireDense(logits, {1, 1, vocab});
+    requireDense(k, {layers, heads, tokens, dim});
+    requireDense(v, {layers, heads, tokens, dim});
+  }
+};
+
+using PrefillKvF16Fn = void (*)(KvForwardResult *, MemRef<_Float16, 1> *,
+                                MemRef<float, 1> *, MemRef<int64_t, 2> *,
+                                MemRef<_Float16, 4> *, MemRef<int64_t, 2> *,
+                                MemRef<int64_t, 3> *);
+
+using DecodeKvF16Fn = void (*)(KvForwardResult *, MemRef<_Float16, 1> *,
+                               MemRef<float, 1> *, MemRef<int64_t, 2> *,
+                               MemRef<int64_t, 3> *, MemRef<_Float16, 4> *,
+                               MemRef<_Float16, 4> *, MemRef<_Float16, 4> *);
 
 } // namespace buddy::runtime::paddleocr
 #endif

@@ -47,7 +47,7 @@ import tempfile
 import numpy
 import torch
 import torch._dynamo
-from kv_abi import kv_abi
+from gen_paddleocr_manifest import kv_abi
 
 torch._dynamo.config.suppress_errors = True
 from buddy.compiler.frontend import DynamoCompiler  # noqa: E402

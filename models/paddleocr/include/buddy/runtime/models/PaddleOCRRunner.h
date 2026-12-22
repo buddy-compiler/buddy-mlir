@@ -1,4 +1,4 @@
-//===- PaddleocrRunner.h - PaddleOCR-VL inference runner ------------------===//
+//===- PaddleOCRRunner.h - PaddleOCR-VL inference runner ------------------===//
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,13 +22,9 @@
 namespace buddy {
 namespace runtime {
 
-/// PaddleOCR-VL single-shot OCR vision-language runner.
-///
-/// The compiled kernel performs the full OCR forward pass (SigLIP vision
-/// encoder + projector + ERNIE decoder + LM head) in one call. The runner owns
-/// weight loading, fixed-shape input construction (image + text), kernel
-/// invocation, and emission of the last-token logits.
-class PaddleocrRunner : public InferenceRunner {
+/// Runs PaddleOCR-VL and reports generated text for FP16 KV packages or
+/// last-token logits for single-forward packages.
+class PaddleOCRRunner : public InferenceRunner {
 public:
   void run(const RunConfig &cfg) override;
 };

@@ -1,4 +1,4 @@
-//===- PaddleocrRunnerPlugin.cpp - PaddleOCR-VL runner plugin -------------===//
+//===- PaddleOCRRunnerPlugin.cpp - PaddleOCR-VL runner plugin -------------===//
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,10 +14,10 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "buddy/runtime/models/PaddleocrRunner.h"
+#include "buddy/runtime/models/PaddleOCRRunner.h"
 
 extern "C" buddy::runtime::InferenceRunner *buddy_create_inference_runner_v1() {
-  return new buddy::runtime::PaddleocrRunner();
+  return new buddy::runtime::PaddleOCRRunner();
 }
 
 extern "C" void

@@ -73,7 +73,7 @@ The FP16 spec enables IME and exports two stages, `prefill` and `decode`.
 Each stage has a forward wrapper and a compute subgraph. Both wrappers use
 the same parameter order and offsets in `arg0.data` and `arg1.data`.
 CMake supplies `BUDDY_STAGE` and `BUDDY_GRAPH_KIND` to the lowering script.
-The spec's `ime_stages` selects the layout and fusion options for each stage.
+The K3 lowering script enables attention and patch fusion only for prefill.
 Decode requires a tight layout with preserved offsets and disables affine
 parallelization to keep its reductions serial.
 
@@ -138,7 +138,7 @@ For the F32 smoke test, run
 ### K3 validation
 
 With `specs/f16_k3.json`, the repository sample
-[`test_text.png`](../common/test_text.png) produced
+[`test_text.png`](../qwen3_vl/test_text.png) produced
 `Buddy MLIR\nQwen3-VL OCR\n2026`. One warmup and two measured processes
 used the same package, eight A100 cores, VLEN 1024, 213 prefill tokens
 and 18 decode steps including EOS. The three runs returned the same 19 IDs

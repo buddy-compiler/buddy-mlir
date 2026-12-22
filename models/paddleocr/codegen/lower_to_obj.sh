@@ -30,70 +30,87 @@ if [[ "${BUDDY_GRAPH_KIND:-subgraph}" == forward ]]; then
   exit
 fi
 
-TOSA_PIPELINE="builtin.module(func.func(tosa-to-linalg-named, tosa-to-linalg, tosa-to-tensor, tosa-to-arith))"
+# Match the single-forward pipeline unless the spec selects K3 FP16.
+tosa="builtin.module(func.func(tosa-to-linalg-named,tosa-to-linalg,tosa-to-tensor,tosa-to-arith))"
+fusion=()
+before_buffer=()
+metadata=()
+compute=(-matmul-parallel-vectorization-optimize -convert-linalg-to-affine-loops
+         -affine-loop-fusion -affine-parallelize -lower-affine -convert-scf-to-openmp)
 
 if [[ "$USE_IME" == ON ]]; then
-  CODEGEN="$(dirname "$0")/../../../tools/buddy-codegen"
-  exec "${PYTHON:-python3}" - "$CODEGEN" "$BUDDY_OPT" "$LLVM_BIN" "$IN" "$OUT" \
-    "$THREADS" "${LLC_ATTRS[@]}" <<'PYTHON'
-import json
-import os
+  codegen_dir="$(dirname "$0")/../../../tools/buddy-codegen"
+  a100_out="$("${PYTHON:-python3}" -c '
 import sys
-
-_, codegen, opt, llvm, source, output, threads, *attrs = sys.argv
-sys.path.insert(0, codegen)
-from compile_pipeline import build_ime_graph_stages, run_pipeline
-
-with open(os.environ["BUDDY_MODEL_SPEC"]) as f:
-    spec = json.load(f)
-stage = os.environ["BUDDY_STAGE"]
-options = spec["ime_stages"][stage]
-if stage == "decode" and (
-    options.get("layout") != "tight" or options.get("affine_parallel") is not False
-):
-    sys.exit("KV decode requires descriptor offsets and serial reductions")
-if os.environ.get("BUDDY_PADDLEOCR_NO_AFFINE") == "ON":
-    options = dict(options, layout="tight", affine_parallel=False)
-run_pipeline(build_ime_graph_stages(options, int(threads), attrs), source, output, opt, llvm)
-PYTHON
-else
-  "$LLVM_BIN/mlir-opt" "$IN" -pass-pipeline "$TOSA_PIPELINE" \
-    | "$LLVM_BIN/mlir-opt" -test-linalg-transform-patterns=test-decompose-pad-tensor \
-    | "$BUDDY_OPT" \
-        -arith-expand \
-        -eliminate-empty-tensors \
-        -convert-elementwise-to-linalg \
-        -empty-tensor-to-alloc-tensor \
-        -one-shot-bufferize=bufferize-function-boundaries \
-        -ownership-based-buffer-deallocation \
-        -buffer-deallocation-simplification \
-        -bufferization-lower-deallocations \
-        -matmul-parallel-vectorization-optimize \
-        -convert-linalg-to-affine-loops \
-        -affine-loop-fusion \
-        -affine-parallelize \
-        -lower-affine \
-        -convert-scf-to-openmp \
-        -convert-linalg-to-loops \
-        -convert-vector-to-scf \
-        -expand-strided-metadata \
-        -lower-affine \
-        -cse \
-        -convert-vector-to-llvm \
-        -memref-expand \
-        -convert-arith-to-llvm \
-        -finalize-memref-to-llvm \
-        -convert-scf-to-cf \
-        -convert-cf-to-llvm \
-        -llvm-request-c-wrappers \
-        -convert-openmp-to-llvm \
-        -convert-arith-to-llvm \
-        -convert-math-to-llvm \
-        -convert-math-to-libm \
-        -convert-func-to-llvm \
-        -reconcile-unrealized-casts \
-    | "$LLVM_BIN/mlir-translate" -mlir-to-llvmir \
-    | "$LLVM_BIN/llvm-as" \
-    | "$LLVM_BIN/llc" "${LLC_ATTRS[@]}" \
-        -filetype=obj -relocation-model=pic -O3 -o "$OUT"
+sys.path.insert(0, sys.argv[1])
+from compile_pipeline import a100_llc_args
+try:
+    print("\n".join(a100_llc_args(sys.argv[2:])))
+except ValueError as e:
+    sys.exit(f"lower_to_obj.sh: {e}")
+' "$codegen_dir" "${LLC_ATTRS[@]}")"
+  mapfile -t a100_llc_attrs <<< "$a100_out"
+  LLC_ATTRS+=("${a100_llc_attrs[@]}")
+  tosa="builtin.module(func.func(tosa-to-linalg-named),func.func(tosa-to-linalg),func.func(tosa-to-tensor),func.func(tosa-to-arith))"
+  fusion=(-fuse-attention-softmax -fuse-prefill-elementwise=same-shape-only=true)
+  before_buffer=(-fuse-prefill-elementwise=same-shape-only=true
+                 -eliminate-large-zero-constants -fuse-matmul-transpose-b)
+  metadata=(-expand-strided-metadata)
+  ime="-lower-linalg-to-ime=target=k3 a100-fp16=true a100-gemm=true verify-fp16=true"
+  case "${BUDDY_STAGE:?missing graph stage}" in
+    prefill)
+      layout=-staticize-memref-layout
+      ime+=" fuse-attention=true patch-embedding=true"
+      loops=(-convert-linalg-to-affine-loops -affine-parallelize -lower-affine)
+      ;;
+    decode)
+      # Preserve per-layer cache offsets and keep reductions serial.
+      layout=-assume-tight-memref-layout
+      loops=(-convert-linalg-to-loops)
+      ;;
+    *) echo "Unknown PaddleOCR stage: $BUDDY_STAGE" >&2; exit 1 ;;
+  esac
+  compute=("$layout" "$ime" -lower-ime=target=k3
+           -lower-vector-softmax-erf=approximate-erf=true
+           "-matmul-transpose-b-vectorization-decode=vector-size=32 unroll=2 n-tile=4"
+           -expand-strided-metadata -matmul-vectorization-decode=vector-size=64
+           "-matmul-vectorization-blis=vector-size=64 target-vlen-bits=1024"
+           -batchmatmul-optimize=vector-size=64
+           "-batchmatmul-transpose-b-vectorization=vector-size=64 parallel=true"
+           -approximate-vector-exp "${loops[@]}" "-convert-scf-to-openmp=num-threads=$THREADS")
 fi
+
+if [[ "$USE_IME" == ON ]]; then
+  "$BUDDY_OPT" "$IN" -simplify-tosa-reshape -silu-fusion |
+    "$LLVM_BIN/mlir-opt" -pass-pipeline "$tosa"
+else
+  "$LLVM_BIN/mlir-opt" "$IN" -pass-pipeline "$tosa"
+fi | "$LLVM_BIN/mlir-opt" -test-linalg-transform-patterns=test-decompose-pad-tensor \
+  | "$BUDDY_OPT" "${fusion[@]}" \
+      -arith-expand -eliminate-empty-tensors -convert-elementwise-to-linalg \
+      "${before_buffer[@]}" -empty-tensor-to-alloc-tensor \
+      -one-shot-bufferize=bufferize-function-boundaries "${metadata[@]}" \
+      -ownership-based-buffer-deallocation -buffer-deallocation-simplification \
+      -bufferization-lower-deallocations "${compute[@]}" \
+      -convert-linalg-to-loops \
+      -convert-vector-to-scf \
+      -expand-strided-metadata \
+      -lower-affine \
+      -cse \
+      -convert-vector-to-llvm \
+      -memref-expand \
+      -convert-arith-to-llvm \
+      -finalize-memref-to-llvm \
+      -convert-scf-to-cf \
+      -convert-cf-to-llvm \
+      -llvm-request-c-wrappers \
+      -convert-openmp-to-llvm \
+      -convert-arith-to-llvm \
+      -convert-math-to-llvm \
+      -convert-math-to-libm \
+      -convert-func-to-llvm \
+      -reconcile-unrealized-casts \
+  | "$LLVM_BIN/mlir-translate" -mlir-to-llvmir \
+  | "$LLVM_BIN/llvm-as" \
+  | "$LLVM_BIN/llc" "${LLC_ATTRS[@]}" \
+      -filetype=obj -relocation-model=pic -O3 -o "$OUT"

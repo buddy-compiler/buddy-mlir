@@ -5,10 +5,6 @@
   "hf_model_path": "lvyufeng/PaddleOCR-VL-0.9B",
   "precision": "f16",
   "ime": true,
-  "ime_stages": {
-    "prefill": {"layout": "static", "affine_parallel": true, "fuse_attention": true, "patch_embedding": true},
-    "decode": {"layout": "tight", "affine_parallel": false}
-  },
   "params_size": 905601648,
   "params_f32_size": 82,
   "max_seq_len": 213,
@@ -30,7 +26,7 @@
   "weight_file": "arg0.data",
   "tokenizer_file": "tokenizer.json",
   "num_threads": 8,
-  "sample_image": "models/common/test_text.png",
+  "sample_image": "models/qwen3_vl/test_text.png",
   "prompt": "OCR:",
   "last_token_only": true
 }

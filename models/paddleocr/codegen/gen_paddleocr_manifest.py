@@ -19,25 +19,51 @@
 #   python gen_paddleocr_manifest.py --spec specs/f32.json -o paddleocr.mlir \
 #       --runner-library paddleocr_runner.so
 #
-# The buffer/function layout mirrors the AOT forward ABI produced by
-# codegen/import_paddleocr.py (fixed-shape OCR sequence of max_seq_len tokens,
-# of which the first 972 are image tokens):
-#
-#   forward(weights: memref<params_size x f32>,
-#           input_ids: memref<1 x max_seq_len x i64>,
-#           pixel_values: memref<num_image_patches x 3 x patch_size x patch_size x f32>,
-#           attention_mask: memref<1 x max_seq_len x i64>,
-#           position_ids: memref<3 x 1 x max_seq_len x i64>)
-#     -> (logits: memref<1 x max_seq_len x vocab_size x f32>)
-#
-# ===----------------------------------------------------------------------===//
-
+# The FP16 prefill/decode package also requires --import-abi kv_abi.json.
+# Both graphs share the weight layout and static dimensions checked below.
 import argparse
 import json
 import os
 import sys
 
-from kv_abi import kv_abi
+MODEL_FIELDS = (
+    "num_hidden_layers",
+    "num_key_value_heads",
+    "head_dim",
+    "hidden_size",
+    "vocab_size",
+)
+ABI_FIELDS = MODEL_FIELDS + (
+    "max_seq_len",
+    "max_cache_len",
+    "params_size",
+    "params_f32_size",
+    "num_image_patches",
+    "patch_size",
+)
+
+
+def kv_abi(spec, model_config=None):
+    if (
+        spec.get("precision") != "f16"
+        or spec.get("last_token_only") is not True
+    ):
+        raise ValueError("KV graphs require f16 and last-token logits")
+    dims = {}
+    for name in ABI_FIELDS:
+        value = spec.get(name)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"Expected a positive integer for {name}")
+        if model_config is not None and name in MODEL_FIELDS:
+            actual = getattr(model_config, name, None)
+            if value != actual:
+                raise ValueError(
+                    f"{name}: spec declares {value}, model has {actual}"
+                )
+        dims[name] = value
+    if dims["max_seq_len"] >= dims["max_cache_len"]:
+        raise ValueError("max_cache_len must exceed max_seq_len")
+    return dims
 
 
 def normalize_uri(raw: str) -> str:
