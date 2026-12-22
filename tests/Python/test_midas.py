@@ -56,3 +56,18 @@ with torch.no_grad():
     for align in (True, False):
         resize = nn.Upsample(size=(5, 7), mode="bilinear", align_corners=align)
         check(nn.Sequential(FrozenBatchNorm(bn), resize), resize(bn(x)), x)
+
+    # A final pair of 44-column panels has two narrow tails. Their even
+    # and odd lanes must be accumulated separately before they are added.
+    x = torch.zeros(1, 320, 8, 8)
+    x[:, 0] = 2**25
+    x[:, 1] = 1
+    x[:, 2] = -(2**25)
+    conv = nn.Conv2d(320, 88, 1, bias=False)
+    conv.weight.zero_()
+    conv.weight[42:44, :3] = 1
+    conv.weight[-2:, :3] = 1
+    # The large terms cancel exactly. Use a wider sum for the reference
+    # so the result is independent of the BLAS implementation under test.
+    expected = nn.functional.conv2d(x.double(), conv.weight.double()).float()
+    check(PointwiseConv(conv), expected, x)

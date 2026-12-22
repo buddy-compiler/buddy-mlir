@@ -129,10 +129,14 @@ then applies the convolution schedule and lowers through loops and the
 LLVM dialect to LLVM IR. LLVM generates the two objects linked with the
 C++ runner. The runner owns and frees the returned allocations.
 
-Rounding matters for near-zero values in the last fusion block. The
-importer expresses evaluation BatchNorm as a precomputed scale and shift,
-adds the bias after pointwise reductions and splits wide dot products
-into panels to approximate the CPU PyTorch accumulation order. The
-schedule tiles input channels and allows fused multiply-adds. These
-transformations preserve the real-valued operations but can change
-FP32 rounding. Different CPU math libraries may also change the reference.
+Small rounding differences in the encoder can grow across the four
+fusion blocks, especially where large terms cancel. The importer
+precomputes the scale and shift of evaluation BatchNorm and adds each
+pointwise bias after the reduction. It splits wide dot products into
+panels to approximate the accumulation order of the reference CPU
+matrix multiplication. When a panel ends in a pair of output channels,
+the bias-free projection sums the even and odd input channels separately
+before combining them. The schedule tiles input channels and allows
+fused multiply-adds. These transformations preserve the real-valued
+operations but can change FP32 rounding. Different CPU math libraries
+may also change the reference.

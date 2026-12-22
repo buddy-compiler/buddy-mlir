@@ -67,6 +67,20 @@ def _panels(channels, pixels):
     return sizes
 
 
+def _project(x, weight):
+    """Accumulate the two-column tail of a six-column CPU GEMM separately."""
+    n, channels, h, w = x.shape
+    if weight.shape[0] % 6 != 2 or channels % 2:
+        return F.conv2d(x, weight)
+    products = x.unsqueeze(1) * weight[-2:].unsqueeze(0)
+    # Sum even and odd channels separately before combining the two lanes.
+    pairs = products.reshape(n, 2, channels // 2, 2, h, w)
+    tail = pairs.sum(2).sum(2)
+    if weight.shape[0] == 2:
+        return tail
+    return torch.cat((F.conv2d(x, weight[:-2]), tail), dim=1)
+
+
 class PointwiseConv(nn.Module):
     """Use blocked dot products and add the bias after the reduction."""
 
@@ -76,28 +90,34 @@ class PointwiseConv(nn.Module):
         self.bias = conv.bias
 
     def forward(self, x):
-        n, channels, h, w = x.shape
-        if channels > 256:
-            sizes = _panels(channels, h * w)
-            parts = [
-                F.conv2d(a, b)
-                for a, b in zip(x.split(sizes, 1), self.weight.split(sizes, 1))
-            ]
-            y = sum(parts[1:], parts[0])
-        elif (
-            self.bias is None
-            and channels % 2 == 0
-            and self.weight.shape[0] > 2
-            and self.weight.shape[0] % 6 == 2
-        ):
-            # For the two-column tail of a six-column CPU GEMM panel,
-            # accumulate even and odd input channels independently.
-            main = F.conv2d(x, self.weight[:-2])
-            products = x.unsqueeze(1) * self.weight[-2:].unsqueeze(0)
-            pairs = products.reshape(n, 2, channels // 2, 2, h, w)
-            y = torch.cat((main, pairs.sum(2).sum(2)), dim=1)
+        _, channels, h, w = x.shape
+        pixels = h * w
+        outputs = self.weight.shape[0]
+        # At small spatial sizes the CPU reference groups eight six-column
+        # tiles per panel and balances the final two panels. Full tiles can
+        # share one convolution since each output is independent.
+        panel = 8 * 6
+        remainder = outputs % panel
+        if pixels <= 64 and outputs > panel and remainder > panel // 2:
+            last = (panel + remainder) // 2
+            weights = self.weight.split([outputs - last, last], 0)
         else:
-            y = F.conv2d(x, self.weight)
+            weights = (self.weight,)
+
+        project = _project if self.bias is None else F.conv2d
+        if channels > 256:
+            sizes = _panels(channels, pixels)
+            inputs = x.split(sizes, 1)
+            columns = []
+            for weight in weights:
+                parts = [
+                    project(a, b)
+                    for a, b in zip(inputs, weight.split(sizes, 1))
+                ]
+                columns.append(sum(parts[1:], parts[0]))
+        else:
+            columns = [project(x, weight) for weight in weights]
+        y = torch.cat(columns, dim=1) if len(columns) > 1 else columns[0]
         if self.bias is not None:
             y = y + self.bias[None, :, None, None]
         return y
