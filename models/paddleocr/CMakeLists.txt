@@ -46,9 +46,18 @@ if(NOT _kv_err AND _paddleocr_kv)
   endif()
   set(_paddleocr_stages prefill decode)
   set(_paddleocr_abi kv_abi.json)
-  if(BUDDY_PADDLEOCR_MODEL_PATH)
-    list(APPEND _paddleocr_inputs "${BUDDY_PADDLEOCR_MODEL_PATH}/config.json")
-  endif()
+endif()
+
+# Both variants import the local checkpoint and its Python implementation.
+# Changes to the processor or tokenizer also invalidate the fixed prompt.
+if(BUDDY_PADDLEOCR_MODEL_PATH)
+  file(GLOB _paddleocr_inputs CONFIGURE_DEPENDS
+    "${BUDDY_PADDLEOCR_MODEL_PATH}/*.safetensors"
+    "${BUDDY_PADDLEOCR_MODEL_PATH}/pytorch_model*.bin"
+    "${BUDDY_PADDLEOCR_MODEL_PATH}/*.py"
+    "${BUDDY_PADDLEOCR_MODEL_PATH}/*.json"
+    "${BUDDY_PADDLEOCR_MODEL_PATH}/*.jinja"
+    "${BUDDY_PADDLEOCR_MODEL_PATH}/tokenizer.model")
 endif()
 string(JSON _paddleocr_sample ERROR_VARIABLE _sample_err GET "${_paddleocr_spec_json}" sample_image)
 if(NOT _sample_err AND _paddleocr_sample)

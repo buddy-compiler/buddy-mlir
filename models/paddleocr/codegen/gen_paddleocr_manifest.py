@@ -44,6 +44,25 @@ ABI_FIELDS = MODEL_FIELDS + (
 )
 
 
+# The synthetic single-forward trace has a fixed image grid and ten text slots.
+# Use the same shape contract for the importer and standalone manifest builds.
+def synthetic_inputs(spec):
+    expected = {
+        "max_seq_len": 982,
+        "num_image_patches": 3888,
+        "num_image_tokens": 972,
+        "image_grid_thw": [1, 54, 72],
+        "patch_size": 14,
+        "image_token_id": 100295,
+        "vocab_size": 103424,
+    }
+    for name, value in expected.items():
+        actual = spec.get(name, value)
+        if type(actual) is not type(value) or actual != value:
+            raise ValueError(f"Single-forward trace requires {name}={value}")
+    return expected
+
+
 def kv_abi(spec, model_config=None):
     if (
         spec.get("precision") != "f16"
@@ -106,6 +125,8 @@ def gen_manifest(
         spec = {**spec, **exported_abi, "max_new_tokens": budget}
     elif exported_abi is not None:
         raise ValueError("Unexpected KV ABI for single forward")
+    elif not spec.get("sample_image"):
+        spec = {**spec, **synthetic_inputs(spec)}
     model_family = spec["model_family"]
     variant = spec.get("variant", "f32")
     model_id = spec.get("model_id", f"{model_family}_{variant}")

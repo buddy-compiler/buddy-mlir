@@ -30,7 +30,7 @@ into text in C++.
   packaged `.rax` has no Python dependency at run time (see Notes).
 - A local HuggingFace `lvyufeng/PaddleOCR-VL-0.9B` snapshot directory
   (including the remote-code files `modeling_paddleocr_vl.py`,
-  `configuration_paddleocr_vl.py`, `image_processing.py`,
+  `configuration_paddleocr_vl.py`, `image_processing_paddleocr_vl.py`,
   `processing_paddleocr_vl.py`). The repository intentionally does not provide
   a default local path.
 
@@ -40,14 +40,17 @@ into text in C++.
 its own importer/manifest generator (`codegen/import_paddleocr.py` /
 `codegen/gen_paddleocr_manifest.py`, the same pluggable
 `IMPORT_SCRIPT`/`MANIFEST_SCRIPT` mechanism Whisper and YOLOv8 use), and is
-registered in `tools/buddy-codegen/build_model.py`:
+registered in `tools/buddy-codegen/build_model.py`.
+
+For a host build (including x86), use the F32 single-forward smoke test.
+It produces last-token logits for a fixed synthetic input.
 
 ```bash
 cd buddy-mlir
 conda activate buddy
 
 python3 tools/buddy-codegen/build_model.py \
-  --spec models/paddleocr/specs/f16_k3.json \
+  --spec models/paddleocr/specs/f32.json \
   --build-dir build \
   --local-model /path/to/PaddleOCR-VL-0.9B
 ```
@@ -108,7 +111,7 @@ The build emits these artifacts under `<build-dir>/models/paddleocr/`:
 | `arg0.data` | Flattened weights (905,601,648 FP16 or 905,601,730 FP32 elements) |
 | `arg1.data` | FP32 auxiliary weights for the FP16 variant (82 elements) |
 | `input_ids.i64`, `attention_mask.i64`, `position_ids.i64` | Fixed FP16 prompt and position tensors embedded in the package |
-| `tokenizer.json` | Qwen-style tokenizer, staged from the local snapshot |
+| `tokenizer.json` | SentencePiece tokenizer with byte fallback, staged from the local snapshot |
 
 ## Run
 

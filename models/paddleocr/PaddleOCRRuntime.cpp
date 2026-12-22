@@ -119,7 +119,19 @@ public:
 
   std::string decode(const std::vector<int64_t> &ids,
                      int64_t eosTokenId) const {
-    std::string out;
+    std::string out, bytes;
+    // Match ByteFallback: a run cut short by the token limit gets one
+    // replacement character per byte if it is not valid UTF-8.
+    auto flushBytes = [&]() {
+      if (bytes.empty())
+        return;
+      if (llvm::json::isUTF8(bytes))
+        out += bytes;
+      else
+        for (size_t i = 0; i < bytes.size(); ++i)
+          out += "\xEF\xBF\xBD";
+      bytes.clear();
+    };
     for (int64_t id : ids) {
       if (id == eosTokenId || specialIds_.count(id))
         continue;
@@ -140,10 +152,11 @@ public:
         };
         int hi = hexVal(tok[3]), lo = hexVal(tok[4]);
         if (hi >= 0 && lo >= 0) {
-          out.push_back(static_cast<char>((hi << 4) | lo));
+          bytes.push_back(static_cast<char>((hi << 4) | lo));
           continue;
         }
       }
+      flushBytes();
       // Replace SentencePiece Metaspace U+2581 (\xE2\x96\x81) with ASCII space.
       for (size_t i = 0; i < tok.size();) {
         if (i + 2 < tok.size() && static_cast<unsigned char>(tok[i]) == 0xE2 &&
@@ -157,6 +170,7 @@ public:
         }
       }
     }
+    flushBytes();
     return out;
   }
 
@@ -342,7 +356,8 @@ std::vector<float> Model::executeForward(void *symbol, const RunConfig &cfg,
   }
   printLog("Forward complete", suppress);
 
-  const Scalar *last = logits.getData() + (logitsSeqLen - 1) * vocabSize;
+  paddleocr::requireDense(logits, {1, logitsSeqLen, vocabSize});
+  const Scalar *last = &logits[(logitsSeqLen - 1) * vocabSize];
   std::vector<float> result(vocabSize);
   for (size_t i = 0; i < vocabSize; ++i)
     result[i] = static_cast<float>(last[i]);
@@ -567,6 +582,13 @@ PaddleOCRResult Model::run(const RunConfig &cfg) {
         std::min(maxNewTokens, static_cast<size_t>(cfg.maxNewTokens));
   if (maxSeqLen <= numImageTokens || logitsSeqLen == 0 || vocabSize < 5)
     throw std::runtime_error("PaddleOCRRunner: invalid sequence dimensions");
+  // A synthetic single-forward package has no embedded prompt tensors.
+  // Reject stale manifests before the static kernel reads its inputs.
+  if (!kvCache && fixed.ids.empty() &&
+      (maxSeqLen != kDefaultMaxSeqLen || numImageTokens != kNumImageTokens ||
+       numImagePatches != kDefaultNumImagePatches ||
+       patchSize != kDefaultPatchSize || vocabSize != kDefaultVocabSize))
+    throw std::runtime_error("PaddleOCRRunner: invalid synthetic input shape");
   PaddleOCRTokenizer tokenizer;
   if (kvCache) {
     if (precision != "f16" || logitsSeqLen != 1 || !maxNewTokens ||

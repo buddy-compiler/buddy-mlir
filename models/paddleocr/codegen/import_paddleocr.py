@@ -47,7 +47,7 @@ import tempfile
 import numpy
 import torch
 import torch._dynamo
-from gen_paddleocr_manifest import kv_abi
+from gen_paddleocr_manifest import kv_abi, synthetic_inputs
 
 torch._dynamo.config.suppress_errors = True
 from buddy.compiler.frontend import DynamoCompiler  # noqa: E402
@@ -80,6 +80,10 @@ args = parser.parse_args()
 
 with open(args.spec) as spec_file:
     spec = json.load(spec_file)
+
+kv_cache_enabled = bool(spec.get("kv_cache", False))
+if not spec.get("sample_image"):
+    spec.update(synthetic_inputs(spec))
 
 model_path = (
     os.environ.get("PADDLEOCR_MODEL_PATH")
@@ -287,9 +291,12 @@ model = AutoModel.from_pretrained(
     dtype=torch.float16 if spec.get("precision") == "f16" else torch.float32,
 ).eval()
 model.config.use_cache = False
-kv_cache_enabled = bool(spec.get("kv_cache", False))
 if kv_cache_enabled:
     abi = kv_abi(spec, model.config)
+else:
+    for field in ("vocab_size", "image_token_id"):
+        if spec[field] != getattr(model.config, field):
+            raise ValueError(f"{field} does not match the checkpoint")
 
 image_token_id = model.config.image_token_id
 print(f"   image_token_id = {image_token_id}")
@@ -382,14 +389,17 @@ if spec.get("sample_image"):
             os.path.join(output_dir, f"{name}.{ext}")
         )
 else:
-    n_img_tokens = 972
-    total_len = 982
+    n_img_tokens = spec["num_image_tokens"]
+    total_len = spec["max_seq_len"]
     input_ids = torch.full((1, total_len), 1, dtype=torch.int64)
     input_ids[0, :n_img_tokens] = image_token_id
     attention_mask = torch.ones((1, total_len), dtype=torch.int64)
-    pixel_values = torch.zeros((3888, 3, 14, 14), dtype=model.visual.dtype)
+    patch = spec["patch_size"]
+    pixel_values = torch.zeros(
+        (spec["num_image_patches"], 3, patch, patch), dtype=model.visual.dtype
+    )
     position_ids = torch.zeros((3, 1, total_len), dtype=torch.int64)
-    static_image_grid_thw = [[1, 54, 72]]
+    static_image_grid_thw = [spec["image_grid_thw"]]
 
 print("[PaddleOCR-Import] Trace inputs:")
 print(f"   input_ids:     {input_ids.shape}")

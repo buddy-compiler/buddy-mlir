@@ -35,11 +35,11 @@ void requireDense(MemRef<T, Rank> &ref, std::array<size_t, Rank> expected) {
         ref.getSizes()[i] != static_cast<intptr_t>(expected[i]) ||
         ref.getStrides()[i] != static_cast<intptr_t>(stride))
       throw std::runtime_error(
-          "PaddleOCRRunner: unexpected KV result shape or stride");
+          "PaddleOCRRunner: unexpected result shape or stride");
     stride *= expected[i];
   }
   if (!ref.getData())
-    throw std::runtime_error("PaddleOCRRunner: null KV result");
+    throw std::runtime_error("PaddleOCRRunner: null result");
 }
 
 struct KvForwardResult {
