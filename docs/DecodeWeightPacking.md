@@ -241,3 +241,35 @@ runtime, reusing that panel across its 8-row output tiles. Decode separately
 reads its offline-packed weight blob. The logical full-matrix packed shape
 therefore describes Prefill's runtime panel organization, not its input ABI
 or a second persistent Prefill buffer.
+
+### Optional K blocking for FP16 Prefill
+
+For a static FP16 matmul on K3, the following pass options split the
+reduction into blocks of 256 elements and stage the next B panel between
+eight-row GEMMs. Link the generated code with
+`runtime/spacemit/BuddySpacemitTcm.c` and use `-llvm-request-c-wrappers`
+in the LLVM lowering pipeline.
+
+```shell
+buddy-opt input.mlir -lower-linalg-to-ime="target=k3 a100-fp16=true a100-gemm=true gemm-k-block=256 gemm-double-buffer=true"
+```
+
+The block depth must be a multiple of eight. Zero (the default) leaves
+the existing full-K lowering in place. A block covering the whole K also
+uses that lowering. To pack and consume one panel at a time, omit
+`gemm-double-buffer`. Both schedules preserve the K order, start with
+the incoming C values and convert the FP32 partial sums to FP16 only
+after the final block.
+Only complete 8x32 tiles of ordinary matmul use this schedule. The existing
+row tail handles any remaining rows. Transposed B, batch matmul and
+convolution keep their existing schedules.
+
+Each worker needs 64 bytes per K row for a 32-column FP16 B panel.
+Two slots need `64 * min(K, 2 * block)` bytes. For example, two 3072-row
+panels fit in a 384 KiB half-region. With a block of 3328 and K = 6152,
+the two panels need 512 bytes more than that limit. The runtime uses
+ordinary memory for an oversized request, an occupied pair or an
+unavailable TCM device. Set `BUDDY_SPACEMIT_TCM=0` to test that path.
+Pin workers to their local core pairs for performance. A region used by
+the persistent activation API and a region used for transient scratch
+remain separate for the lifetime of the library.
