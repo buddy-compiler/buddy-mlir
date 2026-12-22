@@ -67,6 +67,10 @@ if(NOT _sample_err AND _paddleocr_sample)
 endif()
 
 if(_paddleocr_ime)
+  if(NOT _paddleocr_kv)
+    message(FATAL_ERROR
+      "PaddleOCR K3 IME requires kv_cache=true for prefill and decode stages")
+  endif()
   if(NOT IS_RVV_CROSSCOMPILE AND NOT HAVE_LOCAL_RVV)
     message(FATAL_ERROR
       "BUDDY_PADDLEOCR_K3_IME requires RISC-V cross-compilation or local RVV")

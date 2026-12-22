@@ -240,15 +240,11 @@ void loadImage(const std::string &path, const FixedInputs &fixed,
   namespace fs = std::filesystem;
   const fs::path imagePath(path);
   const bool preprocessed = fs::is_directory(imagePath);
-  auto tensorPath = [&](const char *name, const std::string &embedded) {
-    return preprocessed ? imagePath / name : fs::path(embedded);
-  };
-  readExact(tensorPath("input_ids.i64", fixed.ids), inputIds.getData(),
-            maxSeqLen * sizeof(int64_t));
-  readExact(tensorPath("attention_mask.i64", fixed.mask),
-            attentionMask.getData(), maxSeqLen * sizeof(int64_t));
-  readExact(tensorPath("position_ids.i64", fixed.positions),
-            positionIds.getData(), 3 * maxSeqLen * sizeof(int64_t));
+  // The graph and decode mask assume the prompt used at import time.
+  readExact(fixed.ids, inputIds.getData(), maxSeqLen * sizeof(int64_t));
+  readExact(fixed.mask, attentionMask.getData(), maxSeqLen * sizeof(int64_t));
+  readExact(fixed.positions, positionIds.getData(),
+            3 * maxSeqLen * sizeof(int64_t));
   if (preprocessed) {
     readExact(imagePath / (sizeof(Scalar) == 2 ? "pixel_values.f16"
                                                : "pixel_values.f32"),
@@ -324,9 +320,18 @@ std::vector<float> Model::executeForward(void *symbol, const RunConfig &cfg,
   MemRef<Scalar, 4> pixelValues({numImagePatches, 3, patchSize, patchSize}, 0);
   MemRef<int64_t, 2> attentionMask({1, maxSeqLen}, 1);
   MemRef<int64_t, 3> positionIds({3, 1, maxSeqLen}, 0);
-  if (!cfg.imagePath.empty())
-    loadImage(cfg.imagePath, fixed, maxSeqLen, gridH, gridW, patchSize,
+  if (!cfg.imagePath.empty()) {
+    // Legacy single-forward packages have no embedded prompt.
+    FixedInputs inputs = fixed;
+    const fs::path dir(cfg.imagePath);
+    if (inputs.ids.empty() && inputs.mask.empty() && inputs.positions.empty() &&
+        fs::is_directory(dir))
+      inputs = {(dir / "input_ids.i64").string(),
+                (dir / "attention_mask.i64").string(),
+                (dir / "position_ids.i64").string()};
+    loadImage(cfg.imagePath, inputs, maxSeqLen, gridH, gridW, patchSize,
               inputIds, pixelValues, attentionMask, positionIds);
+  }
 
   MemRef<Scalar, 3> logits({1, logitsSeqLen, vocabSize},
                            /*needMalloc=*/false, 0);

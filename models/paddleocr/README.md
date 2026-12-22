@@ -73,6 +73,7 @@ python3 tools/buddy-codegen/build_model.py \
 ```
 
 The FP16 spec enables IME and exports two stages, `prefill` and `decode`.
+PaddleOCR K3 IME requires `kv_cache=true` for these stages.
 Each stage has a forward wrapper and a compute subgraph. Both wrappers use
 the same parameter order and offsets in `arg0.data` and `arg1.data`.
 CMake supplies `BUDDY_STAGE` and `BUDDY_GRAPH_KIND` to the lowering script.
@@ -129,7 +130,9 @@ env OMP_NUM_THREADS=8 OMP_PROC_BIND=close OMP_PLACES=threads \
 ```
 
 The C++ runner resizes images to 560 × 280 pixels. It accepts PNG/JPEG
-files or a directory with all three fixed tensors and `pixel_values.f16`.
+files or a directory containing `pixel_values.f16`. For both inputs, the K3
+runner reads the prompt IDs, attention mask and position IDs from the RAX
+package and ignores any copies in the directory.
 The FP16 graph uses the fixed prompt `OCR:`. Generation stops at EOS or
 the available cache capacity (384 positions minus 213 prompt tokens gives
 171 generated tokens, including the first prediction). Set `--max-tokens N`
