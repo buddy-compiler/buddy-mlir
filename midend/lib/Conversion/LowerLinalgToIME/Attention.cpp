@@ -18,7 +18,6 @@
 #include "Attention.h"
 #include "Dialect/IME/IMEOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/IRMapping.h"
@@ -55,16 +54,16 @@ static void emitZeroFill1DF16(OpBuilder &builder, Location loc, Value buf,
   }
 }
 
-void rewriteFlashAttentionBlocks(ModuleOp module, bool verifyFP16) {
-  std::vector<FlashAttentionChain> chains;
+void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
+  std::vector<AttentionChain> chains;
   module.walk([&](linalg::BatchMatmulOp op) {
-    FlashAttentionChain chain;
-    if (matchFlashAttentionChain(op, chain))
+    AttentionChain chain;
+    if (matchAttentionChain(op, chain))
       chains.push_back(std::move(chain));
   });
   IRRewriter rewriter(module.getContext());
 
-  for (FlashAttentionChain &c : chains) {
+  for (AttentionChain &c : chains) {
     Location loc = c.bmm2.getLoc();
     rewriter.setInsertionPoint(c.bmm2);
     if (verifyFP16)
@@ -72,29 +71,18 @@ void rewriteFlashAttentionBlocks(ModuleOp module, bool verifyFP16) {
                          c.bmm2->getParentOfType<func::FuncOp>());
 
     Type f16 = rewriter.getF16Type();
-    Type f32 = rewriter.getF32Type();
     auto index = [&](int64_t v) -> Value {
       return arith::ConstantIndexOp::create(rewriter, loc, v);
     };
     Value c0 = index(0), c1 = index(1), c8 = index(8), c32 = index(32);
     Value zeroF16 = arith::ConstantOp::create(rewriter, loc, f16,
                                               rewriter.getFloatAttr(f16, 0.0));
-    Value zeroF32 = arith::ConstantOp::create(rewriter, loc, f32,
-                                              rewriter.getFloatAttr(f32, 0.0));
-    Value oneF32 = arith::ConstantOp::create(rewriter, loc, f32,
-                                             rewriter.getFloatAttr(f32, 1.0));
-    Value negInfF32 = arith::ConstantOp::create(
-        rewriter, loc, f32, rewriter.getFloatAttr(f32, -1.0e30));
     auto vec8hTy = VectorType::get({8}, f16);
     auto vec32hTy = VectorType::get({32}, f16);
-    auto vec32fTy = VectorType::get({32}, f32);
     Value zeroVec8h =
         vector::BroadcastOp::create(rewriter, loc, vec8hTy, zeroF16);
     Value zeroVec32h =
         vector::BroadcastOp::create(rewriter, loc, vec32hTy, zeroF16);
-    Value zeroVec32f =
-        vector::BroadcastOp::create(rewriter, loc, vec32fTy, zeroF32);
-
     int64_t B = c.B, M = c.M, N = c.N, D = c.D;
     int64_t paddedM8 = ((M + 7) / 8) * 8, numQ = paddedM8 / 8;
     int64_t paddedN8 = ((N + 7) / 8) * 8;
@@ -106,8 +94,7 @@ void rewriteFlashAttentionBlocks(ModuleOp module, bool verifyFP16) {
 
     Value vB = index(B), vM = index(M), vN = index(N), vD = index(D);
     Value vNumQ = index(numQ), vNumKP = index(numKP), vNumVP = index(numVP);
-    Value vPaddedN8 = index(paddedN8), vPaddedN32 = index(paddedN32),
-          vPaddedD32 = index(paddedD32);
+    Value vPaddedN8 = index(paddedN8);
     Value kPanelStride = index(D * 32);
     Value vPanelStride = index(paddedN8 * 32);
 
@@ -292,7 +279,7 @@ void rewriteFlashAttentionBlocks(ModuleOp module, bool verifyFP16) {
       }
     }
 
-    // 2D Parallel Flash-Attention Loop: Q_tile @ K^T -> Softmax(f32) -> P @ V
+    // Parallel attention tiles: Q_tile @ K^T -> Softmax(f32) -> P @ V
     auto faLoop =
         scf::ParallelOp::create(rewriter, loc, ValueRange{c0, c0},
                                 ValueRange{vB, vNumQ}, ValueRange{c1, c1});
@@ -311,8 +298,6 @@ void rewriteFlashAttentionBlocks(ModuleOp module, bool verifyFP16) {
                                                MemRefType::get({8 * D}, f16));
       Value sTile = memref::AllocaOp::create(
           rewriter, loc, MemRefType::get({8, paddedN32}, f16));
-      Value sF32Row = memref::AllocaOp::create(
-          rewriter, loc, MemRefType::get({paddedN32}, f32));
       Value packedP = memref::AllocaOp::create(
           rewriter, loc, MemRefType::get({8 * paddedN8}, f16));
       Value oTile = memref::AllocaOp::create(
@@ -324,7 +309,7 @@ void rewriteFlashAttentionBlocks(ModuleOp module, bool verifyFP16) {
       Value validRows =
           arith::SelectOp::create(rewriter, loc, hasFull8, c8, remQ);
 
-      // 1. Pack Q[b, qBase..qBase+8, 0..D] into packedQ.
+      // Pack Q[b, qBase..qBase+8, 0..D] into packedQ.
       auto qPackR = scf::ForOp::create(rewriter, loc, c0, c8, c1);
       {
         OpBuilder::InsertionGuard gq(rewriter);
@@ -371,32 +356,32 @@ void rewriteFlashAttentionBlocks(ModuleOp module, bool verifyFP16) {
         }
       }
 
-      // 2. Zero sTile [8, paddedN32] and compute S = Q_tile @ K_b^T.
-      {
-        auto zrLoop = scf::ForOp::create(rewriter, loc, c0, c8, c1);
-        OpBuilder::InsertionGuard gz(rewriter);
-        rewriter.setInsertionPointToStart(zrLoop.getBody());
-        Value r = zrLoop.getInductionVar();
-        auto zcLoop = scf::ForOp::create(rewriter, loc, c0, vPaddedN32, c32);
-        rewriter.setInsertionPointToStart(zcLoop.getBody());
-        vector::StoreOp::create(rewriter, loc, zeroVec32h, sTile,
-                                ValueRange{r, zcLoop.getInductionVar()});
-      }
-      {
-        auto kpLoop = scf::ForOp::create(rewriter, loc, c0, vNumKP, c1);
-        OpBuilder::InsertionGuard gk(rewriter);
-        rewriter.setInsertionPointToStart(kpLoop.getBody());
-        Value p = kpLoop.getInductionVar();
-        Value kPanel = panel(packedK, b, p, vNumKP, kPanelStride, D * 32);
+      // Both products accumulate into a zeroed 8-row tile, one packed
+      // 32-column panel at a time.
+      auto emitProduct = [&](Value lhs, Value rhs, Value dst, int64_t k) {
+        OpBuilder::InsertionGuard guard(rewriter);
+        int64_t n = cast<MemRefType>(dst.getType()).getDimSize(1);
+        Value width = index(n), panels = index(n / 32), stride = index(k * 32);
+        auto rows = scf::ForOp::create(rewriter, loc, c0, c8, c1);
+        rewriter.setInsertionPointToStart(rows.getBody());
+        auto cols = scf::ForOp::create(rewriter, loc, c0, width, c32);
+        rewriter.setInsertionPointToStart(cols.getBody());
+        vector::StoreOp::create(
+            rewriter, loc, zeroVec32h, dst,
+            ValueRange{rows.getInductionVar(), cols.getInductionVar()});
+        rewriter.setInsertionPointAfter(rows);
+        auto loop = scf::ForOp::create(rewriter, loc, c0, panels, c1);
+        rewriter.setInsertionPointToStart(loop.getBody());
+        Value p = loop.getInductionVar();
+        Value packed = panel(rhs, b, p, panels, stride, k * 32);
         Value col = arith::MulIOp::create(rewriter, loc, p, c32);
-        GemmF16Op::create(rewriter, loc, sTile, packedQ, kPanel, c0, col,
-                          rewriter.getI64IntegerAttr(D),
-                          rewriter.getI64IntegerAttr(paddedN32));
-      }
+        GemmF16Op::create(rewriter, loc, dst, lhs, packed, c0, col,
+                          rewriter.getI64IntegerAttr(k),
+                          rewriter.getI64IntegerAttr(n));
+      };
+      emitProduct(packedQ, packedK, sTile, D);
 
-      // 3. Softmax in L1 cache (FP32 max/exp/sum, vectorized math.exp).
-      int64_t vecN = (N / 32) * 32;
-      Value vVecN = index(vecN);
+      // Apply the original scale and mask before normalizing each valid row.
       {
         auto rLoop = scf::ForOp::create(rewriter, loc, c0, validRows, c1);
         OpBuilder::InsertionGuard gr(rewriter);
@@ -404,13 +389,11 @@ void rewriteFlashAttentionBlocks(ModuleOp module, bool verifyFP16) {
         Value r = rLoop.getInductionVar();
         Value qIdx = arith::AddIOp::create(rewriter, loc, qBase, r);
 
-        // Apply scaleOp body + extend to f32 + track row max.
-        auto maxLoop = scf::ForOp::create(rewriter, loc, c0, vN, c1,
-                                          ValueRange{negInfF32});
+        auto scaleLoop = scf::ForOp::create(rewriter, loc, c0, vN, c1);
         {
           OpBuilder::InsertionGuard gm(rewriter);
-          rewriter.setInsertionPointToStart(maxLoop.getBody());
-          Value j = maxLoop.getInductionVar();
+          rewriter.setInsertionPointToStart(scaleLoop.getBody());
+          Value j = scaleLoop.getInductionVar();
           Value sVal =
               memref::LoadOp::create(rewriter, loc, sTile, ValueRange{r, j});
           IRMapping mapper;
@@ -425,84 +408,16 @@ void rewriteFlashAttentionBlocks(ModuleOp module, bool verifyFP16) {
             rewriter.clone(bodyOp, mapper);
           auto yieldOp = cast<linalg::YieldOp>(scaleBlock->getTerminator());
           Value scaledF16 = mapper.lookupOrDefault(yieldOp.getOperand(0));
-          Value sF32 = arith::ExtFOp::create(rewriter, loc, f32, scaledF16);
-          memref::StoreOp::create(rewriter, loc, sF32, sF32Row, ValueRange{j});
-          Value nextMax = arith::MaximumFOp::create(
-              rewriter, loc, maxLoop.getRegionIterArgs()[0], sF32);
-          scf::YieldOp::create(rewriter, loc, nextMax);
-        }
-        Value maxVal = maxLoop.getResult(0);
-        Value sumVal = zeroF32;
-        if (vecN > 0) {
-          Value bMaxVec =
-              vector::BroadcastOp::create(rewriter, loc, vec32fTy, maxVal);
-          auto expVecLoop = scf::ForOp::create(rewriter, loc, c0, vVecN, c32,
-                                               ValueRange{zeroVec32f});
-          {
-            OpBuilder::InsertionGuard ge(rewriter);
-            rewriter.setInsertionPointToStart(expVecLoop.getBody());
-            Value j = expVecLoop.getInductionVar();
-            Value sVec = vector::LoadOp::create(rewriter, loc, vec32fTy,
-                                                sF32Row, ValueRange{j});
-            Value diff = arith::SubFOp::create(rewriter, loc, sVec, bMaxVec);
-            Value eVec = math::ExpOp::create(rewriter, loc, diff);
-            vector::StoreOp::create(rewriter, loc, eVec, sF32Row,
-                                    ValueRange{j});
-            Value acc = arith::AddFOp::create(
-                rewriter, loc, expVecLoop.getRegionIterArgs()[0], eVec);
-            scf::YieldOp::create(rewriter, loc, acc);
-          }
-          sumVal = vector::ReductionOp::create(rewriter, loc,
-                                               vector::CombiningKind::ADD,
-                                               expVecLoop.getResult(0));
-        }
-        if (vecN < N) {
-          auto expTailLoop = scf::ForOp::create(rewriter, loc, vVecN, vN, c1,
-                                                ValueRange{sumVal});
-          {
-            OpBuilder::InsertionGuard gt(rewriter);
-            rewriter.setInsertionPointToStart(expTailLoop.getBody());
-            Value j = expTailLoop.getInductionVar();
-            Value sVal =
-                memref::LoadOp::create(rewriter, loc, sF32Row, ValueRange{j});
-            Value diff = arith::SubFOp::create(rewriter, loc, sVal, maxVal);
-            Value eVal = math::ExpOp::create(rewriter, loc, diff);
-            memref::StoreOp::create(rewriter, loc, eVal, sF32Row,
-                                    ValueRange{j});
-            Value nextSum = arith::AddFOp::create(
-                rewriter, loc, expTailLoop.getRegionIterArgs()[0], eVal);
-            scf::YieldOp::create(rewriter, loc, nextSum);
-          }
-          sumVal = expTailLoop.getResult(0);
-        }
-
-        Value invSum = arith::DivFOp::create(rewriter, loc, oneF32, sumVal);
-        if (vecN > 0) {
-          Value bInvVec =
-              vector::BroadcastOp::create(rewriter, loc, vec32fTy, invSum);
-          auto normVec = scf::ForOp::create(rewriter, loc, c0, vVecN, c32);
-          OpBuilder::InsertionGuard gn(rewriter);
-          rewriter.setInsertionPointToStart(normVec.getBody());
-          Value j = normVec.getInductionVar();
-          Value eVec = vector::LoadOp::create(rewriter, loc, vec32fTy, sF32Row,
-                                              ValueRange{j});
-          Value pVecF32 = arith::MulFOp::create(rewriter, loc, eVec, bInvVec);
-          Value pVecF16 =
-              arith::TruncFOp::create(rewriter, loc, vec32hTy, pVecF32);
-          vector::StoreOp::create(rewriter, loc, pVecF16, sTile,
+          memref::StoreOp::create(rewriter, loc, scaledF16, sTile,
                                   ValueRange{r, j});
         }
-        if (vecN < N) {
-          auto normTail = scf::ForOp::create(rewriter, loc, vVecN, vN, c1);
-          OpBuilder::InsertionGuard gn(rewriter);
-          rewriter.setInsertionPointToStart(normTail.getBody());
-          Value j = normTail.getInductionVar();
-          Value eVal =
-              memref::LoadOp::create(rewriter, loc, sF32Row, ValueRange{j});
-          Value pF32 = arith::MulFOp::create(rewriter, loc, eVal, invSum);
-          Value pF16 = arith::TruncFOp::create(rewriter, loc, f16, pF32);
-          memref::StoreOp::create(rewriter, loc, pF16, sTile, ValueRange{r, j});
-        }
+        // Exclude panel padding. A single row lets lower-vector-softmax-erf
+        // reuse its FP32 kernel without introducing nested parallelism.
+        Value row = memref::SubViewOp::create(
+            rewriter, loc, sTile, SmallVector<OpFoldResult>{r, idx0},
+            SmallVector<OpFoldResult>{idx1, rewriter.getIndexAttr(N)},
+            SmallVector<OpFoldResult>{idx1, idx1});
+        linalg::SoftmaxOp::create(rewriter, loc, TypeRange{}, row, row, 1);
         if (N < paddedN8) {
           auto zeroColTail =
               scf::ForOp::create(rewriter, loc, vN, vPaddedN8, c1);
@@ -523,7 +438,7 @@ void rewriteFlashAttentionBlocks(ModuleOp module, bool verifyFP16) {
                                 ValueRange{r, zeroCol.getInductionVar()});
       }
 
-      // 4. Pack sTile[0..8, 0..paddedN8] -> packedP, zero oTile, compute P @ V.
+      // Pack the probabilities for P @ V.
       {
         auto nbLoop = scf::ForOp::create(rewriter, loc, c0, vPaddedN8, c8);
         OpBuilder::InsertionGuard gp(rewriter);
@@ -540,30 +455,9 @@ void rewriteFlashAttentionBlocks(ModuleOp module, bool verifyFP16) {
         vector::StoreOp::create(rewriter, loc, vec, packedP,
                                 ValueRange{dstOff});
       }
-      {
-        auto zrLoop = scf::ForOp::create(rewriter, loc, c0, c8, c1);
-        OpBuilder::InsertionGuard gz(rewriter);
-        rewriter.setInsertionPointToStart(zrLoop.getBody());
-        Value r = zrLoop.getInductionVar();
-        auto zcLoop = scf::ForOp::create(rewriter, loc, c0, vPaddedD32, c32);
-        rewriter.setInsertionPointToStart(zcLoop.getBody());
-        vector::StoreOp::create(rewriter, loc, zeroVec32h, oTile,
-                                ValueRange{r, zcLoop.getInductionVar()});
-      }
-      {
-        auto vpLoop = scf::ForOp::create(rewriter, loc, c0, vNumVP, c1);
-        OpBuilder::InsertionGuard gv(rewriter);
-        rewriter.setInsertionPointToStart(vpLoop.getBody());
-        Value p = vpLoop.getInductionVar();
-        Value vPanel =
-            panel(packedV, b, p, vNumVP, vPanelStride, paddedN8 * 32);
-        Value col = arith::MulIOp::create(rewriter, loc, p, c32);
-        GemmF16Op::create(rewriter, loc, oTile, packedP, vPanel, c0, col,
-                          rewriter.getI64IntegerAttr(paddedN8),
-                          rewriter.getI64IntegerAttr(paddedD32));
-      }
+      emitProduct(packedP, packedV, oTile, paddedN8);
 
-      // 5. Store oTile[0..validRows, 0..D] -> O[b, qBase + r, d].
+      // Store oTile[0..validRows, 0..D] -> O[b, qBase + r, d].
       {
         auto rLoop = scf::ForOp::create(rewriter, loc, c0, validRows, c1);
         OpBuilder::InsertionGuard go(rewriter);

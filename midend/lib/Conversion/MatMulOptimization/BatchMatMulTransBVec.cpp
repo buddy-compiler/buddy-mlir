@@ -57,37 +57,27 @@ namespace {
 class BatchMatMulTransVecPattern : public ConversionPattern {
 public:
   explicit BatchMatMulTransVecPattern(MLIRContext *context,
-                                      int64_t vecSizeParam, bool scalableParam,
-                                      bool parallelParam)
-      : ConversionPattern(linalg::BatchMatmulOp::getOperationName(), 1,
-                          context) {
+                                      int64_t vecSizeParam, bool scalableParam)
+      : ConversionPattern(linalg::BatchMatmulTransposeBOp::getOperationName(),
+                          1, context) {
     vecSize = vecSizeParam;
     scalable = scalableParam;
-    parallel = parallelParam;
   }
 
   LogicalResult
   matchAndRewrite(Operation *op, ArrayRef<Value> /*operands*/,
                   ConversionPatternRewriter &rewriter) const override {
-    // All batch matmul variants share an operation name. The transpose-B
-    // class checks the indexing maps before we interpret B as [batch, N, K].
-    auto matmul = dyn_cast<linalg::BatchMatmulTransposeBOp>(op);
-    if (!matmul || !matmul.hasPureBufferSemantics())
-      return failure();
-    Value A = matmul.getInputs()[0], B = matmul.getInputs()[1];
-    Value C = matmul.getOutputs()[0];
-    auto aTy = cast<MemRefType>(A.getType());
-    auto bTy = cast<MemRefType>(B.getType());
-    auto cTy = cast<MemRefType>(C.getType());
-    Type elementType = aTy.getElementType();
-    if (aTy.getRank() != 3 || bTy.getRank() != 3 || cTy.getRank() != 3 ||
-        !aTy.isLastDimUnitStride() || !bTy.isLastDimUnitStride() ||
-        bTy.getElementType() != elementType ||
-        cTy.getElementType() != elementType ||
-        !isa<IntegerType, FloatType>(elementType))
-      return failure();
-
     auto loc = op->getLoc();
+    auto ctx = op->getContext();
+
+    // Retrieve input tensors A, B, and C.
+    Value A = op->getOperand(0);
+    Value B = op->getOperand(1);
+    Value C = op->getOperand(2);
+
+    // Acquire the element type of input tensors.
+    Type elementType =
+        mlir::cast<mlir::MemRefType>(A.getType()).getElementType();
     VectorType vectorTy =
         mlir::VectorType::get({vecSize}, elementType, {scalable});
 
@@ -116,24 +106,14 @@ public:
     Value tailSize = arith::RemUIOp::create(rewriter, loc, bRow, vlStep);
     Value mainSize = arith::SubIOp::create(rewriter, loc, bRow, tailSize);
 
-    Value batchIdx;
-    Value aRowIdx;
-    if (parallel) {
-      auto parallelLoop =
-          scf::ParallelOp::create(rewriter, loc, ValueRange{c0, c0},
-                                  ValueRange{batch, aRow}, ValueRange{c1, c1});
-      rewriter.setInsertionPointToStart(parallelLoop.getBody());
-      batchIdx = parallelLoop.getInductionVars()[0];
-      aRowIdx = parallelLoop.getInductionVars()[1];
-    } else {
-      auto batchLoop = scf::ForOp::create(rewriter, loc, c0, batch, c1);
-      rewriter.setInsertionPointToStart(batchLoop.getBody());
-      batchIdx = batchLoop.getInductionVar();
+    // Create nested scf.for loops instead of affine loops.
+    auto batchLoop = scf::ForOp::create(rewriter, loc, c0, batch, c1);
+    rewriter.setInsertionPointToStart(batchLoop.getBody());
+    Value batchIdx = batchLoop.getInductionVar();
 
-      auto aRowLoop = scf::ForOp::create(rewriter, loc, c0, aRow, c1);
-      rewriter.setInsertionPointToStart(aRowLoop.getBody());
-      aRowIdx = aRowLoop.getInductionVar();
-    }
+    auto aRowLoop = scf::ForOp::create(rewriter, loc, c0, aRow, c1);
+    rewriter.setInsertionPointToStart(aRowLoop.getBody());
+    Value aRowIdx = aRowLoop.getInductionVar();
 
     auto bColLoop = scf::ForOp::create(rewriter, loc, c0, bCol, c1);
     rewriter.setInsertionPointToStart(bColLoop.getBody());
@@ -214,7 +194,6 @@ public:
 private:
   int64_t vecSize;
   bool scalable;
-  bool parallel;
 };
 } // end anonymous namespace
 
@@ -255,10 +234,6 @@ public:
       *this, "vector-type",
       llvm::cl::desc("Specify vector type: fixed or scalable."),
       llvm::cl::init("fixed")};
-  Option<bool> parallel{
-      *this, "parallel",
-      llvm::cl::desc("Parallelize outer batch and row loops."),
-      llvm::cl::init(false)};
 };
 } // end anonymous namespace.
 
@@ -275,8 +250,7 @@ void BatchMatMulTransVecPass::runOnOperation() {
 
   RewritePatternSet patterns(context);
   bool isScalable = (vectorType == "scalable");
-  patterns.add<BatchMatMulTransVecPattern>(context, vecSize, isScalable,
-                                           parallel);
+  patterns.add<BatchMatMulTransVecPattern>(context, vecSize, isScalable);
 
   if (failed(applyPartialConversion(module, target, std::move(patterns))))
     signalPassFailure();

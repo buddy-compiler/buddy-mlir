@@ -21,18 +21,6 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
 namespace mlir::ime_lowering {
-static bool isDefaultBmmMaps(linalg::BatchMatmulOp op) {
-  auto maps = op.getIndexingMapsArray();
-  if (maps.size() != 3)
-    return false;
-  MLIRContext *ctx = op.getContext();
-  AffineExpr b = getAffineDimExpr(0, ctx), m = getAffineDimExpr(1, ctx);
-  AffineExpr n = getAffineDimExpr(2, ctx), k = getAffineDimExpr(3, ctx);
-  return maps[0] == AffineMap::get(4, 0, {b, m, k}, ctx) &&
-         maps[1] == AffineMap::get(4, 0, {b, k, n}, ctx) &&
-         maps[2] == AffineMap::get(4, 0, {b, m, n}, ctx);
-}
-
 static bool isIdentity3DMap(AffineMap map) {
   if (map.getNumDims() != 3 || map.getNumResults() != 3)
     return false;
@@ -106,9 +94,8 @@ static bool hasPrivateOutput(Value output, linalg::FillOp fill,
   return true;
 }
 
-bool matchFlashAttentionChain(linalg::BatchMatmulOp bmm1,
-                              FlashAttentionChain &chain) {
-  if (!isTransposeBBatchMatmul(bmm1))
+bool matchAttentionChain(linalg::BatchMatmulOp bmm1, AttentionChain &chain) {
+  if (!isa<linalg::BatchMatmulTransposeBOp>(bmm1.getOperation()))
     return false;
   Value Q = bmm1.getInputs()[0], K = bmm1.getInputs()[1],
         S0 = bmm1.getOutputs()[0];
@@ -127,11 +114,11 @@ bool matchFlashAttentionChain(linalg::BatchMatmulOp bmm1,
   int64_t N = kTy.getDimSize(1);
   if (kTy.getDimSize(0) != B || kTy.getDimSize(2) != D ||
       s0Ty.getDimSize(0) != B || s0Ty.getDimSize(1) != M ||
-      s0Ty.getDimSize(2) != N || D < 8 || D % 8 != 0 || M < 1 || N < 1)
+      s0Ty.getDimSize(2) != N || D < 8 || D % 8 != 0)
     return false;
 
-  // Limit per-thread scratch space and avoid tiles with empty dimensions.
-  if (B <= 0 || M < 8 || N > 4096 || D > 256)
+  // Use the vector softmax path only for supported rows and bound scratch.
+  if (B <= 0 || M < 8 || N < 16 || N > 4096 || D > 256)
     return false;
   Operation *bmm1Init = bmm1->getPrevNode();
   if (!isZeroFill(dyn_cast_or_null<linalg::FillOp>(bmm1Init), S0) &&
@@ -186,7 +173,10 @@ bool matchFlashAttentionChain(linalg::BatchMatmulOp bmm1,
   if (!bmm2Fill)
     return false;
   auto bmm2 = dyn_cast_or_null<linalg::BatchMatmulOp>(next());
-  if (!bmm2 || !isDefaultBmmMaps(bmm2) || bmm2.getInputs()[0] != P)
+  if (!bmm2 ||
+      !linalg::BatchMatmulOp::isDefaultIndexingMaps(
+          bmm2.getIndexingMapsAttr()) ||
+      bmm2.getInputs()[0] != P)
     return false;
   Value V = bmm2.getInputs()[1], O = bmm2.getOutputs()[0];
   if (V.getType() != kTy || O.getType() != qTy || !isZeroFill(bmm2Fill, O) ||

@@ -24,7 +24,7 @@
 
 namespace mlir::ime_lowering {
 
-struct FlashAttentionChain {
+struct AttentionChain {
   linalg::BatchMatmulOp bmm1, bmm2;
   Operation *bmm1Init;
   linalg::FillOp bmm2Fill;
@@ -36,27 +36,12 @@ struct FlashAttentionChain {
   SmallVector<memref::DeallocOp> deadDeallocs;
 };
 
-bool matchFlashAttentionChain(linalg::BatchMatmulOp bmm1,
-                              FlashAttentionChain &chain);
-void rewriteFlashAttentionBlocks(ModuleOp module, bool verifyFP16);
+bool matchAttentionChain(linalg::BatchMatmulOp bmm1, AttentionChain &chain);
+void rewriteTiledAttention(ModuleOp module, bool verifyFP16);
 
 // Shared by the standalone GEMM, patch embedding and attention paths.
 void insertFP16IMECheck(RewriterBase &rewriter, Location loc, ModuleOp module,
                         bool a100, func::FuncOp caller);
-inline bool isTransposeBBatchMatmul(linalg::BatchMatmulOp op) {
-  auto maps = op.getIndexingMapsArray();
-  if (maps.size() != 3)
-    return false;
-  auto ctx = op.getContext();
-  auto b = getAffineDimExpr(0, ctx);
-  auto m = getAffineDimExpr(1, ctx);
-  auto n = getAffineDimExpr(2, ctx);
-  auto k = getAffineDimExpr(3, ctx);
-  return maps == SmallVector<AffineMap>{AffineMap::get(4, 0, {b, m, k}, ctx),
-                                        AffineMap::get(4, 0, {b, n, k}, ctx),
-                                        AffineMap::get(4, 0, {b, m, n}, ctx)};
-}
-
 inline Value createZeroCopyTransposedView(OpBuilder &builder, Location loc,
                                           Value src) {
   AffineExpr d0 = builder.getAffineDimExpr(0);

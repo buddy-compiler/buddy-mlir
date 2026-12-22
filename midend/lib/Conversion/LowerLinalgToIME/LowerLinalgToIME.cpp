@@ -23,12 +23,10 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
-#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
@@ -1841,7 +1839,7 @@ public:
       llvm::cl::init(false)};
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<IMEDialect, math::MathDialect>();
+    registry.insert<IMEDialect>();
     registry.insert<linalg::LinalgDialect>();
     registry.insert<scf::SCFDialect>();
     registry.insert<arith::ArithDialect>();
@@ -1918,7 +1916,8 @@ public:
 
   LogicalResult matchAndRewrite(linalg::BatchMatmulOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!op.hasPureBufferSemantics() || !isTransposeBBatchMatmul(op))
+    if (!op.hasPureBufferSemantics() ||
+        !isa<linalg::BatchMatmulTransposeBOp>(op.getOperation()))
       return failure();
     Location loc = op.getLoc();
     Value A = op.getInputs()[0];
@@ -2387,7 +2386,7 @@ void LowerLinalgToIMEPass::runOnOperation() {
     if (patchEmbedding)
       rewritePatchEmbeddingConvs(module, verifyFP16);
     if (fuseAttention)
-      rewriteFlashAttentionBlocks(module, verifyFP16);
+      rewriteTiledAttention(module, verifyFP16);
   }
   patterns.add<MatmulToIMELowering>(context, k3, matmulShapes, packedVectorSize,
                                     parallelTiles, verifyFP16, a100FP16,

@@ -52,32 +52,29 @@ except ValueError as e:
   mapfile -t a100_llc_attrs <<< "$a100_out"
   LLC_ATTRS+=("${a100_llc_attrs[@]}")
   tosa="builtin.module(func.func(tosa-to-linalg-named),func.func(tosa-to-linalg),func.func(tosa-to-tensor),func.func(tosa-to-arith))"
-  fusion=(-fuse-attention-softmax -fuse-prefill-elementwise=same-shape-only=true)
-  before_buffer=(-fuse-prefill-elementwise=same-shape-only=true
+  before_buffer=(-fuse-prefill-elementwise=same-shape-only
                  -eliminate-large-zero-constants -fuse-matmul-transpose-b)
   metadata=(-expand-strided-metadata)
-  ime="-lower-linalg-to-ime=target=k3 a100-fp16=true a100-gemm=true verify-fp16=true"
   case "${BUDDY_STAGE:?missing graph stage}" in
     prefill)
-      layout=-staticize-memref-layout
-      ime+=" fuse-attention=true patch-embedding=true"
+      fusion=(-fuse-attention-softmax -fuse-prefill-elementwise=same-shape-only)
+      compute=(-staticize-memref-layout
+               "-lower-linalg-to-ime=target=k3 a100-fp16 a100-gemm verify-fp16 fuse-attention patch-embedding"
+               -lower-ime=target=k3 -lower-vector-softmax-erf=approximate-erf)
       loops=(-convert-linalg-to-affine-loops -affine-parallelize -lower-affine)
       ;;
     decode)
       # Preserve per-layer cache offsets and keep reductions serial.
-      layout=-assume-tight-memref-layout
+      compute=(-assume-tight-memref-layout
+               "-matmul-transpose-b-vectorization-decode=vector-size=32 unroll=2 n-tile=4")
       loops=(-convert-linalg-to-loops)
       ;;
     *) echo "Unknown PaddleOCR stage: $BUDDY_STAGE" >&2; exit 1 ;;
   esac
-  compute=("$layout" "$ime" -lower-ime=target=k3
-           -lower-vector-softmax-erf=approximate-erf=true
-           "-matmul-transpose-b-vectorization-decode=vector-size=32 unroll=2 n-tile=4"
-           -expand-strided-metadata -matmul-vectorization-decode=vector-size=64
-           "-matmul-vectorization-blis=vector-size=64 target-vlen-bits=1024"
-           -batchmatmul-optimize=vector-size=64
-           "-batchmatmul-transpose-b-vectorization=vector-size=64 parallel=true"
-           -approximate-vector-exp "${loops[@]}" "-convert-scf-to-openmp=num-threads=$THREADS")
+  compute+=(-expand-strided-metadata
+            "-matmul-vectorization-blis=vector-size=64 target-vlen-bits=1024"
+            -batchmatmul-optimize=vector-size=64 -approximate-vector-exp
+            "${loops[@]}" "-convert-scf-to-openmp=num-threads=$THREADS")
 fi
 
 if [[ "$USE_IME" == ON ]]; then

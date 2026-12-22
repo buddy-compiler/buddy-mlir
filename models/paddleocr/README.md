@@ -77,7 +77,7 @@ PaddleOCR K3 IME requires `kv_cache=true` for these stages.
 Each stage has a forward wrapper and a compute subgraph. Both wrappers use
 the same parameter order and offsets in `arg0.data` and `arg1.data`.
 CMake supplies `BUDDY_STAGE` and `BUDDY_GRAPH_KIND` to the lowering script.
-The K3 lowering script enables attention and patch fusion only for prefill.
+Only prefill runs IME lowering, including tiled attention and patch projection.
 Decode requires a tight layout with preserved offsets and disables affine
 parallelization to keep its reductions serial.
 
@@ -90,9 +90,12 @@ reading either graph's results. The F32 single-forward path needs no KV file.
 
 The K3 pipeline folds single-use RHS transposes on tensors before
 bufferization. It opts into same-shape elementwise fusion, patch projection,
-and tiled attention with FP32 softmax. The attention kernel requires an
-explicit last-axis softmax, neutral accumulators and private intermediate
-buffers. The output must be a fresh allocation with no use before the
+and tiled attention. Each eight-row query tile reuses the packed keys and
+values. The existing `lower-vector-softmax-erf` pass normalizes each valid
+row in FP32 after scaling and masking, excluding packed padding. Sequences
+with fewer than 16 keys use the unfused path. Tiling requires an explicit
+last-axis softmax, neutral accumulators and private intermediate buffers.
+The output must be a fresh allocation with no use before the
 final fill, including through views that could overlap a broadcast mask.
 Other blocks follow the existing unfused lowering. Decode keeps
 strided KV subviews and uses the transposed-weight vector kernel for M=1.
@@ -153,9 +156,20 @@ For the F32 smoke test, run
 
 On SpacemiT K3 (A100 CPUs 8–15, eight threads, VLEN 1024), we ran
 `buddy-cli` with `--no-stats`, the fixed `OCR:` prompt and FP16 packages
-built with LLVM `163d6a753b58`. The baseline is the previous FP16 package
-at `e7749f4b`. After one warmup per package and input, we alternated baseline
-and updated packages for two measured runs each. The table reports medians.
+built with LLVM `163d6a753b58`.
+
+On a seven-line Chinese image, both the original tiled kernel (`71309e00`)
+and the shared vector softmax produced the same 125 characters and line
+breaks. All 95 tokens matched greedy PyTorch FP16 through EOS. First-step
+logits differed slightly between kernels (maximum absolute difference
+0.0625). After one warmup each, we alternated three runs per package.
+Median prefill time changed from 28.06 to 27.83 s, image-to-text time from
+68.48 to 68.27 s and CLI wall time from 71.87 to 71.64 s. The CLI ranges
+overlapped (71.64–72.42 s and 71.49–72.12 s).
+
+The earlier output-length comparison below used `e7749f4b` as the baseline
+and `645f157c` as the updated build. We warmed up each package once per input
+and alternated two measured runs each. The table reports medians.
 CLI wall time includes startup, model loading, image input and text output.
 Throughput is the reciprocal of CLI wall time for one image per process.
 
