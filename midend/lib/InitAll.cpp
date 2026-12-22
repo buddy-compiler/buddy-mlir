@@ -15,6 +15,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "buddy-mlir-c/InitAll.h"
+#include "Conversion/LowerLinalgToAME/LowerLinalgToAME.h"
 
 #include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -55,6 +56,8 @@ void registerLowerLinalgToGemminiPass();
 void registerLowerLinalgToIMEPass();
 void registerLowerIMEPass();
 void registerLowerXSAIAMEPass();
+void registerLinalgToXSAIAMEPass();
+void registerLinalgTensorMatmulPadTilePass();
 void registerLowerRVVPass();
 void registerLowerVectorExpPass();
 void registerLinalgToVIRPass();
@@ -137,10 +140,13 @@ void mlir::buddy::registerAllPasses() {
 #endif
   mlir::buddy::registerLowerGemminiPass();
   mlir::buddy::registerLowerLinalgToBOSCAMEPass();
+  mlir::buddy::registerLowerLinalgToAMEPass();
   mlir::buddy::registerLowerLinalgToGemminiPass();
   mlir::buddy::registerLowerLinalgToIMEPass();
   mlir::buddy::registerLowerIMEPass();
   mlir::buddy::registerLowerXSAIAMEPass();
+  mlir::buddy::registerLinalgToXSAIAMEPass();
+  mlir::buddy::registerLinalgTensorMatmulPadTilePass();
   mlir::buddy::registerLowerRVVPass();
   mlir::buddy::registerLowerVectorExpPass();
   mlir::buddy::registerLinalgToVIRPass();

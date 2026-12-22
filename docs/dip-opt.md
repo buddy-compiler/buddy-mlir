@@ -35,8 +35,8 @@ Effects of above mentioned boundary extrapolation methods are as follows :
 
 An example depicting the syntax of created API is :
  ```mlir
-   dip.corr_2d boundaryOption %input, %kernel, %output, %centerX, %centerY, %constantValue :
-               memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, index, index, index
+   dip.corr_2d <CONSTANT_PADDING> %input, %kernel, %output, %centerX, %centerY, %constantValue :
+               memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, index, index, f32
  ```
  where :
   - input : First argument for 2D correlation.
@@ -44,8 +44,8 @@ An example depicting the syntax of created API is :
   - output : Container for storing the result of 2D correlation.
   - centerX : x co-ordinate of anchor point
   - centerY : y co-ordinate of anchor point
-  - constantValue : Value of constant which is to be used in padding during `CONSTANT_PADDING` boundary extrapolation.
-  - boundaryOption : Specifies desired type of boundary extrapolation. Permissible values are `CONSTANT_PADDING` and `REPLICATE_PADDING`.
+  - constantValue : Value of constant which is to be used in padding during `CONSTANT_PADDING` boundary extrapolation (integer or float type).
+  - boundaryOption : Specifies desired type of boundary extrapolation. Permissible values are `<CONSTANT_PADDING>` and `<REPLICATE_PADDING>`.
 
 #### Algorithm :
 We use a modified version of coefficient broadcasting and strip mining(CBSM)
@@ -134,18 +134,19 @@ erosion_2d follows an approach similar to correlation_2d except the minimum elem
 
 An example depicting the syntax of created API is :
  ```mlir
-   dip.erosion_2d boundaryOption %input, %kernel, %output, %centerX, %centerY, %constantValue, %copymemref :
-               memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, index, index, index, memref<3x3xf32>
+   dip.erosion_2d <CONSTANT_PADDING> %input, %kernel, %output, %copymemref, %centerX, %centerY, %iterations, %constantValue :
+                  memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, index, index, index, f32
  ```
  where :
   - input : First argument for 2D erosion.
   - kernel : Second argument for 2D erosion.
   - output : Container for storing the result of 2D erosion.
+  - copymemref : Intermediate memref to reinitialize the output container after every iteration.
   - centerX : x co-ordinate of anchor point
   - centerY : y co-ordinate of anchor point
-  - constantValue : Value of constant which is to be used in padding during `CONSTANT_PADDING` boundary extrapolation.
-  - copymemref : Intermidiate memref to reinitialize the output container after every iteration.
-  - boundaryOption : Specifies desired type of boundary extrapolation. Permissible values are `CONSTANT_PADDING` and `REPLICATE_PADDING`.
+  - iterations : Number of times erosion is applied.
+  - constantValue : Value of constant which is to be used in padding during `CONSTANT_PADDING` boundary extrapolation (integer or float type).
+  - boundaryOption : Specifies desired type of boundary extrapolation. Permissible values are `<CONSTANT_PADDING>` and `<REPLICATE_PADDING>`.
 
 #### 2 . 2D Dilation(dilation_2d)
 
@@ -153,18 +154,19 @@ dilation_2d follows an approach similar to correlation_2d except the maximum ele
 
 An example depicting the syntax of created API is :
  ```mlir
-   dip.dilation_2d boundaryOption %input, %kernel, %output, %centerX, %centerY, %constantValue, %copymemref :
-               memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, index, index, index, memref<3x3xf32>
+   dip.dilation_2d <CONSTANT_PADDING> %input, %kernel, %output, %copymemref, %centerX, %centerY, %iterations, %constantValue :
+                   memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, index, index, index, f32
  ```
  where :
   - input : First argument for 2D dilation.
   - kernel : Second argument for 2D dilation.
   - output : Container for storing the result of 2D dilation.
+  - copymemref : Intermediate memref to reinitialize the output container after every iteration.
   - centerX : x co-ordinate of anchor point
   - centerY : y co-ordinate of anchor point
-  - constantValue : Value of constant which is to be used in padding during `CONSTANT_PADDING` boundary extrapolation.
-  - copymemref : Intermidiate memref to reinitialize the output container after every iteration.
-  - boundaryOption : Specifies desired type of boundary extrapolation. Permissible values are `CONSTANT_PADDING` and `REPLICATE_PADDING`.
+  - iterations : Number of times dilation is applied.
+  - constantValue : Value of constant which is to be used in padding during `CONSTANT_PADDING` boundary extrapolation (integer or float type).
+  - boundaryOption : Specifies desired type of boundary extrapolation. Permissible values are `<CONSTANT_PADDING>` and `<REPLICATE_PADDING>`.
 
   #### 3 . 2D Opening(opening_2d)
 
@@ -173,20 +175,21 @@ An example depicting the syntax of created API is :
 
   An example depicting the syntax of created API is :
  ```mlir
-   dip.opening_2d boundaryOption %input, %kernel, %output, %output1, %centerX, %centerY, %constantValue, %copymemref, %copymemref1 :
-               memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<3x3xf32>, index, index, index, memref<3x3xf32>, memref<3x3xf32>
+   dip.opening_2d <CONSTANT_PADDING> %input, %kernel, %output, %output1, %copymemref, %copymemref1, %centerX, %centerY, %iterations, %constantValue :
+                  memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, index, index, index, f32
  ```
  where :
   - input : First argument for 2D opening.
   - kernel : Second argument for 2D opening.
   - output : Container for storing the final result of 2D opening.
-  - output1 : Intermidiate container to store the output of erosion sub-part in opening operation
+  - output1 : Intermediate container to store the output of erosion sub-part in opening operation.
+  - copymemref : Intermediate memref to reinitialize the output container after every iteration (used in erosion sub-part).
+  - copymemref1 : Intermediate memref to reinitialize the output container after every iteration (used in dilation sub-part).
   - centerX : x co-ordinate of anchor point
   - centerY : y co-ordinate of anchor point
-  - constantValue : Value of constant which is to be used in padding during `CONSTANT_PADDING` boundary extrapolation.
-  - copymemref : Intermidiate memref to reinitialize the output container after every iteration.(used in erosion sub-part)
-  - copymemref1 : INtermidiate memref to reinitialize the output container after every iteration.(used in dilation sub-part)
-  - boundaryOption : Specifies desired type of boundary extrapolation. Permissible values are `CONSTANT_PADDING` and `REPLICATE_PADDING`.
+  - iterations : Number of times the morphological operation is applied.
+  - constantValue : Value of constant which is to be used in padding during `CONSTANT_PADDING` boundary extrapolation (integer or float type).
+  - boundaryOption : Specifies desired type of boundary extrapolation. Permissible values are `<CONSTANT_PADDING>` and `<REPLICATE_PADDING>`.
 
   #### 4 . 2D Closing(closing_2d)
 
@@ -196,20 +199,21 @@ An example depicting the syntax of created API is :
 
 An example depicting the syntax of created API is :
  ```mlir
-   dip.closing_2d boundaryOption %input, %kernel, %output, %output1, %centerX, %centerY, %constantValue, %copymemref, %copymemref1 :
-               memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<3x3xf32>, index, index, index, memref<3x3xf32>, memref<3x3xf32>
+   dip.closing_2d <CONSTANT_PADDING> %input, %kernel, %output, %output1, %copymemref, %copymemref1, %centerX, %centerY, %iterations, %constantValue :
+                  memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, index, index, index, f32
  ```
  where :
   - input : First argument for 2D closing.
   - kernel : Second argument for 2D closing.
   - output : Container for storing the final result of 2D closing.
-  - output1 : Intermidiate container to store the output of dilation sub-part in closing operation
+  - output1 : Intermediate container to store the output of dilation sub-part in closing operation.
+  - copymemref : Intermediate memref to reinitialize the output container after every iteration (used in dilation sub-part).
+  - copymemref1 : Intermediate memref to reinitialize the output container after every iteration (used in erosion sub-part).
   - centerX : x co-ordinate of anchor point
   - centerY : y co-ordinate of anchor point
-  - constantValue : Value of constant which is to be used in padding during `CONSTANT_PADDING` boundary extrapolation.
-  - copymemref : Intermidiate memref to reinitialize the output container after every iteration.(used in dilation sub-part)
-  - copymemref1 : INtermidiate memref to reinitialize the output container after every iteration.(used in erosion sub-part)
-  - boundaryOption : Specifies desired type of boundary extrapolation. Permissible values are `CONSTANT_PADDING` and `REPLICATE_PADDING`.
+  - iterations : Number of times the morphological operation is applied.
+  - constantValue : Value of constant which is to be used in padding during `CONSTANT_PADDING` boundary extrapolation (integer or float type).
+  - boundaryOption : Specifies desired type of boundary extrapolation. Permissible values are `<CONSTANT_PADDING>` and `<REPLICATE_PADDING>`.
 
   #### 5 . 2D TopHat(tophat_2d)
 
@@ -219,21 +223,23 @@ An example depicting the syntax of created API is :
 
   An example depicting the syntax of created API is :
  ```mlir
-   dip.tophat_2d boundaryOption %input, %kernel, %output, %output1, %output2, %centerX, %centerY, %constantValue, %copymemref, %copymemref1 :
-               memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<3x3xf32>, memref<3x3xf32>, index, index, index, memref<3x3xf32>, memref<3x3xf32>
+   dip.tophat_2d <CONSTANT_PADDING> %input, %kernel, %output, %output1, %output2, %input1, %copymemref, %copymemref1, %centerX, %centerY, %iterations, %constantValue :
+                 memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, index, index, index, f32
  ```
  where :
   - input : First argument for 2D tophat.
   - kernel : Second argument for 2D tophat.
   - output : Container for storing the final result of 2D tophat.
-  - output1 : Intermidiate container to store the output of erosion sub-part in tophat operation.
-  - output2 : Intermidiate container to store the output of the dilation sub-part in tophat operation.
+  - output1 : Intermediate container to store the output of erosion sub-part in tophat operation.
+  - output2 : Intermediate container to store the output of the dilation sub-part in tophat operation.
+  - input1 : Intermediate copy of the input image used when computing the difference.
+  - copymemref : Intermediate memref to reinitialize the output container after every iteration (used in erosion sub-part).
+  - copymemref1 : Intermediate memref to reinitialize the output container after every iteration (used in dilation sub-part).
   - centerX : x co-ordinate of anchor point
   - centerY : y co-ordinate of anchor point
-  - constantValue : Value of constant which is to be used in padding during `CONSTANT_PADDING` boundary extrapolation.
-  - copymemref : Intermidiate memref to reinitialize the output container after every iteration.(used in erosion sub-part)
-  - copymemref1 : INtermidiate memref to reinitialize the output container after every iteration.(used in dilation sub-part)
-  - boundaryOption : Specifies desired type of boundary extrapolation. Permissible values are `CONSTANT_PADDING` and `REPLICATE_PADDING`.
+  - iterations : Number of times the morphological operation is applied.
+  - constantValue : Value of constant which is to be used in padding during `CONSTANT_PADDING` boundary extrapolation (integer or float type).
+  - boundaryOption : Specifies desired type of boundary extrapolation. Permissible values are `<CONSTANT_PADDING>` and `<REPLICATE_PADDING>`.
 
   #### 6 . 2D BottomHat(bottomhat_2d)
 
@@ -242,42 +248,46 @@ An example depicting the syntax of created API is :
 
   An example depicting the syntax of created API is :
  ```mlir
-   dip.bottomhat_2d boundaryOption %input, %kernel, %output, %output1, %output2, %centerX, %centerY, %constantValue, %copymemref, %copymemref1 :
-               memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<3x3xf32>, memref<3x3xf32>, index, index, index, memref<3x3xf32>, memref<3x3xf32>
+   dip.bottomhat_2d <CONSTANT_PADDING> %input, %kernel, %output, %output1, %output2, %input1, %copymemref, %copymemref1, %centerX, %centerY, %iterations, %constantValue :
+                    memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, index, index, index, f32
  ```
  where :
   - input : First argument for 2D bottomhat.
   - kernel : Second argument for 2D bottomhat.
   - output : Container for storing the final result of 2D bottomhat.
-  - output1 : Intermidiate container to store the output of dilation sub-part in bottomhat operation.
-  - output2 : Intermidiate container to store the output of the erosion sub-part in bottomhat operation.
+  - output1 : Intermediate container to store the output of dilation sub-part in bottomhat operation.
+  - output2 : Intermediate container to store the output of the erosion sub-part in bottomhat operation.
+  - input1 : Intermediate copy of the input image used when computing the difference.
+  - copymemref : Intermediate memref to reinitialize the output container after every iteration (used in dilation sub-part).
+  - copymemref1 : Intermediate memref to reinitialize the output container after every iteration (used in erosion sub-part).
   - centerX : x co-ordinate of anchor point
   - centerY : y co-ordinate of anchor point
-  - constantValue : Value of constant which is to be used in padding during `CONSTANT_PADDING` boundary extrapolation.
-  - copymemref : Intermidiate memref to reinitialize the output container after every iteration.(used in dilation sub-part)
-  - copymemref1 : INtermidiate memref to reinitialize the output container after every iteration.(used in erosion sub-part)
-  - boundaryOption : Specifies desired type of boundary extrapolation. Permissible values are `CONSTANT_PADDING` and `REPLICATE_PADDING`.
+  - iterations : Number of times the morphological operation is applied.
+  - constantValue : Value of constant which is to be used in padding during `CONSTANT_PADDING` boundary extrapolation (integer or float type).
+  - boundaryOption : Specifies desired type of boundary extrapolation. Permissible values are `<CONSTANT_PADDING>` and `<REPLICATE_PADDING>`.
 
   #### 7. 2D MorphGrad(morphgrad_2d)
 
-  MorphGrad Trabsformation is defined as subtracting erosion of an image from the dilation of an image.
+  MorphGrad Transformation is defined as subtracting erosion of an image from the dilation of an image.
 
   morphgrad(image) = dilation(image) - erosion(image)
 
   An example depicting the syntax of created API is :
  ```mlir
-   dip.morphgrad_2d boundaryOption %input, %kernel, %output, %output1, %output2, %centerX, %centerY, %constantValue, %copymemref, %copymemref1 :
-               memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<3x3xf32>, memref<3x3xf32>, index, index, index, memref<3x3xf32>, memref<3x3xf32>
+   dip.morphgrad_2d <CONSTANT_PADDING> %input, %kernel, %output, %output1, %output2, %input1, %copymemref, %copymemref1, %centerX, %centerY, %iterations, %constantValue :
+                    memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>, index, index, index, f32
  ```
  where :
   - input : First argument for 2D morphgrad.
   - kernel : Second argument for 2D morphgrad.
   - output : Container for storing the final result of 2D morphgrad.
-  - output1 : Intermidiate container to store the output of dilation sub-part in morphgrad operation.
-  - output2 : Intermidiate container to store the output of the erosion sub-part in morphgrad operation.
+  - output1 : Intermediate container to store the output of dilation sub-part in morphgrad operation.
+  - output2 : Intermediate container to store the output of the erosion sub-part in morphgrad operation.
+  - input1 : Intermediate copy of the input image used for the second morphological branch.
+  - copymemref : Intermediate memref to reinitialize the output container after every iteration (used in dilation sub-part).
+  - copymemref1 : Intermediate memref to reinitialize the output container after every iteration (used in erosion sub-part).
   - centerX : x co-ordinate of anchor point
   - centerY : y co-ordinate of anchor point
-  - constantValue : Value of constant which is to be used in padding during `CONSTANT_PADDING` boundary extrapolation.
-  - copymemref : Intermidiate memref to reinitialize the output container after every iteration.(used in dilation sub-part)
-  - copymemref1 : INtermidiate memref to reinitialize the output container after every iteration.(used in erosion sub-part)
-  - boundaryOption : Specifies desired type of boundary extrapolation. Permissible values are `CONSTANT_PADDING` and `REPLICATE_PADDING`.
+  - iterations : Number of times the morphological operation is applied.
+  - constantValue : Value of constant which is to be used in padding during `CONSTANT_PADDING` boundary extrapolation (integer or float type).
+  - boundaryOption : Specifies desired type of boundary extrapolation. Permissible values are `<CONSTANT_PADDING>` and `<REPLICATE_PADDING>`.

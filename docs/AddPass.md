@@ -1,10 +1,10 @@
 ## Add Pass in the midend
 
-This document uses `BatchMatMul` as an example to demonstrate the complete process of how to add an optimization for a particular operator to the midrange in a buddy project.
+This guide uses `BatchMatMul` to show how to add an optimization pass to the Buddy-MLIR midend.
 
 ### Implement and test the `kernel` function file
 
-1. Determine the operator to be optimized from the mlir representing the computation graph, and implement the `kernel` function using the syntax of the mlir based on the operator, as an example of using this operator.
+1. Identify the operation you want to optimize in the MLIR computation graph. Write a `kernel` function that uses this operation. In this example, the operation is `linalg.batch_matmul`.
 
    ```mlir
    // linalg-batchmatmul-f32.mlir
@@ -21,9 +21,9 @@ This document uses `BatchMatMul` as an example to demonstrate the complete proce
    }
    ```
 
-   where `@printMemrefF32` is used to print 1D vectors.
+   Here, `@printMemrefF32` prints the contents of the output buffer.
 
-2. Implement the main function, call the `kernel` function, and test that it executes correctly and is used as a source file.
+2. Write a `main` function that initializes the input and output buffers and calls the kernel.
 
    ```mlir
    // linalg-batchmatmul-f32.mlir
@@ -48,7 +48,7 @@ This document uses `BatchMatMul` as an example to demonstrate the complete proce
    }
    ```
 
-3. Add build rules and validation data to ensure check-buddy passes checks correctly.
+3. Add `RUN` directives to run the example and `CHECK` directives to verify its output with FileCheck as part of `check-buddy`.
 
    ```mlir
    // linalg-batchmatmul-f32.mlir
@@ -86,7 +86,7 @@ This document uses `BatchMatMul` as an example to demonstrate the complete proce
    ...
    ```
 
-4. Add build rules to makefile for building source mlir files(linalg-batchmatmul-f32.mlir).
+4. Add targets to the makefile to lower, run, and compile `linalg-batchmatmul-f32.mlir`.
 
    ```makefile
 
@@ -168,7 +168,7 @@ For the full source code, please check [batchmatmul-f32.mlir](../examples/BuddyM
 
 ### Implementing optimized handwritten mlir files
 
-1. The optimized mlir code is implemented manually using the syntax of mlir based on the characteristics and ways of computing the operators in `kernel`through various optimizations.
+1. Write an optimized version of `kernel` by hand in MLIR. In this example, the inner loop uses vector operations to compute multiple output elements at a time.
 
    ```mlir
    // batchmatmul-vectorization.mlir
@@ -221,17 +221,15 @@ For the full source code, please check [batchmatmul-f32.mlir](../examples/BuddyM
    }
    ```
 
-2. Implement the rest of the target mlir file(batchmatmul-vectorization.mlir) as described in [Implement and test the kernel function file](#Implement and test the kernel function file) and add the build rules for the target mlir file.
+2. Implement the rest of the target mlir file(batchmatmul-vectorization.mlir) as described in [Implement and test the kernel function file](#implement-and-test-the-kernel-function-file) and add the build rules for the target mlir file.
 
-3. Verify the correctness of the manually optimized mlir file.
-
-   * *Generally by comparing the data printed from the two files before and after optimization*
+3. Run the original and optimized kernels with the same inputs and compare their printed results.
 
 For the full source code, please check [batchmatmul-vectorization.mlir](../examples/BuddyMatmul/batchmatmul-vectorization.mlir) and [makefile](../examples/BuddyMatmul/makefile)
 
 ### Implement Pass
 
-1. According to the optimized mlir file implemented in [Implementing optimized handwritten mlir files](#Implementing optimized handwritten mlir files), use the C interface provided by MLIR to complete the lowering pass from the source Op to the target Op.
+1. According to the optimized mlir file implemented in [Implementing optimized handwritten mlir files](#implementing-optimized-handwritten-mlir-files), use the C interface provided by MLIR to complete the lowering pass from the source Op to the target Op.
 
    ```Cpp
    // BatchMatMulOptimize.cpp

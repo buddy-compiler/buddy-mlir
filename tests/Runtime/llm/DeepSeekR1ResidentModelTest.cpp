@@ -59,8 +59,8 @@ int main(int argc, char **argv) {
         custom ? std::vector<int>{151646, 151644, 32, 151643, 151645}
                : std::vector<int>{32};
     const std::vector<int> generated =
-        custom ? raw : std::vector<int>{151646, 151646, 151644, 32,
-                                        151645, 151648, 198};
+        custom ? raw
+               : std::vector<int>{151646, 151644, 32, 151645, 151648, 198};
 
     for (bool addSpecial : {false, true}) {
       for (bool countOnly : {false, true}) {

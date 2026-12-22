@@ -33,6 +33,7 @@ target_link_libraries(buddy-opt
   LowerDAPPass
   BuddyTile
   BuddyTrace
+  BuddyRVUK
   LowerLinalgToTilePass
   ${BuddyOptExtraLibs}
   ExtendDAPPass
@@ -51,9 +52,11 @@ target_link_libraries(buddy-opt
   BuddyGemmini
   LowerGemminiPass
   LowerLinalgToBOSCAMEPass
+  LowerLinalgToAMEPass
   BuddyKernelContract
   LowerLinalgToGemminiPass
   LowerLinalgToIMEPass
+  LinalgToXSAIAMEPass
   BuddyIME
   BuddyIMETransforms
   LowerIMEPass

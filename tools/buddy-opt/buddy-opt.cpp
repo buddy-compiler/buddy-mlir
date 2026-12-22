@@ -18,6 +18,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "Conversion/LowerLinalgToAME/LowerLinalgToAME.h"
 #include "mlir/Dialect/Bufferization/Transforms/Passes.h"
 #include "mlir/Dialect/Linalg/Passes.h"
 #include "mlir/IR/Dialect.h"
@@ -46,6 +47,7 @@
 #include "DAP/DAPOps.h"
 #include "DIP/DIPDialect.h"
 #include "DIP/DIPOps.h"
+#include "RVUK/RVUK.h"
 #include "Tile/TileDialect.h"
 #include "Tile/TileOps.h"
 #include "Trace/TraceDialect.h"
@@ -124,6 +126,8 @@ void registerLowerLinalgToGemminiPass();
 void registerLowerLinalgToIMEPass();
 void registerLowerIMEPass();
 void registerLowerXSAIAMEPass();
+void registerLinalgToXSAIAMEPass();
+void registerLinalgTensorMatmulPadTilePass();
 void registerLowerAMEPass();
 void registerLowerXTAMEPass();
 void registerLowerBOSCAMEPass();
@@ -136,6 +140,8 @@ void registerConvertStridedMemrefCopyToLinalgPass();
 void registerLegalizeShmemOutliningPass();
 void registerMatMulTransposeBVecPass();
 void registerMatMulTransposeBVecDecodePass();
+void registerVectorizeFP16BatchMatmulPass();
+void registerFuseMatMulTransposeBPass();
 void registerLegalizeShmemOutliningPass();
 void registerVIRSchedulePass();
 void registerVIRToVectorPass();
@@ -145,6 +151,8 @@ void registerMatMulVectorizationBLISPass();
 void registerSimplifyTosaReshapePass();
 void registerSiLUFusionPass();
 void registerVectorExpApproximationPass();
+void registerFuseAttentionSoftmaxPass();
+void registerLowerVectorSoftmaxErfPass();
 void registerPrefillElementwiseFusionPass();
 void registerSimplifyTosaMatmulScalarPass();
 void registerElideMaskedTileCopiesPass();
@@ -170,6 +178,7 @@ void registerBOSCAMEPlanEmissionPasses();
 int main(int argc, char **argv) {
   // Register all MLIR passes.
   mlir::registerAllPasses();
+  buddy::rvuk::registerGemmPasses();
   mlir::buddy::registerPointwiseConvToGemmPass();
   // Register Vectorization of Convolution.
   mlir::buddy::registerConvVectorizationPass();
@@ -196,11 +205,14 @@ int main(int argc, char **argv) {
 #endif
   mlir::buddy::registerLowerGemminiPass();
   mlir::buddy::registerLowerLinalgToBOSCAMEPass();
+  mlir::buddy::registerLowerLinalgToAMEPass();
   mlir::buddy::registerLowerLinalgToGemminiPass();
   mlir::buddy::registerLowerLinalgToIMEPass();
   mlir::buddy::registerLowerIMEPass();
   mlir::buddy::registerLowerAMEPass();
   mlir::buddy::registerLowerXSAIAMEPass();
+  mlir::buddy::registerLinalgToXSAIAMEPass();
+  mlir::buddy::registerLinalgTensorMatmulPadTilePass();
   mlir::buddy::registerLowerXTAMEPass();
   mlir::buddy::registerLowerBOSCAMEPass();
   mlir::buddy::registerLowerBOSCAMETilePass();
@@ -236,6 +248,8 @@ int main(int argc, char **argv) {
   mlir::buddy::registerStaticizeMemRefLayoutPass();
   mlir::buddy::registerMatMulTransposeBVecPass();
   mlir::buddy::registerMatMulTransposeBVecDecodePass();
+  mlir::buddy::registerVectorizeFP16BatchMatmulPass();
+  mlir::buddy::registerFuseMatMulTransposeBPass();
   mlir::buddy::registerVIRSchedulePass();
   mlir::buddy::registerVIRToVectorPass();
   mlir::buddy::registerLinalgToVIRPass();
@@ -256,6 +270,8 @@ int main(int argc, char **argv) {
   mlir::buddy::registerConvertTraceToLLVMPass();
   mlir::buddy::registerSiLUFusionPass();
   mlir::buddy::registerVectorExpApproximationPass();
+  mlir::buddy::registerFuseAttentionSoftmaxPass();
+  mlir::buddy::registerLowerVectorSoftmaxErfPass();
   mlir::buddy::registerPrefillElementwiseFusionPass();
   // Register gpu passes
   mlir::buddy::registerConvertMemcpyToGPUPass();
@@ -281,6 +297,7 @@ int main(int argc, char **argv) {
                   buddy::ame::AMEDialect,
                   buddy::tile::TileDialect,
                   buddy::trace::BuddyTraceDialect,
+                  buddy::rvuk::RVUKDialect,
                   buddy::ime::IMEDialect,
                   buddy::xsaiame::XSAIAMEDialect>();
   // clang-format on
