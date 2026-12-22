@@ -39,6 +39,7 @@ ABI_FIELDS = MODEL_FIELDS + (
     "params_size",
     "params_f32_size",
     "num_image_patches",
+    "num_image_tokens",
     "patch_size",
 )
 
@@ -63,6 +64,18 @@ def kv_abi(spec, model_config=None):
         dims[name] = value
     if dims["max_seq_len"] >= dims["max_cache_len"]:
         raise ValueError("max_cache_len must exceed max_seq_len")
+    # The trace bakes in both the patch order and the prompt tensors.
+    grid = spec.get("image_grid_thw")
+    if (
+        not isinstance(grid, list)
+        or len(grid) != 3
+        or any(type(n) is not int or n <= 0 for n in grid)
+        or grid[0] != 1
+        or grid[1] * grid[2] != dims["num_image_patches"]
+    ):
+        raise ValueError("Invalid image_grid_thw for the fixed OCR input")
+    dims["image_grid_thw"] = grid
+    dims["prompt"] = spec.get("prompt", "OCR:")
     return dims
 
 
@@ -86,7 +99,11 @@ def gen_manifest(
             raise ValueError(
                 "KV ABI mismatch: re-import the model for this spec"
             )
-        spec = {**spec, **exported_abi}
+        capacity = expected["max_cache_len"] - expected["max_seq_len"]
+        budget = spec.get("max_new_tokens", capacity)
+        if type(budget) is not int or not 0 < budget <= capacity:
+            raise ValueError("max_new_tokens must fit the available KV cache")
+        spec = {**spec, **exported_abi, "max_new_tokens": budget}
     elif exported_abi is not None:
         raise ValueError("Unexpected KV ABI for single forward")
     model_family = spec["model_family"]

@@ -2189,10 +2189,10 @@ static void rewritePatchEmbeddingConvs(ModuleOp module, bool verifyFP16) {
             W = inTy.getDimSize(2), C = inTy.getDimSize(3);
     int64_t N = filTy.getDimSize(0), KH = filTy.getDimSize(1),
             KW = filTy.getDimSize(2), FC = filTy.getDimSize(3);
-    if (H != KH || W != KW || C != FC || outTy.getDimSize(0) != M ||
-        outTy.getDimSize(1) != 1 || outTy.getDimSize(2) != 1 ||
-        outTy.getDimSize(3) != N || M < 8 || M % 8 != 0 || N < 32 ||
-        N % 32 != 0)
+    if (H <= 0 || W <= 0 || C <= 0 || H != KH || W != KW || C != FC ||
+        outTy.getDimSize(0) != M || outTy.getDimSize(1) != 1 ||
+        outTy.getDimSize(2) != 1 || outTy.getDimSize(3) != N || M < 8 ||
+        M % 8 != 0 || N < 32 || N % 32 != 0)
       continue;
 
     auto strides = conv.getStrides();

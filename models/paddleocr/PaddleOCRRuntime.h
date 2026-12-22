@@ -33,6 +33,8 @@ struct PaddleOCRResult {
   std::string decodedText;
   size_t logitsSeqLen = 1;
   double postprocessSeconds = 0.0;
+  double ocrSeconds = 0.0;
+  bool reachedEos = false;
 };
 
 PaddleOCRResult runPaddleOCR(const RunConfig &cfg);

@@ -359,8 +359,13 @@ if spec.get("sample_image"):
         raise RuntimeError(
             f"OCR input has {total_len} tokens; spec expects {spec['max_seq_len']}"
         )
-    if pixel_values.shape[0] != int(spec["num_image_patches"]):
-        raise RuntimeError("OCR patch count does not match spec")
+    patch = int(spec["patch_size"])
+    expected = (int(spec["num_image_patches"]), 3, patch, patch)
+    if tuple(pixel_values.shape) != expected:
+        raise RuntimeError(
+            f"OCR pixel_values shape {tuple(pixel_values.shape)} does not "
+            f"match {expected} from num_image_patches and patch_size"
+        )
     if n_img_tokens != int(spec["num_image_tokens"]):
         raise RuntimeError("OCR image token count does not match spec")
     for name, tensor, ext in (

@@ -281,7 +281,8 @@ struct Model {
                                     const std::string &prompt,
                                     double &forwardSeconds) const;
   PaddleOCRResult generate(void *prefillSym, void *decodeSym,
-                           const RunConfig &cfg) const;
+                           const RunConfig &cfg,
+                           const PaddleOCRTokenizer &tokenizer) const;
   PaddleOCRResult run(const RunConfig &cfg);
 };
 
@@ -350,7 +351,8 @@ std::vector<float> Model::executeForward(void *symbol, const RunConfig &cfg,
 }
 
 PaddleOCRResult Model::generate(void *prefillSym, void *decodeSym,
-                                const RunConfig &cfg) const {
+                                const RunConfig &cfg,
+                                const PaddleOCRTokenizer &tokenizer) const {
   const bool suppress = cfg.suppressStats;
   namespace fs = std::filesystem;
   const size_t weightBytes = paramsSize * sizeof(_Float16);
@@ -497,6 +499,13 @@ PaddleOCRResult Model::generate(void *prefillSym, void *decodeSym,
   out.decodeSeconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - td0)
           .count();
+  const auto postStart = std::chrono::steady_clock::now();
+  out.reachedEos = out.generatedTokens.back() == eosTokenId;
+  out.decodedText = tokenizer.decode(out.generatedTokens, eosTokenId);
+  const auto end = std::chrono::steady_clock::now();
+  out.postprocessSeconds =
+      std::chrono::duration<double>(end - postStart).count();
+  out.ocrSeconds = std::chrono::duration<double>(end - start).count();
   printLog("Decode complete", suppress);
   return out;
 }
@@ -611,14 +620,8 @@ PaddleOCRResult Model::run(const RunConfig &cfg) {
       throw std::runtime_error(
           "PaddleOCRRunner: missing _mlir_ciface_forward_decode");
 
-    out = generate(forward, forwardDecode, cfg);
-    const auto start = std::chrono::steady_clock::now();
-    out.decodedText = tokenizer.decode(out.generatedTokens, eosTokenId);
-    out.postprocessSeconds =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
-            .count();
+    out = generate(forward, forwardDecode, cfg, tokenizer);
   } else if (precision == "f16") {
-
     out.firstLogits =
         executeForward<_Float16>(forward, cfg, prompt, out.prefillSeconds);
   } else if (precision == "f32") {

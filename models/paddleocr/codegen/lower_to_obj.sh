@@ -85,7 +85,7 @@ if [[ "$USE_IME" == ON ]]; then
     "$LLVM_BIN/mlir-opt" -pass-pipeline "$tosa"
 else
   "$LLVM_BIN/mlir-opt" "$IN" -pass-pipeline "$tosa"
-fi | "$LLVM_BIN/mlir-opt" -test-linalg-transform-patterns=test-decompose-pad-tensor \
+fi \
   | "$BUDDY_OPT" "${fusion[@]}" \
       -arith-expand -eliminate-empty-tensors -convert-elementwise-to-linalg \
       "${before_buffer[@]}" -empty-tensor-to-alloc-tensor \

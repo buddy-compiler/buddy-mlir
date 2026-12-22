@@ -77,9 +77,10 @@ The K3 lowering script enables attention and patch fusion only for prefill.
 Decode requires a tight layout with preserved offsets and disables affine
 parallelization to keep its reductions serial.
 
-The importer checks the KV dimensions against the loaded model and writes
-`kv_abi.json` alongside the two graphs. CMake passes that file to the manifest
-generator via `--import-abi`. A missing or mismatched contract stops packaging.
+The importer verifies the KV dimensions against the checkpoint and the full
+pixel tensor shape against the processor output. It records these dimensions,
+the image grid, image token count and fixed prompt in `kv_abi.json`. The
+manifest generator rejects missing or stale metadata passed via `--import-abi`.
 The runner checks the shape and dense strides of logits, keys and values before
 reading either graph's results. The F32 single-forward path needs no KV file.
 
@@ -126,9 +127,16 @@ env OMP_NUM_THREADS=8 OMP_PROC_BIND=close OMP_PLACES=threads \
 
 The C++ runner resizes images to 560 × 280 pixels. It accepts PNG/JPEG
 files or a directory with all three fixed tensors and `pixel_values.f16`.
-The FP16 graph is specific to the prompt `OCR:`. Use `--no-stats` for JSON
-output alone. The JSON field `total_time_s` covers prefill and decode.
-Image preprocessing and token-to-text conversion are reported separately.
+The FP16 graph uses the fixed prompt `OCR:`. Generation stops at EOS or
+the available cache capacity (384 positions minus 213 prompt tokens gives
+171 generated tokens, including the first prediction). Set `--max-tokens N`
+to request a shorter output. A custom spec can set a smaller
+`max_new_tokens` budget. Rebuild older packages to remove the 64-token cap.
+
+Use `--no-stats` for JSON output alone. Check `finish_reason` for `eos` or
+`length` before using the text. `total_time_s` covers prefill and decode.
+`ocr_time_s` runs from image input through text decoding, including KV setup.
+Measure the whole CLI process separately to include startup and model loading.
 Set `BUDDY_PADDLEOCR_LOGITS_DUMP` to a file path to save the first prediction's
 103,424 logits as FP32 values for comparison with the reference.
 
@@ -137,23 +145,42 @@ For the F32 smoke test, run
 
 ### K3 validation
 
-With `specs/f16_k3.json`, the repository sample
-[`test_text.png`](../qwen3_vl/test_text.png) produced
-`Buddy MLIR\nQwen3-VL OCR\n2026`. One warmup and two measured processes
-used the same package, eight A100 cores, VLEN 1024, 213 prefill tokens
-and 18 decode steps including EOS. The three runs returned the same 19 IDs
-and identical first-step logits. All 19 IDs matched greedy FP16 generation
-from the original PyTorch model. First-step logits had cosine similarity
-0.999933 and maximum absolute difference 0.170 versus PyTorch. These
-measurements used LLVM `163d6a753b58`.
+On SpacemiT K3 (A100 CPUs 8–15, eight threads, VLEN 1024), we ran
+`buddy-cli` with `--no-stats`, the fixed `OCR:` prompt and FP16 packages
+built with LLVM `163d6a753b58`. The baseline is the previous FP16 package
+at `e7749f4b`. After one warmup per package and input, we alternated baseline
+and updated packages for two measured runs each. The table reports medians.
+CLI wall time includes startup, model loading, image input and text output.
+Throughput is the reciprocal of CLI wall time for one image per process.
 
-| Measured run | Prefill | Decode | Decode tokens/s | Prefill + decode |
-| --- | ---: | ---: | ---: | ---: |
-| 1 | 28.13 s | 7.57 s | 2.38 | 35.70 s |
-| 2 | 27.98 s | 7.71 s | 2.33 | 35.69 s |
+| Input and output limit | Package | Prefill | Decode | CLI wall | Images/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Sample](../qwen3_vl/test_text.png), 19 tokens | Baseline | 28.47 s | 7.65 s | 40.78 s | 0.0245 |
+| Sample, 19 tokens | Updated | 28.25 s | 7.54 s | 39.88 s | 0.0251 |
+| Six-line order, 64-token cap | Baseline | 27.87 s | 26.77 s | 58.72 s | 0.0170 |
+| Six-line order, 64-token cap | Updated | 27.99 s | 26.53 s | 58.57 s | 0.0171 |
+| Six-line order, 75 tokens to EOS | Updated | 27.70 s | 31.10 s | 62.85 s | 0.0159 |
 
-These graph timings exclude loading, image preprocessing and text decoding.
-This sample checks the fixed OCR path. It does not measure corpus accuracy.
+The two short-image CLI runs ranged from 39.51 to 42.05 s on the baseline
+and 39.65 to 40.10 s on the updated build. At 64 tokens the ranges were
+58.69–58.76 s and 58.55–58.59 s. The four compiled graph objects were
+byte-identical. These measurements do not establish a speedup. Peak process
+RSS was approximately 4.45 GiB for both packages.
+
+The baseline stopped mid-line on both synthetic 560 × 280 images. With the
+new default the order completed in 75 tokens. An eight-line list of reference
+numbers and dates completed in 160 tokens with `--max-tokens 160` (one run,
+98.99 s CLI wall time). All three complete token sequences matched greedy
+PyTorch FP16 generation, including EOS. All first-step logits matched the
+baseline bit for bit. The sample still read `Buddy MLIR\nQwen3-VL OCR\n2026`.
+These are single-image checks. PyTorch served as the accuracy reference.
+
+On the sample, image input took 53 ms and the updated image-to-text path
+took 36.50 s excluding model loading. A separate instrumented build measured
+22.58 s for the vision encoder and projector and 5.03 s for the remaining
+text prefill (two-run medians after warmup). Vision dominated short requests.
+At 160 tokens, decode alone took 67.35 s. The instrumented build was excluded
+from the CLI measurements above.
 
 ## Notes
 

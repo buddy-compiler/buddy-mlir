@@ -16,7 +16,6 @@
   "eos_token_id": 2,
   "kv_cache": true,
   "max_cache_len": 384,
-  "max_new_tokens": 64,
   "num_image_patches": 800,
   "num_image_tokens": 200,
   "image_grid_thw": [1, 20, 40],

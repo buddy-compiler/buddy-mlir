@@ -68,7 +68,10 @@ void PaddleOCRRunner::run(const RunConfig &cfg) {
                   << (static_cast<double>(decodeSteps) / result.decodeSeconds)
                   << " tok/s";
       std::cerr << ")\n";
-      std::cerr << "  total time   : " << totalSeconds << "s\n";
+      std::cerr << "  graph time   : " << totalSeconds << "s\n";
+      std::cerr << "  OCR time     : " << result.ocrSeconds << "s\n";
+      if (!result.reachedEos)
+        std::cerr << "  Output truncated at the generation limit.\n";
       std::cerr << "  text         :\n" << result.decodedText << "\n";
     }
     output["text"] = result.decodedText;
@@ -78,6 +81,8 @@ void PaddleOCRRunner::run(const RunConfig &cfg) {
     output["prefill_time_s"] = result.prefillSeconds;
     output["decode_time_s"] = result.decodeSeconds;
     output["total_time_s"] = totalSeconds;
+    output["ocr_time_s"] = result.ocrSeconds;
+    output["finish_reason"] = result.reachedEos ? "eos" : "length";
   } else {
     double sum = 0.0, sumSq = 0.0;
     float maxV = lastLogits.front();

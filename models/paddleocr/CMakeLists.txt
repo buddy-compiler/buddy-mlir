@@ -37,13 +37,12 @@ endif()
 
 string(JSON _paddleocr_kv ERROR_VARIABLE _kv_err GET "${_paddleocr_spec_json}" kv_cache)
 if(NOT _kv_err AND _paddleocr_kv)
-  foreach(_field precision last_token_only max_seq_len max_cache_len max_new_tokens sample_image)
+  foreach(_field precision last_token_only max_seq_len max_cache_len sample_image)
     string(JSON _${_field} GET "${_paddleocr_spec_json}" "${_field}")
   endforeach()
   if(NOT _precision STREQUAL "f16" OR NOT _last_token_only OR NOT _sample_image
-     OR NOT _paddleocr_f32_aux_size GREATER 0 OR NOT _max_cache_len GREATER _max_seq_len
-     OR NOT _max_new_tokens GREATER 0)
-    message(FATAL_ERROR "PaddleOCR KV requires FP16, auxiliary weights, fixed image inputs, last-token logits and a positive decode budget")
+     OR NOT _paddleocr_f32_aux_size GREATER 0 OR NOT _max_cache_len GREATER _max_seq_len)
+    message(FATAL_ERROR "PaddleOCR KV requires FP16, auxiliary weights, fixed image inputs, last-token logits and space in the KV cache")
   endif()
   set(_paddleocr_stages prefill decode)
   set(_paddleocr_abi kv_abi.json)

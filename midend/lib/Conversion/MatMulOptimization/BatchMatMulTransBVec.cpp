@@ -59,8 +59,8 @@ public:
   explicit BatchMatMulTransVecPattern(MLIRContext *context,
                                       int64_t vecSizeParam, bool scalableParam,
                                       bool parallelParam)
-      : ConversionPattern(linalg::BatchMatmulTransposeBOp::getOperationName(),
-                          1, context) {
+      : ConversionPattern(linalg::BatchMatmulOp::getOperationName(), 1,
+                          context) {
     vecSize = vecSizeParam;
     scalable = scalableParam;
     parallel = parallelParam;
@@ -69,16 +69,25 @@ public:
   LogicalResult
   matchAndRewrite(Operation *op, ArrayRef<Value> /*operands*/,
                   ConversionPatternRewriter &rewriter) const override {
+    // All batch matmul variants share an operation name. The transpose-B
+    // class checks the indexing maps before we interpret B as [batch, N, K].
+    auto matmul = dyn_cast<linalg::BatchMatmulTransposeBOp>(op);
+    if (!matmul || !matmul.hasPureBufferSemantics())
+      return failure();
+    Value A = matmul.getInputs()[0], B = matmul.getInputs()[1];
+    Value C = matmul.getOutputs()[0];
+    auto aTy = cast<MemRefType>(A.getType());
+    auto bTy = cast<MemRefType>(B.getType());
+    auto cTy = cast<MemRefType>(C.getType());
+    Type elementType = aTy.getElementType();
+    if (aTy.getRank() != 3 || bTy.getRank() != 3 || cTy.getRank() != 3 ||
+        !aTy.isLastDimUnitStride() || !bTy.isLastDimUnitStride() ||
+        bTy.getElementType() != elementType ||
+        cTy.getElementType() != elementType ||
+        !isa<IntegerType, FloatType>(elementType))
+      return failure();
+
     auto loc = op->getLoc();
-
-    // Retrieve input tensors A, B, and C.
-    Value A = op->getOperand(0);
-    Value B = op->getOperand(1);
-    Value C = op->getOperand(2);
-
-    // Acquire the element type of input tensors.
-    Type elementType =
-        mlir::cast<mlir::MemRefType>(A.getType()).getElementType();
     VectorType vectorTy =
         mlir::VectorType::get({vecSize}, elementType, {scalable});
 
