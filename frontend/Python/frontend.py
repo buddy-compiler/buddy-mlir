@@ -1186,9 +1186,12 @@ class DynamoCompiler:
                 return _gm.forward
             if return_type == "buddy":
                 exec_list = self._dynamo_run_for_graph(graph)
+                # AOTAutograd passes arguments in FX placeholder order. The
+                # MLIR entry groups parameters and buffers before user inputs.
+                argument_order = params_pos + buffers_pos + inputs_pos
 
                 def _exec(*args):
-                    outs = exec_list(*args)
+                    outs = exec_list(*(args[i] for i in argument_order))
                     if len(outs) == 1:
                         return outs[0]
                     return tuple(outs)
