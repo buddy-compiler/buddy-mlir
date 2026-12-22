@@ -14,7 +14,7 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// This file defines the Attached Matrix Extension dialect for ZTT（BDL） v0.7.
+// This file defines the Attached Matrix Extension dialect for ZTT (BDL) v0.7.
 //
 //===----------------------------------------------------------------------===//
 
