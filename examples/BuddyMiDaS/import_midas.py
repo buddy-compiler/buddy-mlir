@@ -1,0 +1,212 @@
+# ===- import_midas.py - Compile MiDaS Small    --------------------------===#
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# ===--------------------------------------------------------------------===#
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from buddy.compiler.frontend import DynamoCompiler
+from buddy.compiler.graph import GraphDriver
+from buddy.compiler.graph.transform import simply_fuse
+from buddy.compiler.ops import tosa
+from midas_model import (
+    INPUT_SHAPE,
+    OUTPUTS,
+    WEIGHTS_SHA256,
+    MiDaSFeatures,
+    load_model,
+)
+from torch import nn
+from torch._inductor.decomposition import decompositions
+
+
+class FrozenBatchNorm(nn.Module):
+    """Precompute the scale and shift used by CPU BatchNorm in eval mode."""
+
+    def __init__(self, bn):
+        super().__init__()
+        scale = bn.weight * torch.rsqrt(bn.running_var + bn.eps)
+        shift = torch.addcmul(bn.bias, -bn.running_mean, scale)
+        self.register_buffer("scale", scale.reshape(1, -1, 1, 1))
+        self.register_buffer("shift", shift.reshape(1, -1, 1, 1))
+
+    def forward(self, x):
+        return x * self.scale + self.shift
+
+
+def _panels(channels, pixels):
+    """Split wide FP32 dot products into CPU GEMM reduction panels."""
+    # The smaller spatial maps fit wider panels. Balance the last two
+    # panels on those maps and when the split would leave just one tail.
+    width = 256 if pixels <= 64 else 192
+    full, tail = divmod(channels, width)
+    sizes = [width] * full
+    if tail:
+        if full == 1 or width == 256:
+            half = (width + tail) // 2
+            sizes[-1:] = [half, width + tail - half]
+        else:
+            sizes.append(tail)
+    return sizes
+
+
+class PointwiseConv(nn.Module):
+    """Use blocked dot products and add the bias after the reduction."""
+
+    def __init__(self, conv):
+        super().__init__()
+        self.weight = conv.weight
+        self.bias = conv.bias
+
+    def forward(self, x):
+        n, channels, h, w = x.shape
+        if channels > 256:
+            sizes = _panels(channels, h * w)
+            parts = [
+                F.conv2d(a, b)
+                for a, b in zip(x.split(sizes, 1), self.weight.split(sizes, 1))
+            ]
+            y = sum(parts[1:], parts[0])
+        elif (
+            self.bias is None
+            and channels % 2 == 0
+            and self.weight.shape[0] > 2
+            and self.weight.shape[0] % 6 == 2
+        ):
+            # For the two-column tail of a six-column CPU GEMM panel,
+            # accumulate even and odd input channels independently.
+            main = F.conv2d(x, self.weight[:-2])
+            products = x.unsqueeze(1) * self.weight[-2:].unsqueeze(0)
+            pairs = products.reshape(n, 2, channels // 2, 2, h, w)
+            y = torch.cat((main, pairs.sum(2).sum(2)), dim=1)
+        else:
+            y = F.conv2d(x, self.weight)
+        if self.bias is not None:
+            y = y + self.bias[None, :, None, None]
+        return y
+
+
+def prepare_model(model):
+    """Specialize evaluation for the fixed FP32 network before capture."""
+    for name, layer in list(model.named_modules()):
+        if isinstance(layer, nn.BatchNorm2d):
+            model.set_submodule(name, FrozenBatchNorm(layer))
+        elif (
+            isinstance(layer, nn.Conv2d)
+            and layer.kernel_size == (1, 1)
+            and layer.stride == (1, 1)
+            and layer.padding == (0, 0)
+            and layer.groups == 1
+        ):
+            model.set_submodule(name, PointwiseConv(layer))
+    return MiDaSFeatures(model).eval()
+
+
+def _pack_parameters(path, model, params):
+    names = {v.data_ptr(): k for k, v in model.state_dict().items()}
+    entries = []
+    digest = hashlib.sha256()
+    with path.open("wb") as stream:
+        for param in params:
+            data = param.detach().contiguous().numpy()
+            if data.dtype != np.dtype("<f4"):
+                raise TypeError("MiDaS requires little-endian FP32 parameters")
+            entries.append(
+                {
+                    "name": names[param.data_ptr()],
+                    "shape": list(data.shape),
+                    "offset_bytes": stream.tell(),
+                    "nbytes": data.nbytes,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                }
+            )
+            digest.update(data)
+            data.tofile(stream)
+    return {
+        "dtype": "<f4",
+        "layout": "row-major",
+        "checkpoint_sha256": WEIGHTS_SHA256,
+        "parameters": entries,
+        "sha256": digest.hexdigest(),
+        "nbytes": path.stat().st_size,
+    }
+
+
+@torch.no_grad()
+def export_model(model, directory):
+    """Emit the network, packed entry point, and their shared tensor metadata."""
+    directory.mkdir(parents=True, exist_ok=True)
+    network = prepare_model(model)
+    image = torch.zeros(INPUT_SHAPE)
+    # EfficientNet initializes its static SAME padding on the first call.
+    outputs = network(image)
+    compiler = DynamoCompiler(
+        primary_registry=tosa.ops_registry,
+        aot_autograd_decomposition=decompositions,
+    )
+    (graph,) = compiler.importer(network, image)
+    graph.fuse_ops([simply_fuse])
+    driver = GraphDriver(graph)
+    (subgraph,) = driver.subgraphs
+    subgraph.lower_to_top_level_ir()
+    (directory / "subgraph0.mlir").write_text(str(subgraph._imported_module))
+    (directory / "forward.mlir").write_text(
+        str(driver.construct_main_graph(True))
+    )
+
+    manifest = _pack_parameters(
+        directory / "params.bin", network, compiler.imported_params[graph]
+    )
+    manifest["input"] = {
+        "shape": list(INPUT_SHAPE),
+        "layout": "NCHW",
+        "dtype": "<f4",
+    }
+    manifest["outputs"] = [
+        {
+            "name": name,
+            "shape": list(t.shape),
+            "dtype": "<f4",
+            "layout": "NCHW" if t.ndim == 4 else "NHW",
+        }
+        for name, t in zip(OUTPUTS, outputs, strict=True)
+    ]
+    (directory / "manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n"
+    )
+    with (directory / "midas-config.h").open("w") as header:
+        header.write(
+            f"constexpr int64_t PARAMETER_COUNT = {manifest['nbytes'] // 4};\n"
+        )
+        header.write("constexpr FeatureSpec FEATURES[] = {\n")
+        for feature in manifest["outputs"][:-1]:
+            dims = ", ".join(map(str, feature["shape"]))
+            header.write(f'  {{"{feature["name"]}.bin", {{{dims}}}}},\n')
+        header.write("};\n")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Compile MiDaS v2.1 Small")
+    parser.add_argument("--model-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    args = parser.parse_args()
+    torch.set_num_threads(1)
+    model, _ = load_model(args.model_dir)
+    export_model(model, args.output_dir)

@@ -1,0 +1,58 @@
+# RUN: %PYTHON -B %s
+#
+# Exercise the static MiDaS projections and both bilinear coordinate
+# conventions without importing external model sources or weights.
+
+import os
+import sys
+from pathlib import Path
+
+import torch
+from buddy.compiler.frontend import DynamoCompiler
+from buddy.compiler.ops import tosa
+from torch import nn
+from torch._inductor.decomposition import decompositions
+
+sys.path.insert(
+    0, str(Path(os.environ["BUDDY_SRC_ROOT"]) / "examples" / "BuddyMiDaS")
+)
+from import_midas import FrozenBatchNorm, PointwiseConv  # noqa: E402
+
+
+@torch.no_grad()
+def check(model, expected, x):
+    compiler = DynamoCompiler(
+        primary_registry=tosa.ops_registry,
+        aot_autograd_decomposition=decompositions,
+    )
+    (graph,) = compiler.importer(model, x)
+    graph.lower_to_top_level_ir()
+    execute = compiler.dynamo_run()
+    (actual,) = execute(
+        *compiler.imported_params[graph], *graph._runtime_inputs_ref
+    )
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+
+
+torch.manual_seed(0)
+torch.set_num_threads(1)
+with torch.no_grad():
+    # Paired reduction tail, two balanced panels, and a partial last panel.
+    for channels, size, bias in [
+        (16, 3, False),
+        (320, 8, True),
+        (432, 9, False),
+    ]:
+        x = torch.randn(1, channels, size, size)
+        conv = nn.Conv2d(channels, 8, 1, bias=bias).eval()
+        check(PointwiseConv(conv), conv(x), x)
+
+    bn = nn.BatchNorm2d(3).eval()
+    bn.running_mean.normal_()
+    bn.running_var.uniform_(0.1, 2.0)
+    bn.weight.normal_()
+    bn.bias.normal_()
+    x = torch.linspace(-2, 2, 18).reshape(1, 3, 2, 3)
+    for align in (True, False):
+        resize = nn.Upsample(size=(5, 7), mode="bilinear", align_corners=align)
+        check(nn.Sequential(FrozenBatchNorm(bn), resize), resize(bn(x)), x)

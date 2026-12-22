@@ -83,6 +83,7 @@ config.excludes = [
     "BuddyLlama31-8B",
     "BuddyGemma4",
     "BuddyWhisper",
+    "BuddyMiDaS",
     "BuddyMobileNetV3",
     "BuddyStableDiffusion",
     "BuddyDeepSeekR1",
