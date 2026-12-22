@@ -1,4 +1,4 @@
-//===- BDLAME.td - BDLAME dialect operation definitions -----------------===//
+//====---BDLAME.td - BDLAME dialect operation definitions --- tablegen ----===//
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,7 +14,7 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// This file defines the Attached Matrix Extension dialect for ZTT (BDL) v0.7.
+// This file defines the Attached Matrix Extension dialect for ZTT（BDL） v0.7.
 //
 //===----------------------------------------------------------------------===//
 

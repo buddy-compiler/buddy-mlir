@@ -1,4 +1,4 @@
-//===- BDLAMEDialect.h - MLIR dialect for the RISC-V BDLAME extension ---===//
+//====---- BDLAMEDialect.h - MLIR Dialect for RISC-V BDLAME extension -----===//
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
