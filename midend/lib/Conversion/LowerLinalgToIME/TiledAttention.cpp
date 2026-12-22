@@ -1,5 +1,4 @@
-//===- Attention.cpp - K3 FP16 IME attention lowering
-//----------------------===//
+//===- TiledAttention.cpp - K3 FP16 tiled attention lowering --------------===//
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,48 +13,241 @@
 // limitations under the License.
 //
 //===----------------------------------------------------------------------===//
-//
-#include "Attention.h"
+
 #include "Dialect/IME/IMEOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
+
+using namespace mlir;
+using namespace buddy::ime;
 
 namespace mlir::ime_lowering {
-using namespace ::buddy::ime;
-static void emitZeroFill1DF16(OpBuilder &builder, Location loc, Value buf,
-                              int64_t elements) {
-  Value c0 = arith::ConstantIndexOp::create(builder, loc, 0);
-  Value c1 = arith::ConstantIndexOp::create(builder, loc, 1);
-  Value zeroF16 = arith::ConstantOp::create(
-      builder, loc, builder.getF16Type(),
-      builder.getFloatAttr(builder.getF16Type(), 0.0));
-  int64_t vecEnd = (elements / 32) * 32;
-  if (vecEnd > 0) {
-    Value vEnd = arith::ConstantIndexOp::create(builder, loc, vecEnd);
-    Value c32 = arith::ConstantIndexOp::create(builder, loc, 32);
-    auto vecTy = VectorType::get({32}, builder.getF16Type());
-    Value vZero = vector::BroadcastOp::create(builder, loc, vecTy, zeroF16);
-    auto loop = scf::ForOp::create(builder, loc, c0, vEnd, c32);
-    OpBuilder::InsertionGuard g(builder);
-    builder.setInsertionPointToStart(loop.getBody());
-    vector::StoreOp::create(builder, loc, vZero, buf,
-                            ValueRange{loop.getInductionVar()});
-  }
-  if (vecEnd < elements) {
-    Value vEnd = arith::ConstantIndexOp::create(builder, loc, vecEnd);
-    Value total = arith::ConstantIndexOp::create(builder, loc, elements);
-    auto tail = scf::ForOp::create(builder, loc, vEnd, total, c1);
-    OpBuilder::InsertionGuard g(builder);
-    builder.setInsertionPointToStart(tail.getBody());
-    memref::StoreOp::create(builder, loc, zeroF16, buf,
-                            ValueRange{tail.getInductionVar()});
-  }
+void insertFP16IMECheck(RewriterBase &rewriter, Location loc, ModuleOp module,
+                        bool a100, func::FuncOp caller);
+
+namespace {
+
+// Match QKᵀ, scale and optional mask, last-axis softmax, then PV.
+// Collect matches before rewriting so shared zero seeds remain visible.
+struct AttentionChain {
+  linalg::BatchMatmulOp bmm1, bmm2;
+  Operation *bmm1Init;
+  linalg::FillOp bmm2Fill;
+  linalg::GenericOp scaleOp;
+  linalg::SoftmaxOp softmax;
+  Value mask;
+  int64_t B, M, N, D;
+  SmallVector<memref::AllocOp> deadAllocs;
+  SmallVector<memref::DeallocOp> deadDeallocs;
+};
+
+static bool isMask3DMap(AffineMap map) {
+  if (map.getNumDims() != 3 || map.getNumResults() != 3)
+    return false;
+  MLIRContext *ctx = map.getContext();
+  return map ==
+         AffineMap::get(3, 0,
+                        {getAffineConstantExpr(0, ctx),
+                         getAffineDimExpr(1, ctx), getAffineDimExpr(2, ctx)},
+                        ctx);
 }
 
+static bool isZeroFill(linalg::FillOp fill, Value output) {
+  APFloat seed(0.0f);
+  return fill && fill.getOutputs()[0] == output &&
+         matchPattern(fill.getInputs()[0], m_ConstantFloat(&seed)) &&
+         seed.isZero();
+}
+
+// One-shot bufferization can share a large zero tensor across layers.
+// A copy is a neutral seed only if its source is a private zero-filled
+// allocation with no other writers or escaping views before that copy.
+static bool copiesZero(memref::CopyOp copy, Value output) {
+  if (!copy || copy.getTarget() != output)
+    return false;
+  Value src = copy.getSource();
+  if (!src.getDefiningOp<memref::AllocOp>() || src == output)
+    return false;
+  bool filled = false;
+  for (Operation *user : src.getUsers()) {
+    if (isa<memref::DeallocOp>(user))
+      continue;
+    if (user->getBlock() != copy->getBlock())
+      return false;
+    if (!user->isBeforeInBlock(copy))
+      continue;
+    if (auto read = dyn_cast<memref::CopyOp>(user))
+      if (read.getSource() == src && read.getTarget() != src)
+        continue;
+    if (!isZeroFill(dyn_cast<linalg::FillOp>(user), src))
+      return false;
+    filled = true;
+  }
+  return filled;
+}
+
+// The fused loop reads Q, K, V and the broadcast mask while writing O.
+// Require a fresh output whose first uses are the fill and second matmul.
+// Any earlier use (including a view, call or pointer extraction) could make
+// an alias available to another tile. Reject unknown ordering as well.
+static bool hasPrivateOutput(Value output, linalg::FillOp fill,
+                             linalg::BatchMatmulOp matmul) {
+  auto alloc = output.getDefiningOp<memref::AllocOp>();
+  if (!alloc || alloc->getBlock() != matmul->getBlock())
+    return false;
+  for (Operation *user : output.getUsers()) {
+    if (user == fill || user == matmul)
+      continue;
+    Operation *ancestor = matmul->getBlock()->findAncestorOpInBlock(*user);
+    if (!ancestor || !matmul->isBeforeInBlock(ancestor))
+      return false;
+  }
+  return true;
+}
+
+static bool matchAttentionChain(linalg::BatchMatmulOp bmm1,
+                                AttentionChain &chain) {
+  if (!isa<linalg::BatchMatmulTransposeBOp>(bmm1.getOperation()))
+    return false;
+  Value Q = bmm1.getInputs()[0], K = bmm1.getInputs()[1],
+        S0 = bmm1.getOutputs()[0];
+  auto qTy = dyn_cast<MemRefType>(Q.getType()),
+       kTy = dyn_cast<MemRefType>(K.getType()),
+       s0Ty = dyn_cast<MemRefType>(S0.getType());
+  if (!qTy || !kTy || !s0Ty || !qTy.hasStaticShape() || !kTy.hasStaticShape() ||
+      !s0Ty.hasStaticShape() || qTy.getRank() != 3 || kTy.getRank() != 3 ||
+      s0Ty.getRank() != 3 || !qTy.getElementType().isF16() ||
+      !kTy.getElementType().isF16() || !s0Ty.getElementType().isF16() ||
+      !qTy.getLayout().isIdentity() || !kTy.getLayout().isIdentity() ||
+      !s0Ty.getLayout().isIdentity())
+    return false;
+
+  int64_t B = qTy.getDimSize(0), M = qTy.getDimSize(1), D = qTy.getDimSize(2);
+  int64_t N = kTy.getDimSize(1);
+  if (kTy.getDimSize(0) != B || kTy.getDimSize(2) != D ||
+      s0Ty.getDimSize(0) != B || s0Ty.getDimSize(1) != M ||
+      s0Ty.getDimSize(2) != N || D < 8 || D % 8 != 0)
+    return false;
+
+  // Use the vector softmax path only for supported rows and bound scratch.
+  if (B <= 0 || M < 8 || N < 16 || N > 4096 || D > 256)
+    return false;
+  Operation *bmm1Init = bmm1->getPrevNode();
+  if (!isZeroFill(dyn_cast_or_null<linalg::FillOp>(bmm1Init), S0) &&
+      !copiesZero(dyn_cast_or_null<memref::CopyOp>(bmm1Init), S0))
+    return false;
+
+  // Keep the read of Q/K/mask on the same side of every unknown write,
+  // call and deallocation. Intermediate buffers must be private allocations.
+  Operation *cursor = bmm1;
+  auto next = [&]() -> Operation * {
+    while ((cursor = cursor->getNextNode())) {
+      if (isa<memref::AllocOp, memref::DeallocOp>(cursor) ||
+          isMemoryEffectFree(cursor))
+        continue;
+      return cursor;
+    }
+    return nullptr;
+  };
+  auto scaleOp = dyn_cast_or_null<linalg::GenericOp>(next());
+  if (!scaleOp || scaleOp.getNumDpsInits() != 1 || scaleOp.getNumLoops() != 3 ||
+      scaleOp.getNumParallelLoops() != 3 ||
+      !scaleOp.getBody()->getArguments().back().use_empty())
+    return false;
+  for (Operation &op : scaleOp.getBody()->without_terminator())
+    if (!isa<arith::MulFOp, arith::AddFOp, arith::DivFOp, arith::SubFOp,
+             arith::MinimumFOp, arith::MaximumFOp, arith::ConstantOp,
+             arith::ExtFOp, arith::TruncFOp>(op))
+      return false;
+  auto scaleMaps = scaleOp.getIndexingMapsArray();
+  auto identity = AffineMap::getMultiDimIdentityMap(3, bmm1.getContext());
+  if (scaleOp.getNumDpsInputs() < 1 || scaleOp.getNumDpsInputs() > 2 ||
+      scaleOp.getInputs()[0] != S0 || scaleMaps[0] != identity ||
+      scaleMaps.back() != identity)
+    return false;
+  Value mask;
+  if (scaleOp.getNumDpsInputs() == 2) {
+    mask = scaleOp.getInputs()[1];
+    auto maskTy = dyn_cast<MemRefType>(mask.getType());
+    if (!maskTy || !maskTy.hasStaticShape() || maskTy.getRank() != 3 ||
+        !maskTy.getElementType().isF16() || maskTy.getDimSize(0) != 1 ||
+        maskTy.getDimSize(1) != M || maskTy.getDimSize(2) != N ||
+        !isMask3DMap(scaleMaps[1]))
+      return false;
+  }
+  Value S1 = scaleOp.getOutputs()[0];
+
+  // Only consume an explicit last-axis softmax. Recognition of decomposed
+  // reductions and their neutral elements belongs to fuse-attention-softmax,
+  // before bufferization. A matching shape alone cannot prove the operation.
+  auto softmax = dyn_cast_or_null<linalg::SoftmaxOp>(next());
+  if (!softmax || softmax.getDimension() != 2 || softmax.getInput() != S1 ||
+      S1.getType() != s0Ty || softmax.getOutput().getType() != s0Ty)
+    return false;
+  Value P = softmax.getOutput();
+  auto bmm2Fill = dyn_cast_or_null<linalg::FillOp>(next());
+  if (!bmm2Fill)
+    return false;
+  auto bmm2 = dyn_cast_or_null<linalg::BatchMatmulOp>(next());
+  if (!bmm2 ||
+      !linalg::BatchMatmulOp::isDefaultIndexingMaps(
+          bmm2.getIndexingMapsAttr()) ||
+      bmm2.getInputs()[0] != P)
+    return false;
+  Value V = bmm2.getInputs()[1], O = bmm2.getOutputs()[0];
+  if (V.getType() != kTy || O.getType() != qTy || !isZeroFill(bmm2Fill, O) ||
+      O == V || !hasPrivateOutput(O, bmm2Fill, bmm2))
+    return false;
+
+  for (Value buf : {S0, S1, P}) {
+    auto alloc = buf.getDefiningOp<memref::AllocOp>();
+    if (!alloc || buf == V || buf == mask || buf == O || buf == Q || buf == K)
+      return false;
+    if (llvm::is_contained(chain.deadAllocs, alloc))
+      continue;
+    chain.deadAllocs.push_back(alloc);
+    for (Operation *user : buf.getUsers()) {
+      if (auto free = dyn_cast<memref::DeallocOp>(user))
+        chain.deadDeallocs.push_back(free);
+      else if (user != bmm1Init && user != bmm1 && user != scaleOp &&
+               user != softmax && user != bmm2)
+        return false;
+    }
+  }
+  for (Operation *op = bmm1->getNextNode(); op != bmm2; op = op->getNextNode())
+    if (auto free = dyn_cast<memref::DeallocOp>(op))
+      if (!llvm::is_contained(chain.deadDeallocs, free))
+        return false;
+
+  chain.bmm1 = bmm1;
+  chain.bmm1Init = bmm1Init;
+  chain.scaleOp = scaleOp;
+  chain.softmax = softmax;
+  chain.bmm2Fill = bmm2Fill;
+  chain.bmm2 = bmm2;
+  chain.mask = mask;
+  chain.B = B;
+  chain.M = M;
+  chain.N = N;
+  chain.D = D;
+
+  return true;
+}
+
+} // namespace
+
 void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
-  std::vector<AttentionChain> chains;
+  SmallVector<AttentionChain, 0> chains;
   module.walk([&](linalg::BatchMatmulOp op) {
     AttentionChain chain;
     if (matchAttentionChain(op, chain))
@@ -70,6 +262,8 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
       insertFP16IMECheck(rewriter, loc, module, /*a100=*/true,
                          c.bmm2->getParentOfType<func::FuncOp>());
 
+    Value Q = c.bmm1.getInputs()[0], K = c.bmm1.getInputs()[1];
+    Value V = c.bmm2.getInputs()[1], O = c.bmm2.getOutputs()[0];
     Type f16 = rewriter.getF16Type();
     auto index = [&](int64_t v) -> Value {
       return arith::ConstantIndexOp::create(rewriter, loc, v);
@@ -99,10 +293,8 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
     Value vPanelStride = index(paddedN8 * 32);
 
     SmallVector<ReassociationIndices> reassocBN = {{0, 1}, {2}};
-    Value kFlat =
-        memref::CollapseShapeOp::create(rewriter, loc, c.K, reassocBN);
-    Value vFlat =
-        memref::CollapseShapeOp::create(rewriter, loc, c.V, reassocBN);
+    Value kFlat = memref::CollapseShapeOp::create(rewriter, loc, K, reassocBN);
+    Value vFlat = memref::CollapseShapeOp::create(rewriter, loc, V, reassocBN);
 
     Value packedK = memref::AllocOp::create(
         rewriter, loc, MemRefType::get({B * numKP * D * 32}, f16));
@@ -125,6 +317,16 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
           SmallVector<OpFoldResult>{idx1});
     };
 
+    // Every packed panel contains a whole number of 32-element vectors.
+    auto zeroPanel = [&](Value buffer) {
+      Value end = index(cast<MemRefType>(buffer.getType()).getDimSize(0));
+      auto loop = scf::ForOp::create(rewriter, loc, c0, end, c32);
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(loop.getBody());
+      vector::StoreOp::create(rewriter, loc, zeroVec32h, buffer,
+                              ValueRange{loop.getInductionVar()});
+    };
+
     // Pre-pack K^T [D, N] into [B, numKP, D/8, 32, 8].
     if (tiledN32 > 0) {
       Value vTiledKP = index(tiledN32);
@@ -141,7 +343,10 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
           SmallVector<OpFoldResult>{rewriter.getIndexAttr(tiledN32 * 32),
                                     rewriter.getIndexAttr(D)},
           SmallVector<OpFoldResult>{idx1, idx1});
-      Value ktView = createZeroCopyTransposedView(rewriter, loc, kSlice);
+      Value ktView = memref::TransposeOp::create(
+          rewriter, loc, kSlice,
+          AffineMapAttr::get(AffineMap::getPermutationMap(
+              ArrayRef<unsigned>{1, 0}, rewriter.getContext())));
       Value kPanel = panel(packedK, b, p, vNumKP, kPanelStride, D * 32);
       Value col = arith::MulIOp::create(rewriter, loc, p, c32);
       PackBF16Op::create(rewriter, loc, kPanel, ktView, col,
@@ -158,7 +363,7 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
       Value b = tailKLoop.getInductionVars()[0];
       Value kPanel =
           panel(packedK, b, vTailKPIdx, vNumKP, kPanelStride, D * 32);
-      emitZeroFill1DF16(rewriter, loc, kPanel, D * 32);
+      zeroPanel(kPanel);
       auto cLoop = scf::ForOp::create(rewriter, loc, c0, vRemN, c1);
       rewriter.setInsertionPointToStart(cLoop.getBody());
       Value cc = cLoop.getInductionVar();
@@ -169,7 +374,7 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
       Value kb = kbLoop.getInductionVar();
       Value dstOff = arith::AddIOp::create(
           rewriter, loc, arith::MulIOp::create(rewriter, loc, kb, c32), cOff);
-      Value vec = vector::LoadOp::create(rewriter, loc, vec8hTy, c.K,
+      Value vec = vector::LoadOp::create(rewriter, loc, vec8hTy, K,
                                          ValueRange{b, nIdx, kb});
       vector::StoreOp::create(rewriter, loc, vec, kPanel, ValueRange{dstOff});
     }
@@ -206,7 +411,7 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
             rewriter, loc, vPanel, SmallVector<OpFoldResult>{tailOff},
             SmallVector<OpFoldResult>{rewriter.getIndexAttr(8 * 32)},
             SmallVector<OpFoldResult>{idx1});
-        emitZeroFill1DF16(rewriter, loc, tailPanel, 8 * 32);
+        zeroPanel(tailPanel);
         Value vCompN = index(completeN8);
         Value remN = index(N - completeN8);
         auto rLoop = scf::ForOp::create(rewriter, loc, c0, remN, c1);
@@ -219,8 +424,8 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
         Value dIdx = arith::AddIOp::create(rewriter, loc, col, cc);
         Value dstOff = arith::AddIOp::create(
             rewriter, loc, arith::MulIOp::create(rewriter, loc, cc, c8), r);
-        Value val = memref::LoadOp::create(rewriter, loc, c.V,
-                                           ValueRange{b, nIdx, dIdx});
+        Value val =
+            memref::LoadOp::create(rewriter, loc, V, ValueRange{b, nIdx, dIdx});
         memref::StoreOp::create(rewriter, loc, val, tailPanel,
                                 ValueRange{dstOff});
       }
@@ -236,7 +441,7 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
       Value b = tailVLoop.getInductionVars()[0];
       Value vPanel =
           panel(packedV, b, vTailVPIdx, vNumVP, vPanelStride, paddedN8 * 32);
-      emitZeroFill1DF16(rewriter, loc, vPanel, paddedN8 * 32);
+      zeroPanel(vPanel);
       Value vCompN = index(completeN8);
       if (completeN8 > 0) {
         auto kbLoop = scf::ForOp::create(rewriter, loc, c0, vCompN, c8);
@@ -254,8 +459,8 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
         Value dIdx = arith::AddIOp::create(rewriter, loc, vColBase, cc);
         Value dstOff = arith::AddIOp::create(
             rewriter, loc, rOff, arith::MulIOp::create(rewriter, loc, cc, c8));
-        Value val = memref::LoadOp::create(rewriter, loc, c.V,
-                                           ValueRange{b, nIdx, dIdx});
+        Value val =
+            memref::LoadOp::create(rewriter, loc, V, ValueRange{b, nIdx, dIdx});
         memref::StoreOp::create(rewriter, loc, val, vPanel, ValueRange{dstOff});
       }
       if (completeN8 < N) {
@@ -273,8 +478,8 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
         Value dIdx = arith::AddIOp::create(rewriter, loc, vColBase, cc);
         Value dstOff = arith::AddIOp::create(
             rewriter, loc, rOff, arith::MulIOp::create(rewriter, loc, cc, c8));
-        Value val = memref::LoadOp::create(rewriter, loc, c.V,
-                                           ValueRange{b, nIdx, dIdx});
+        Value val =
+            memref::LoadOp::create(rewriter, loc, V, ValueRange{b, nIdx, dIdx});
         memref::StoreOp::create(rewriter, loc, val, vPanel, ValueRange{dstOff});
       }
     }
@@ -324,7 +529,7 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
           Value dstOff = arith::AddIOp::create(
               rewriter, loc, arith::MulIOp::create(rewriter, loc, kb, c8),
               rOff);
-          Value vec = vector::LoadOp::create(rewriter, loc, vec8hTy, c.Q,
+          Value vec = vector::LoadOp::create(rewriter, loc, vec8hTy, Q,
                                              ValueRange{b, qIdx, kb});
           vector::StoreOp::create(rewriter, loc, vec, packedQ,
                                   ValueRange{dstOff});
@@ -339,7 +544,7 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
           Value dstOff = arith::AddIOp::create(
               rewriter, loc, arith::MulIOp::create(rewriter, loc, kb, c8),
               rOff);
-          Value vec = vector::LoadOp::create(rewriter, loc, vec8hTy, c.Q,
+          Value vec = vector::LoadOp::create(rewriter, loc, vec8hTy, Q,
                                              ValueRange{b, qIdx, kb});
           vector::StoreOp::create(rewriter, loc, vec, packedQ,
                                   ValueRange{dstOff});
@@ -469,8 +674,7 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
         Value d = dLoop.getInductionVar();
         Value vec = vector::LoadOp::create(rewriter, loc, vec8hTy, oTile,
                                            ValueRange{r, d});
-        vector::StoreOp::create(rewriter, loc, vec, c.O,
-                                ValueRange{b, qIdx, d});
+        vector::StoreOp::create(rewriter, loc, vec, O, ValueRange{b, qIdx, d});
       }
 
       rewriter.setInsertionPointToEnd(sb);

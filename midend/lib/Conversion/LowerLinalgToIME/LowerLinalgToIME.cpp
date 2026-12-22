@@ -18,7 +18,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "Attention.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -38,8 +37,11 @@
 #include "llvm/ADT/STLExtras.h"
 
 using namespace mlir;
-using namespace mlir::ime_lowering;
 using namespace buddy::ime;
+
+namespace mlir::ime_lowering {
+void rewriteTiledAttention(ModuleOp module, bool verifyFP16);
+} // namespace mlir::ime_lowering
 
 static void getTileSizes(Type elemType, int64_t &tileM, int64_t &tileK,
                          int64_t &tileN, bool k3 = false) {
@@ -73,11 +75,11 @@ static bool isSupportedElementType(Type elemType) {
   return elemType.isInteger(8) || elemType.isInteger(16) || elemType.isF16();
 }
 
+namespace mlir::ime_lowering {
 // Unsupported floating-point IME encodings can behave as a no-op on some
 // hardware. Check a known nonzero product before enabling a model's IME path.
-void mlir::ime_lowering::insertFP16IMECheck(RewriterBase &rewriter,
-                                            Location loc, ModuleOp module,
-                                            bool a100, func::FuncOp caller) {
+void insertFP16IMECheck(RewriterBase &rewriter, Location loc, ModuleOp module,
+                        bool a100, func::FuncOp caller) {
   // C-wrapper export makes helper symbols external. Scope each helper to its
   // graph so separately compiled Prefill and Decode partitions can be linked.
   std::string name =
@@ -132,8 +134,10 @@ void mlir::ime_lowering::insertFP16IMECheck(RewriterBase &rewriter,
     func::CallOp::create(rewriter, loc, name, TypeRange{}, ValueRange{});
   }
 }
+} // namespace mlir::ime_lowering
 
 namespace {
+using mlir::ime_lowering::insertFP16IMECheck;
 
 // Establish dynamic strides once, before the output-tile loop. Static
 // incompatibilities are diagnosed by the GEMV op verifier. Preserve offsets.
@@ -2306,7 +2310,10 @@ static void rewritePatchEmbeddingConvs(ModuleOp module, bool verifyFP16) {
             SmallVector<OpFoldResult>{rewriter.getIndexAttr(N),
                                       rewriter.getIndexAttr(completeK)},
             SmallVector<OpFoldResult>{idx1, idx1});
-        Value fTrans = createZeroCopyTransposedView(rewriter, loc, fSub);
+        Value fTrans = memref::TransposeOp::create(
+            rewriter, loc, fSub,
+            AffineMapAttr::get(AffineMap::getPermutationMap(
+                ArrayRef<unsigned>{1, 0}, rewriter.getContext())));
         Value pbSub = memref::SubViewOp::create(
             rewriter, loc, packedB, SmallVector<OpFoldResult>{idx0},
             SmallVector<OpFoldResult>{rewriter.getIndexAttr(completeK * 32)},
@@ -2386,7 +2393,7 @@ void LowerLinalgToIMEPass::runOnOperation() {
     if (patchEmbedding)
       rewritePatchEmbeddingConvs(module, verifyFP16);
     if (fuseAttention)
-      rewriteTiledAttention(module, verifyFP16);
+      ime_lowering::rewriteTiledAttention(module, verifyFP16);
   }
   patterns.add<MatmulToIMELowering>(context, k3, matmulShapes, packedVectorSize,
                                     parallelTiles, verifyFP16, a100FP16,
