@@ -226,13 +226,11 @@ def eliminate_transpose(graph: Graph):
             if child_name not in graph.node_table:
                 continue
             child_node = graph.node_table[child_name]
-            for i, arg in enumerate(child_node.args):
-                if str(arg) == node.name:
-                    child_node.args[i] = input_arg_name
             if node.name in child_node._parents:
-                idx = child_node._parents.index(node.name)
-                child_node._parents[idx] = input_arg_name
                 input_node._children.append(child_name)
+            # every use: also in list arguments (the tensors of a cat) and
+            # each of several uses
+            child_node.replace_input(node.name, input_arg_name)
 
         if node.name in input_node._children:
             input_node._children.remove(node.name)

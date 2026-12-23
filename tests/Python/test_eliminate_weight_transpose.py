@@ -4,11 +4,12 @@
 # the transposed data of the very parameter whose transpose it removes, also
 # when another parameter of the same shape comes first in the parameter
 # list (two [4, 8] projections; the first one's output unused, so its
-# transpose is gone but its placeholder is not).
+# transpose is gone but its placeholder is not), and replaces the transpose
+# also among the tensors of a cat.
 
 import torch
 from buddy.compiler.frontend import DynamoCompiler
-from buddy.compiler.graph.operation import MatmulOp
+from buddy.compiler.graph.operation import CatOp, MatmulOp
 from buddy.compiler.graph.transform import eliminate_transpose
 from buddy.compiler.ops import tosa
 from torch._inductor.decomposition import decompositions as inductor_decomp
@@ -43,3 +44,28 @@ print(
     "matmul weight is used.weight.T:", torch.equal(weight, model.used.weight.T)
 )
 # CHECK: matmul weight is used.weight.T: True
+
+
+# A transposed weight among the tensors of a cat: the cat refers to the
+# weight itself afterwards, not to the removed transpose.
+class CatTransposed(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(4, 8))
+
+    def forward(self, x):
+        return torch.cat([x, self.weight.t()], dim=0)
+
+
+compiler = DynamoCompiler(
+    primary_registry=tosa.ops_registry,
+    aot_autograd_decomposition=inductor_decomp,
+)
+with torch.no_grad():
+    (graph,) = compiler.importer(CatTransposed().eval(), torch.randn(2, 4))
+graph.perform([eliminate_transpose])
+(cat,) = [n for n in graph.body if isinstance(n, CatOp)]
+dangling = [a for a in cat.args[0] if str(a) not in graph.node_table]
+parents_ok = all(p in graph.node_table for p in cat._parents)
+print("cat tensors all in the graph:", not dangling and parents_ok)
+# CHECK: cat tensors all in the graph: True

@@ -111,6 +111,28 @@ class Op:
         """
         self._parents.append(parent)
 
+    def replace_input(self, old: str, new: str):
+        """
+        Make the operation use the node `new` wherever it uses the node `old`:
+        every argument naming `old`, also inside list or tuple arguments (the
+        tensors of a cat), and every occurrence of `old` among its parents
+        (one per use, so cat([t, t]) has two).
+
+        Parameters:
+        - old: str
+            The name of the node to replace.
+        - new: str
+            The name of the node that takes its place.
+        """
+
+        def replace(arg):
+            if isinstance(arg, (list, tuple)):
+                return type(arg)(replace(a) for a in arg)
+            return new if str(arg) == old else arg
+
+        self._arguments = [replace(arg) for arg in self._arguments]
+        self._parents = [new if p == old else p for p in self._parents]
+
     def add_children(self, child):
         """
         Add an user node's name to the operation node.

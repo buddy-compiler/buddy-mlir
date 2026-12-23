@@ -441,6 +441,31 @@ eliminate_matmul_transpose_reshape(graph)
 replacement = graph.node_table["cat_permute_reshaped"]
 assert cat.args[0] == ["cat_state", replacement.name], cat.args
 
+# A consumer that uses the permute twice (cat([t, t])) gets the replacement
+# in both places, in its arguments and its parents.
+input_node = node(Op, "dup_input", children=["dup_permute"])
+input_node.tensor_meta = {"shape": (1, 2), "dtype": TensorDType.Float32}
+permute = node(
+    PermuteOp,
+    "dup_permute",
+    ["dup_input", [1, 0]],
+    ["dup_input"],
+    ["dup_other", "dup_cat"],
+)
+permute.tensor_meta = {"shape": (2, 1), "dtype": TensorDType.Float32}
+dup_other = node(Op, "dup_other", ["dup_permute"], ["dup_permute"])
+dup_cat = node(
+    Op,
+    "dup_cat",
+    [["dup_permute", "dup_permute"], 0],
+    ["dup_permute", "dup_permute"],
+)
+graph = graph_of(input_node, permute, dup_other, dup_cat)
+eliminate_matmul_transpose_reshape(graph)
+replacement = graph.node_table["dup_permute_reshaped"]
+assert dup_cat.args[0] == [replacement.name] * 2, dup_cat.args
+assert dup_cat._parents == [replacement.name] * 2, dup_cat._parents
+
 # An Unsqueeze replacement merges the transpose and replaced Unsqueeze in
 # original body order.
 input_node = node(Op, "unsq_input", children=["unsq_transpose"])
