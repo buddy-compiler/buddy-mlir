@@ -1,4 +1,5 @@
 add_mlir_library(MatMulOptimization
+  MatMulToCBlas.cpp
   MatMulParallelVectorizationTiling.cpp
   MatMulOptimize.cpp
   MatMulVectorization.cpp

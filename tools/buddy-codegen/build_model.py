@@ -198,13 +198,14 @@ def main() -> int:
         "qwen3_vl",
         "qwen3_vl_moe",
         "bge_m3",
+        "bge_reranker",
         "proteinglm",
         "yolov8",
     }:
         print(
             "error: unsupported model_family in spec: "
             f"{model_family!r} (supported: deepseek_r1, qwen3, whisper, qwen3_vl, "
-            "qwen3_vl_moe, bge_m3, proteinglm, yolov8)",
+            "qwen3_vl_moe, bge_m3, bge_reranker, proteinglm, yolov8)",
             file=sys.stderr,
         )
         return 1
@@ -376,24 +377,23 @@ def main() -> int:
             auto_cfg = local_model / "config.json"
             if auto_cfg.is_file():
                 cmake_args.append(f"-DBUDDY_QWEN3_VL_MOE_HF_CONFIG={auto_cfg}")
-    elif model_family == "bge_m3":
+    elif model_family in {"bge_m3", "bge_reranker"}:
         if local_model is None:
             print(
-                "error: model_family=bge_m3 requires --local-model "
-                "(local HuggingFace-format BGE-M3 snapshot)",
-                file=sys.stderr,
+                f"error: {model_family} requires --local-model", file=sys.stderr
             )
             return 1
+        prefix = model_family.upper()
         cmake_args.extend(
             [
-                f"-DBUDDY_BGE_M3_SPEC={spec}",
-                "-DBUDDY_BUILD_BGE_M3_MODEL=ON",
-                f"-DBUDDY_BGE_M3_MODEL_PATH={local_model}",
+                f"-DBUDDY_{prefix}_SPEC={spec}",
+                f"-DBUDDY_BUILD_{prefix}_MODEL=ON",
+                f"-DBUDDY_{prefix}_MODEL_PATH={local_model}",
             ]
         )
         if args.hf_config is not None:
             print(
-                "warning: --hf-config is ignored for model_family=bge_m3",
+                f"warning: --hf-config is ignored for {model_family}",
                 file=sys.stderr,
             )
     elif model_family == "proteinglm":

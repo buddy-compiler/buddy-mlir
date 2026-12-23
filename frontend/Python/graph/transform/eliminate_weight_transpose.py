@@ -20,9 +20,10 @@
 #
 # ===---------------------------------------------------------------------------
 
+import torch
+
 from .. import Graph
 from ..operation import *
-import torch
 
 
 def eliminate_transpose(graph: Graph):
@@ -43,7 +44,7 @@ def eliminate_transpose(graph: Graph):
         graph._transposed_params = {}
 
     nodes_to_remove = []
-    param_changed = set()
+    param_indices = {node.name: i for i, node in enumerate(graph.params)}
 
     for node in graph.body:
         is_transpose_op = isinstance(node, TransposeOp)
@@ -125,20 +126,9 @@ def eliminate_transpose(graph: Graph):
         if node_output_shape != transposed_shape:
             continue
 
-        param_idx = None
+        param_idx = param_indices.get(input_arg_name)
         transpose_info = None
         node_dtype = input_node.tensor_meta.get("dtype")
-
-        for idx, tensor_meta in enumerate(graph.params_shapes):
-            if (
-                list(tensor_meta.shape) == current_shape
-                and tensor_meta.dtype == node_dtype
-                and idx not in param_changed
-                and idx > 0
-            ):
-                param_idx = idx
-                param_changed.add(idx)
-                break
 
         if param_idx is None:
             continue
