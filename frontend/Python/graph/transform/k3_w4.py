@@ -111,6 +111,11 @@ ATTN_DIMS = 16
 # "prefill_ime": the matrix-engine tiles cover this many rows (two halves of
 # 32, 4 row blocks of 8 each); gen_config.py requires prefill_chunk == 64.
 IME_ROWS = 64
+# Threads of the one-row matmuls of 16 tiles and more, which stream their
+# weights: on the K3, 8 cores streaming read less in all than 5 or 6
+# (27.5 GB/s on 8 threads, 31 GB/s on 4; a MoE step: 22.7 GB/s on 8, 25.3
+# on 5 and 6).
+DECODE_BW_THREADS = 6
 
 
 # ---------------------------------------------------------------------------
@@ -1323,15 +1328,20 @@ def _tile_types(ty, spec):
     return t
 
 
-def _accumulate(fn, ty, spec, a, wtile, rows):
-    """f32 accumulators (vector<NB x f32>) of `rows` over all groups of
-    weight tile `wtile`."""
+def _accumulate(fn, ty, spec, a, wtile, rows, g_lo=None, g_hi=None):
+    """f32 accumulators (vector<NB x f32>) of `rows` over the groups
+    [g_lo, g_hi) (default: all) of weight tile `wtile`."""
     k = spec["k"]
     vf, v8, v16, v32 = (_vec(NB, t) for t in (ty.f32, ty.i8, ty.i16, ty.i32))
     four = fn.const(v8, 4)
     tbase = _muli(wtile, fn.idx(tile_bytes(k)))
     zero = fn.const(vf, 0.0)
-    loop = scf.ForOp(fn.idx(0), fn.idx(k // G), fn.idx(1), [zero] * len(rows))
+    loop = scf.ForOp(
+        fn.idx(0) if g_lo is None else g_lo,
+        fn.idx(k // G) if g_hi is None else g_hi,
+        fn.idx(1),
+        [zero] * len(rows),
+    )
     with ir.InsertionPoint(loop.body):
         g = loop.induction_variable
         gbase = _addi(tbase, _muli(g, fn.idx(G // 2 * NB + NB * 2)))
@@ -1437,6 +1447,69 @@ def _q8_group(fn, ty, xv):
     return xi, _divf(mx, c127)
 
 
+def _ksplit(spec) -> int:
+    """Parts of K of a one-row plain kernel with fewer tiles than threads
+    (_tiles_ksplit), else 1: a low-rank projection of 256 columns (2 tiles)
+    otherwise runs on 2 of the threads. Also 2 for few long tiles."""
+    if spec["m"] != 1 or spec["kind"] != "plain" or spec.get("ime"):
+        return 1
+    tiles, threads = spec["ns"][0] // NB, spec["threads"]
+    if tiles >= threads:
+        # long tiles (k 4096: 288 KiB each), two per thread: in halves,
+        # if the groups halve
+        if (
+            spec["k"] >= 4096
+            and tiles < 4 * threads
+            and (spec["k"] // G) % 2 == 0
+        ):
+            return 2
+        return 1
+    ks = threads // tiles
+    while (spec["k"] // G) % ks:
+        ks -= 1
+    return ks
+
+
+def _tiles_ksplit(fn, ty, spec, a, xq, xs, y, ks):
+    """The tiles of a one-row plain kernel, each split into ks parts of K
+    over the threads: the parts' sums into a scratch row each, then added
+    up serially (with the bias and the fused residual, as _tile_fn)."""
+    n, groups = spec["ns"][0], spec["k"] // G
+    assert groups % ks == 0, (groups, ks)
+    nt, gpp = n // NB, groups // ks
+    vf = _vec(NB, ty.f32)
+    f0 = fn.const(ty.f32, 0.0)
+    part = _alloc(_memref([ks, n], ty.f32))
+    body, (it,) = _parallel(fn, [fn.idx(nt * ks)])
+    with ir.InsertionPoint(body):
+        t = _divui(it, fn.idx(ks))
+        p = arith.RemUIOp(it, fn.idx(ks)).result
+        g_lo = _muli(p, fn.idx(gpp))
+        (v,) = _accumulate(
+            fn,
+            ty,
+            spec,
+            a | {"xq": xq, "xs": xs},
+            t,
+            [fn.idx(0)],
+            g_lo,
+            _addi(g_lo, fn.idx(gpp)),
+        )
+        vector.StoreOp(v, part, [p, _muli(t, fn.idx(NB))])
+        scf.ReduceOp([], 0)
+    for t in range(nt):
+        col = fn.idx(t * NB)
+        v = vector.LoadOp(vf, part, [fn.idx(0), col]).result
+        for p in range(1, ks):
+            v = _addf(v, vector.LoadOp(vf, part, [fn.idx(p), col]).result)
+        if spec["bias"]:
+            v = _addf(v, _read(vf, a["bias"], [col], f0))
+        if spec.get("residual"):
+            v = _addf(_read(vf, a["res"], [fn.idx(0), col], f0), v)
+        vector.StoreOp(v, y, [fn.idx(0), col])
+    memref.DeallocOp(part)
+
+
 def _matmul_fn(ty, spec):
     """One matmul kernel: quantize x (with the fused RMSNorm), then the
     tiles on all threads."""
@@ -1482,13 +1555,24 @@ def _matmul_fn(ty, spec):
         xq_t, xs_t = _act_types(ty, spec)
         xq, xs = _alloc(xq_t), _alloc(xs_t)
 
-        # quantize x: one row serially (a parallel region costs more)
-        if m == 1:
+        # quantize x: one row serially (a parallel region costs more), but a
+        # long row without a fused norm (K >= 4096: 128 groups and more) in
+        # slices of its groups over the threads
+        split = m == 1 and not norm and groups >= 128
+        g_lo, g_hi = fn.idx(0), fn.idx(groups)
+        if split:
+            body, (sl,) = _parallel(fn, [fn.idx(threads)])
+            r = fn.idx(0)
+        elif m == 1:
             rloop = scf.ForOp(fn.idx(0), fn.idx(1), fn.idx(1))
             body, r = rloop.body, rloop.induction_variable
         else:
             body, (r,) = _parallel(fn, [fn.idx(m)])
         with ir.InsertionPoint(body):
+            if split:
+                nt = fn.idx(threads)
+                g_lo = _divui(_muli(sl, fn.idx(groups)), nt)
+                g_hi = _divui(_muli(_addi(sl, fn.idx(1)), fn.idx(groups)), nt)
             if norm:
                 ss = scf.ForOp(
                     fn.idx(0), fn.idx(groups), fn.idx(1), [fn.const(vg, 0.0)]
@@ -1503,7 +1587,7 @@ def _matmul_fn(ty, spec):
                     _addf(mean, fn.const(ty.f32, spec["norm_eps"]))
                 ).result
                 rinv = _bcast(vg, rinv)
-            gl = scf.ForOp(fn.idx(0), fn.idx(groups), fn.idx(1))
+            gl = scf.ForOp(g_lo, g_hi, fn.idx(1))
             with ir.InsertionPoint(gl.body):
                 g = gl.induction_variable
                 kk = _muli(g, fn.idx(G))
@@ -1537,7 +1621,7 @@ def _matmul_fn(ty, spec):
                     vector.StoreOp(xi, xq, [r, kk])
                     memref.StoreOp(scale, xs, [r, g])
                 scf.YieldOp([])
-            if m == 1:
+            if m == 1 and not split:
                 scf.YieldOp([])
             else:
                 scf.ReduceOp([], 0)
@@ -1547,7 +1631,15 @@ def _matmul_fn(ty, spec):
         # passes over K, each after a copy of its activations into the TCM
         tw = _tile_width(spec)
         tiles = ns[0] // tw if kind == "glu" else sum(ns) // tw
-        if spec.get("ime"):
+        ks = _ksplit(spec)
+        # one row of many tiles: on DECODE_BW_THREADS threads
+        tthreads = threads
+        if m == 1 and ks == 1 and tiles >= 16:
+            tthreads = min(threads, DECODE_BW_THREADS)
+        if ks > 1:
+            _tiles_ksplit(fn, ty, spec, a, xq, xs, ys[0], ks)
+            passes = []
+        elif spec.get("ime"):
             gp = _ime_pass_groups(groups)
             passes = [p * gp for p in range(groups // gp)]
         else:
@@ -1555,7 +1647,7 @@ def _matmul_fn(ty, spec):
         for g0 in passes:
             if g0 is not None:
                 _ime_stage(fn, ty, xq, xs, g0, gp)
-            _tiles(fn, ty, spec, a, xq, xs, ys, tw, tiles, threads, g0)
+            _tiles(fn, ty, spec, a, xq, xs, ys, tw, tiles, tthreads, g0)
         memref.DeallocOp(xq)
         memref.DeallocOp(xs)
         if spec.get("prefill_logits"):

@@ -101,6 +101,7 @@ sh -c 'echo 0 > /proc/set_ai_thread && exec buddy-cli --model deepseek_r1.rax --
 | Graph rewrite: every Linear becomes a kernel call; q / k / v share one call, gate / up / SiLU / mul one call; the RMSNorm in front of a kernel is computed by it; RoPE, the KV cache update and attention over the cache become one call that visits the positions up to the current one | `frontend/Python/graph/transform/k3_w4.py` (`k3_w4_rewrite`), `import_model.py` (`apply_k3_w4`) |
 | Kernels built per shape with the MLIR Python bindings (scf / vector / memref, `scf.parallel` over the threads), written to `k3_kernels-w4g32.mlir` | `k3_w4.py` (`build_kernels`) |
 | Their compilation, linked into the model library | `compile_pipeline.py` (pipeline `kernels`), `buddy_model.cmake` |
+| One-row (decode) matmuls: with fewer tiles than threads, the tiles split into parts of K over the threads (and K 4096 tiles in halves); a long row quantized in slices over the threads; matmuls of 16 tiles and more on 6 threads, which stream more than 8 on the K3 | `k3_w4.py` (`_ksplit`, `_tiles_ksplit`, `DECODE_BW_THREADS`) |
 | With `prefill_ime`, the kernels compiled for the in-order A100 too (`-mcpu=spacemit-a100 -misched-prera-direction=topdown`), and the decode attention computing the heads of a KV group that share a thread together, the keys of a block in loops (no spills) | `compile_pipeline.py` (pipeline `kernels_a100`), `gen_config.py`, `k3_w4.py` (`_attn_decode_fn`, `_decode_heads_per_item`) |
 | The KV caches of a prefill chunk updated in place (`-eliminate-memref-copy`, as for decode) | `compile_pipeline.py` |
 | The LM head of a prefill chunk computes its row only for the last chunk, whose logits the session uses: a kernel of its own (`_prefill_logits`) that does nothing while `buddy_set_prefill_logits(0)` is in effect | `k3_w4.py` (`rewrite_plain`, `_prefill_logits_flag`), `gen_session.py` |
@@ -179,6 +180,11 @@ SpacemiT K3, 8 A100 cores, `buddy-cli`, greedy:
 | buddy-mlir `w4g32` | 1.24 s (370 tok/s) | 23.6 tok/s | 26.8 tok/s |
 | llama.cpp-tools-spacemit 0.1.9, Q4_0, Q4_0 LM head | 1.95 s (pp458: 235 tok/s) | 24.8 tok/s (tg128 @ d458) | 26.6 tok/s (tg128) |
 | the same, Q6_K LM head (`llama-quantize` default for Q4_0) | 1.95 s (234 tok/s) | | 24.5 tok/s |
+
+The one-row matmul changes (K split, sliced quantization, 6 threads for the
+streaming ones) raised decode from 26.52 to 27.36 tok/s (275 generated
+tokens, `--max-tokens 768`, 3 runs each); the K split changes the
+summation order, wikitext-2 perplexity 43.52 -> 43.55 (40 chunks of 512).
 
 llama.cpp was measured on the same board, run as an ordinary process (it
 places its threads on the A100 cores itself). `w4g32` quantizes every Linear
