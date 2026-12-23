@@ -20,9 +20,10 @@
 #
 # ===---------------------------------------------------------------------------
 
+import torch
+
 from .. import Graph
 from ..operation import *
-import torch
 
 
 def eliminate_transpose(graph: Graph):
@@ -129,15 +130,14 @@ def eliminate_transpose(graph: Graph):
         transpose_info = None
         node_dtype = input_node.tensor_meta.get("dtype")
 
-        for idx, tensor_meta in enumerate(graph.params_shapes):
-            if (
-                list(tensor_meta.shape) == current_shape
-                and tensor_meta.dtype == node_dtype
-                and idx not in param_changed
-                and idx > 0
-            ):
-                param_idx = idx
-                param_changed.add(idx)
+        # The parameter of the transposed placeholder itself: others may have
+        # its shape (two [N, K] projections of one layer), and transposing the
+        # data of another would leave this weight's data untransposed.
+        for idx, param in enumerate(graph.params):
+            if param is input_node:
+                if idx not in param_changed:
+                    param_idx = idx
+                    param_changed.add(idx)
                 break
 
         if param_idx is None:
@@ -226,13 +226,11 @@ def eliminate_transpose(graph: Graph):
             if child_name not in graph.node_table:
                 continue
             child_node = graph.node_table[child_name]
-            for i, arg in enumerate(child_node.args):
-                if str(arg) == node.name:
-                    child_node.args[i] = input_arg_name
             if node.name in child_node._parents:
-                idx = child_node._parents.index(node.name)
-                child_node._parents[idx] = input_arg_name
                 input_node._children.append(child_name)
+            # every use: also in list arguments (the tensors of a cat) and
+            # each of several uses
+            child_node.replace_input(node.name, input_arg_name)
 
         if node.name in input_node._children:
             input_node._children.remove(node.name)

@@ -324,14 +324,11 @@ def eliminate_matmul_transpose_reshape(graph: Graph):
             for child_name in transpose_children:
                 if child_name in graph.node_table:
                     child_node = graph.node_table[child_name]
-                    # Update all args that reference transpose_node
-                    for i, arg in enumerate(child_node.args):
-                        if str(arg) == transpose_node_name:
-                            child_node.args[i] = new_reshape_node.name
-                    # Update parents list
-                    if transpose_node_name in child_node._parents:
-                        idx = child_node._parents.index(transpose_node_name)
-                        child_node._parents[idx] = new_reshape_node.name
+                    # every use: also in list arguments (the tensors of a
+                    # cat) and each of several uses
+                    child_node.replace_input(
+                        transpose_node_name, new_reshape_node.name
+                    )
 
             # Update input node's children
             for skipped_name, _ in skipped_nodes:
