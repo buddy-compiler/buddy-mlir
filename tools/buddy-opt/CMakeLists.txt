@@ -62,6 +62,7 @@ target_link_libraries(buddy-opt
   LowerIMEPass
   BuddyAME
   BuddyAMETransforms
+  BuddyBDLAMETransforms
   BuddyXSAIAME
   BuddyXSAIAMETransforms
   BuddyXTAME

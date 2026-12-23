@@ -22,6 +22,8 @@
 #include "mlir/IR/Dialect.h"
 
 #include "Dialect/AME/AMEDialect.h"
+#include "Dialect/BDLAME/BDLAMEDialect.h"
+#include "Dialect/BDLAME/Transform.h"
 #include "Dialect/BOSCAME/BOSCAMEDialect.h"
 #include "Dialect/Bud/BudDialect.h"
 #include "Dialect/DAP/DAPDialect.h"
@@ -103,6 +105,7 @@ void mlir::buddy::registerAllDialects(mlir::DialectRegistry &registry) {
   registry.insert<::buddy::boscame::BOSCAMEDialect>();
   registry.insert<::buddy::xtame::XTAMEDialect>();
   registry.insert<::buddy::ame::AMEDialect>();
+  registry.insert<::buddy::bdlame::BDLAMEDialect>();
   registry.insert<::buddy::xsaiame::XSAIAMEDialect>();
   registry.insert<::buddy::bud::BudDialect>();
   registry.insert<::buddy::dap::DAPDialect>();
@@ -143,6 +146,7 @@ void mlir::buddy::registerAllPasses() {
   mlir::buddy::registerLowerLinalgToGemminiPass();
   mlir::buddy::registerLowerLinalgToIMEPass();
   mlir::buddy::registerLowerIMEPass();
+  mlir::buddy::registerLowerBDLAMEPass();
   mlir::buddy::registerLowerXSAIAMEPass();
   mlir::buddy::registerLinalgToXSAIAMEPass();
   mlir::buddy::registerLinalgTensorMatmulPadTilePass();
