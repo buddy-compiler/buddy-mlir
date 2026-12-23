@@ -133,6 +133,45 @@ module {
     return %updated : memref<4xf32>
   }
 
+  // A copy yielded out of a region (scf.yield) and not returned by the
+  // function is kept: scf.yield is not func.return.
+  func.func @test_yield_not_return(%arg0: memref<4xf32, strided<[?], offset: ?>>, %cond: i1) -> f32 {
+    %c0 = arith.constant 0 : index
+    %cst = arith.constant 1.0 : f32
+    %alloc = memref.alloc() : memref<4xf32>
+    memref.copy %arg0, %alloc : memref<4xf32, strided<[?], offset: ?>> to memref<4xf32>
+    %r = scf.if %cond -> (memref<4xf32>) {
+      memref.store %cst, %alloc[%c0] : memref<4xf32>
+      scf.yield %alloc : memref<4xf32>
+    } else {
+      scf.yield %alloc : memref<4xf32>
+    }
+    %v = memref.load %r[%c0] : memref<4xf32>
+    return %v : f32
+  }
+
+  func.func private @update_in_place(memref<4xf32> {bufferization.access = "read-write"}) -> memref<4xf32>
+
+  // A copy given to a kernel that updates it in place and returns it, which
+  // the function returns (the K3 attention kernel and a KV cache): replaced.
+  func.func @test_in_place_call_returned(%arg0: memref<4xf32, strided<[?], offset: ?>>) -> memref<4xf32> {
+    %alloc = memref.alloc() : memref<4xf32>
+    memref.copy %arg0, %alloc : memref<4xf32, strided<[?], offset: ?>> to memref<4xf32>
+    %r = call @update_in_place(%alloc) : (memref<4xf32>) -> memref<4xf32>
+    return %r : memref<4xf32>
+  }
+
+  // The same kernel, but the function does not return its result: the copy
+  // is a local scratch and is kept.
+  func.func @test_in_place_call_not_returned(%arg0: memref<4xf32, strided<[?], offset: ?>>) -> f32 {
+    %c0 = arith.constant 0 : index
+    %alloc = memref.alloc() : memref<4xf32>
+    memref.copy %arg0, %alloc : memref<4xf32, strided<[?], offset: ?>> to memref<4xf32>
+    %r = call @update_in_place(%alloc) : (memref<4xf32>) -> memref<4xf32>
+    %v = memref.load %r[%c0] : memref<4xf32>
+    return %v : f32
+  }
+
   // Both allocations are snapshots. Replacing them with the function
   // arguments would turn the second write into a read of the already modified
   // first argument and break swap semantics.
@@ -244,6 +283,23 @@ module {
 // CHECK-NOT: memref.alloc
 // CHECK-NOT: memref.copy
 // CHECK: memref.store
+// CHECK: return
+
+// CHECK-LABEL: func.func @test_yield_not_return
+// CHECK: memref.alloc
+// CHECK: memref.copy %arg0
+// CHECK: scf.if
+
+// CHECK-LABEL: func.func @test_in_place_call_returned
+// CHECK-NOT: memref.alloc
+// CHECK-NOT: memref.copy
+// CHECK: call @update_in_place
+// CHECK: return
+
+// CHECK-LABEL: func.func @test_in_place_call_not_returned
+// CHECK: memref.alloc
+// CHECK: memref.copy %arg0
+// CHECK: call @update_in_place
 // CHECK: return
 
 // CHECK-LABEL: func.func @test_swap_preserves_snapshots

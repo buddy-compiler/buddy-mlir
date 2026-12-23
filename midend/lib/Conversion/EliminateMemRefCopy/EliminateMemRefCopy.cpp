@@ -107,13 +107,13 @@ static StringRef calleeAccess(OpOperand &use) {
 
 // Whether the memory of `value` may be written by an operation other than
 // `ignored`: through a write effect on it or on a view of it, by an operation
-// whose effects are unknown, or by a callee it is passed to (unless the callee
-// declares the argument read only). Returning it is not a write.
+// whose effects are unknown (a terminator that yields it out of a region
+// included), or by a callee it is passed to (unless the callee declares the
+// argument read only). Returning it from the function is not a write.
 static bool mayBeWritten(Value value, Operation *ignored) {
   for (OpOperand &use : value.getUses()) {
     Operation *user = use.getOwner();
-    if (user == ignored || isa<memref::DeallocOp>(user) ||
-        user->hasTrait<OpTrait::ReturnLike>())
+    if (user == ignored || isa<memref::DeallocOp, func::ReturnOp>(user))
       continue;
     if (isa<CallOpInterface>(user)) {
       if (calleeAccess(use) != "read")
@@ -141,18 +141,44 @@ static bool mayBeWritten(Value value, Operation *ignored) {
   return false;
 }
 
+// Whether `value`, or a view or cast of it, is returned by the function
+// (func.return; not a terminator of a nested region, such as scf.yield).
+static bool isReturned(Value value) {
+  for (OpOperand &use : value.getUses()) {
+    Operation *user = use.getOwner();
+    if (isa<func::ReturnOp>(user))
+      return true;
+    if (isa<ViewLikeOpInterface, memref::CastOp>(user))
+      for (Value result : user->getResults())
+        if (isa<BaseMemRefType>(result.getType()) && isReturned(result))
+          return true;
+  }
+  return false;
+}
+
 // Whether the function hands `value` (or a view or cast of it) back to its
-// caller as an updated buffer: it returns it, or passes it to a callee that
-// declares it updated in place ("write" or "read-write" bufferization.access:
-// the K3 attention kernel updates a KV cache and returns it as a result).
+// caller as an updated buffer: it returns it, or gives it to a kernel that
+// updates it in place and hands it back, which is the ABI of the K3 attention
+// kernel: the callee declares the argument "write" or "read-write"
+// (bufferization.access) and the call returns a buffer of the argument's
+// shape and element type, which the function returns.
 static bool isHandedBack(Value value) {
   for (OpOperand &use : value.getUses()) {
     Operation *user = use.getOwner();
-    if (user->hasTrait<OpTrait::ReturnLike>())
+    if (isa<func::ReturnOp>(user))
       return true;
     StringRef access = calleeAccess(use);
-    if (access == "write" || access == "read-write")
-      return true;
+    if (access == "write" || access == "read-write") {
+      auto type = cast<ShapedType>(value.getType());
+      for (Value result : user->getResults()) {
+        auto resultType = dyn_cast<ShapedType>(result.getType());
+        if (resultType && resultType.getShape() == type.getShape() &&
+            resultType.getElementType() == type.getElementType() &&
+            isReturned(result))
+          return true;
+      }
+      continue;
+    }
     if (isa<ViewLikeOpInterface, memref::CastOp>(user))
       for (Value result : user->getResults())
         if (isa<BaseMemRefType>(result.getType()) && isHandedBack(result))
