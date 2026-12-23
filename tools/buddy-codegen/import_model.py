@@ -97,6 +97,7 @@ try:
         simply_fuse,
     )
     from buddy.compiler.graph.type import DeviceType
+    from buddy.compiler.hf_compat import cache_positions_as_1d
     from buddy.compiler.ops import tosa
 except ImportError as err:
     print(
@@ -289,14 +290,7 @@ def _warmed_static_cache(model, max_token_len: int):
         use_cache=True,
         cache_implementation="static",
     )
-    # Each layer's position (cumulative_length) is a graph input of the
-    # traced graphs: [1] as in transformers < 5.26, which made it a scalar,
-    # so that the graphs keep the ABI of the runtime and the kernels.
-    for layer in getattr(cache, "layers", []):
-        n = getattr(layer, "cumulative_length", None)
-        if isinstance(n, torch.Tensor) and n.dim() == 0:
-            layer.cumulative_length = n.reshape(1)
-    return cache
+    return cache_positions_as_1d(cache)
 
 
 def compile_chunk_graphs(model, config: dict):

@@ -9,10 +9,13 @@
 # tiny random Qwen2 model, no download.
 
 import os
+import re
 import sys
 
 # Import buddy/MLIR first to avoid LLVM option conflicts.
 from buddy.compiler.frontend import DynamoCompiler
+from buddy.compiler.graph import GraphDriver
+from buddy.compiler.graph.transform import simply_fuse
 
 sys.path.insert(
     0, os.path.join(os.environ["BUDDY_SRC_ROOT"], "tools", "buddy-codegen")
@@ -62,8 +65,9 @@ DynamoCompiler.importer = recording_importer
 
 MAX_TOKEN_LEN = 16
 import_model.compile_graphs(model, {"shape": {"max_token_len": MAX_TOKEN_LEN}})
+chunk_graphs = {}
 for chunk in (8, MAX_TOKEN_LEN):
-    import_model.compile_chunk_graphs(
+    chunk_graphs[chunk] = import_model.compile_chunk_graphs(
         model,
         {"shape": {"max_token_len": MAX_TOKEN_LEN}, "prefill_chunk": chunk},
     )
@@ -81,3 +85,23 @@ for func, lo, hi, cache_len, shapes in traces:
 # CHECK: forward_decode: positions 1..1, cache 16: in range, [1]
 # CHECK-NOT: OUT OF RANGE
 # CHECK-NOT: BAD
+
+# The generated forward functions take and return the layers' positions as
+# memref<1xi64> (2 layers), never as rank-0 memrefs.
+prefill, decode, _ = chunk_graphs[8]
+for graph in (prefill[0], decode[0]):
+    graph.fuse_ops([simply_fuse])
+    driver = GraphDriver(graph)
+    driver.subgraphs[0].lower_to_top_level_ir()
+    main = str(driver.construct_main_graph(True))
+    m = re.search(
+        r"func\.func @(\w+)\((.*?)\)\s*->\s*\((.*?)\)\s*\{", main, re.S
+    )
+    name, args, results = m.groups()
+    print(
+        f"{name}: positions in {args.count('memref<1xi64>')}, "
+        f"out {results.count('memref<1xi64>')}, "
+        f"rank-0 {main.count('memref<i64>')}"
+    )
+# CHECK: forward_prefill: positions in 2, out 2, rank-0 0
+# CHECK: forward_decode: positions in 2, out 2, rank-0 0

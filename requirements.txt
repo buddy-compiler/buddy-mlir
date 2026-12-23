@@ -1,8 +1,7 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch>=2.10.0
-# NumPy 2.3+ requires Python >=3.11, while release wheels still include cp310.
-numpy>=2,<2.3; python_version<"3.11"
-numpy>=2,<2.5; python_version>="3.11"
+# Python >= 3.12 (pyproject.toml requires-python; transformers 5.26 needs 3.11).
+numpy>=2,<2.5
 transformers==5.26.0
 # Imported by tools/buddy-codegen/gen_tenstorrent_manifest.py and the model CI.
 huggingface_hub
