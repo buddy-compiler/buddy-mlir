@@ -574,3 +574,56 @@ for start in (0, 37):
     print(f"vir decode qk_norm start {start}: same bits {same}")
 # CHECK: vir decode qk_norm start 0: same bits True
 # CHECK-NEXT: vir decode qk_norm start 37: same bits True
+
+# IME matmul tiles with the matrix engine emulated (build_kernels
+# emulate_ime: the step in scalar arithmetic, fp16 sums; no TCM): one IME
+# call (64 rows), a chunk of several calls in blocks of 64 rows (K 1024), and
+# a chunk of a small K run directly (ime_direct: all rows quantized at once,
+# the (row block, tile) items in one loop), with the bias and the fused norm.
+IME_CASES = [
+    ("plain", 64, 1024, [256], False, False),
+    ("plain", 128, 1024, [256], False, False),
+    ("glu", 128, 1024, [256], False, False),
+    ("plain", 128, 96, [256], False, False),
+    ("multi", 192, 96, [128, 128, 128], True, True),
+]
+for kind, m, kk, ns, bias, rms_ in IME_CASES:
+    spec = k3_w4.kernel_spec(kind, m, kk, ns, bias, 8, ime=True)
+    if rms_:
+        spec = dict(spec, name=spec["name"] + "_rms", norm_eps=EPS)
+    ee = jit([spec], emulate_ime=True)
+    x = rng.standard_normal((m, kk)).astype(numpy.float32)
+    args = [x]
+    if kind == "glu":
+        wg, wu = (
+            (rng.standard_normal((kk, ns[0])) * 0.1).astype(numpy.float32)
+            for _ in range(2)
+        )
+        args.append(k3_w4.pack_glu_both(wg, wu)[1])
+    else:
+        wf = (rng.standard_normal((kk, sum(ns))) * 0.1).astype(numpy.float32)
+        args.append(k3_w4.pack_q4_both(wf)[1])
+    bs = rng.standard_normal(sum(ns)).astype(numpy.float32)
+    nw = (1 + 0.1 * rng.standard_normal(kk)).astype(numpy.float32)
+    if bias:
+        args.append(bs)
+    if rms_:
+        args.append(nw)
+    got = call(ee, spec["name"], len(ns), [2] * len(ns), *args)
+    xr = rmsnorm(x, nw, EPS).astype(numpy.float32) if rms_ else x
+    if kind == "glu":
+        wants = [silu(ref_matmul(xr, wg)) * ref_matmul(xr, wu)]
+    else:
+        full = ref_matmul(xr, wf) + (bs if bias else 0)
+        cuts = numpy.cumsum([0] + ns)
+        wants = [full[:, a:b] for a, b in zip(cuts[:-1], cuts[1:])]
+    direct = " direct" if spec.get("ime_direct") else ""
+    for i, (y, want) in enumerate(zip(got, wants)):
+        report(f"ime {kind} m{m} k{kk} part {i}{direct}", y, want, 1e-2)
+# CHECK: ime plain m64 k1024 part 0: (64, 256) error ok
+# CHECK-NEXT: ime plain m128 k1024 part 0: (128, 256) error ok
+# CHECK-NEXT: ime glu m128 k1024 part 0: (128, 256) error ok
+# CHECK-NEXT: ime plain m128 k96 part 0 direct: (128, 256) error ok
+# CHECK-NEXT: ime multi m192 k96 part 0 direct: (192, 128) error ok
+# CHECK-NEXT: ime multi m192 k96 part 1 direct: (192, 128) error ok
+# CHECK-NEXT: ime multi m192 k96 part 2 direct: (192, 128) error ok
