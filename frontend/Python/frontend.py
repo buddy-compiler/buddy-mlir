@@ -36,7 +36,7 @@ import torch
 import torch._dynamo as dynamo
 from buddy_mlir import runtime as rt
 from buddy_mlir.execution_engine import ExecutionEngine
-from torch._functorch.aot_autograd import aot_module_simplified
+from torch._functorch.aot_autograd import aot_module_simplified, make_boxed_func
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from .graph import DeviceType, Graph, NodeType, TensorDType
@@ -922,21 +922,14 @@ class DynamoCompiler:
             return for torchdynamo's call.
         """
 
-        # params = {
-        #     # **dict(gm.named_parameters(remove_duplicate=False)),
-        #     **dict(gm.named_buffers(remove_duplicate=False)),
-        # }
-        # print(len(params))
-        # params_flat, _ = pytree.tree_flatten(params)
-        # ===--------------------------------------------------
-        # 1. First traverse the graph
-        # distinguish input, param, and buffer nodes, and assign
-        # index to each node.
-        # ===--------------------------------------------------
+        # Only the offline importer packs module parameters and buffers.
+        # The JIT receives all arguments in each AOT graph's own order.
+        is_jit = return_type == "buddy"
         inputs_pos = []
         params_pos = []
         buffers_pos = []
-        for i, node in enumerate(gm.graph.nodes):
+        import_nodes = () if is_jit else gm.graph.nodes
+        for i, node in enumerate(import_nodes):
             if i >= len(inputs):
                 break
             if not str(node).startswith("l_self"):
@@ -973,22 +966,21 @@ class DynamoCompiler:
                 self._enable_external_calls,
             )
             graph._params_ref = params_flat
-            graph._runtime_inputs_ref = runtime_inputs_flat
+            if not is_jit:
+                graph._runtime_inputs_ref = runtime_inputs_flat
             param_nodes = []
             buffers_nodes = []
             input_nodes = []
             other_nodes = []
             all_nodes = list(_gm.graph.nodes)
-            # ===--------------------------------------------------
-            # 2. Second traverse the graph
-            # collect each type of nodes into the corresponding list.
-            # ===--------------------------------------------------
+            # AOTAutograd may merge aliased inputs or compile a backward
+            # graph whose placeholders differ from the Dynamo inputs.
             for i, node in enumerate(all_nodes):
                 if i in params_pos:
                     param_nodes.append(node)
                 elif i in buffers_pos:
                     buffers_nodes.append(node)
-                elif i in inputs_pos:
+                elif i in inputs_pos or (is_jit and node.op == "placeholder"):
                     input_nodes.append(node)
                 else:
                     other_nodes.append(node)
@@ -1184,19 +1176,8 @@ class DynamoCompiler:
             self._imported_params[graph] = params_flat
             if return_type == "eager":
                 return _gm.forward
-            if return_type == "buddy":
-                exec_list = self._dynamo_run_for_graph(graph)
-                # AOTAutograd passes arguments in FX placeholder order. The
-                # MLIR entry groups parameters and buffers before user inputs.
-                argument_order = params_pos + buffers_pos + inputs_pos
-
-                def _exec(*args):
-                    outs = exec_list(*(args[i] for i in argument_order))
-                    if len(outs) == 1:
-                        return outs[0]
-                    return tuple(outs)
-
-                return _exec
+            if is_jit:
+                return make_boxed_func(self._dynamo_run_for_graph(graph))
             raise ValueError(
                 f"Unsupported return_type={return_type!r}; expected 'eager' or 'buddy'."
             )
