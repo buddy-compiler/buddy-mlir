@@ -34,6 +34,10 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/CallInterfaces.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -82,6 +86,156 @@ static bool areAllUsesDominatedBy(Value value, Operation *dominator,
   return true;
 }
 
+// The access the callee of `use` (an argument of a call) declares for that
+// argument with bufferization.access ("read", "write", "read-write"), or ""
+// if it declares none or the callee is unknown.
+static StringRef calleeAccess(OpOperand &use) {
+  auto call = dyn_cast<CallOpInterface>(use.getOwner());
+  if (!call)
+    return "";
+  auto callee =
+      dyn_cast_if_present<FunctionOpInterface>(call.resolveCallable());
+  OperandRange args = call.getArgOperands();
+  unsigned index = use.getOperandNumber();
+  if (!callee || args.empty() || index < args.getBeginOperandIndex() ||
+      index - args.getBeginOperandIndex() >= callee.getNumArguments())
+    return "";
+  auto access = callee.getArgAttrOfType<StringAttr>(
+      index - args.getBeginOperandIndex(), "bufferization.access");
+  return access ? access.getValue() : "";
+}
+
+// Whether the memory of `value` may be written by an operation other than
+// `ignored`: through a write effect on it or on a view of it, by an operation
+// whose effects are unknown (a terminator that yields it out of a region
+// included), or by a callee it is passed to (unless the callee declares the
+// argument read only). Returning it from the function is not a write.
+static bool mayBeWritten(Value value, Operation *ignored) {
+  for (OpOperand &use : value.getUses()) {
+    Operation *user = use.getOwner();
+    if (user == ignored || isa<memref::DeallocOp, func::ReturnOp>(user))
+      continue;
+    if (isa<CallOpInterface>(user)) {
+      if (calleeAccess(use) != "read")
+        return true;
+      continue;
+    }
+    if (isa<ViewLikeOpInterface, memref::CastOp,
+            memref::ExtractStridedMetadataOp>(user)) {
+      for (Value result : user->getResults())
+        if (isa<BaseMemRefType>(result.getType()) &&
+            mayBeWritten(result, ignored))
+          return true;
+      continue;
+    }
+    auto effects = dyn_cast<MemoryEffectOpInterface>(user);
+    if (!effects)
+      return true;
+    SmallVector<MemoryEffects::EffectInstance> instances;
+    effects.getEffectsOnValue(value, instances);
+    if (llvm::any_of(instances, [](const MemoryEffects::EffectInstance &e) {
+          return isa<MemoryEffects::Write>(e.getEffect());
+        }))
+      return true;
+  }
+  return false;
+}
+
+// Whether `value`, or a view or cast of it, is returned by the function
+// (func.return; not a terminator of a nested region, such as scf.yield).
+static bool isReturned(Value value) {
+  for (OpOperand &use : value.getUses()) {
+    Operation *user = use.getOwner();
+    if (isa<func::ReturnOp>(user))
+      return true;
+    if (isa<ViewLikeOpInterface, memref::CastOp>(user))
+      for (Value result : user->getResults())
+        if (isa<BaseMemRefType>(result.getType()) && isReturned(result))
+          return true;
+  }
+  return false;
+}
+
+// Whether the function hands `value` (or a view or cast of it) back to its
+// caller as an updated buffer: it returns it, or gives it to a kernel that
+// updates it in place and hands it back, which is the ABI of the K3 attention
+// kernel: the callee declares the argument "write" or "read-write"
+// (bufferization.access) and the call returns a buffer of the argument's
+// shape and element type, which the function returns.
+static bool isHandedBack(Value value) {
+  for (OpOperand &use : value.getUses()) {
+    Operation *user = use.getOwner();
+    if (isa<func::ReturnOp>(user))
+      return true;
+    StringRef access = calleeAccess(use);
+    if (access == "write" || access == "read-write") {
+      auto type = cast<ShapedType>(value.getType());
+      for (Value result : user->getResults()) {
+        auto resultType = dyn_cast<ShapedType>(result.getType());
+        if (resultType && resultType.getShape() == type.getShape() &&
+            resultType.getElementType() == type.getElementType() &&
+            isReturned(result))
+          return true;
+      }
+      continue;
+    }
+    if (isa<ViewLikeOpInterface, memref::CastOp>(user))
+      for (Value result : user->getResults())
+        if (isa<BaseMemRefType>(result.getType()) && isHandedBack(result))
+          return true;
+  }
+  return false;
+}
+
+// A copy of an argument into an allocation that is only copied on, once, by
+// a later copy of the same block, with nothing between the two that may
+// write memory:
+//   memref.copy %arg, %a
+//   %b = memref.alloc()
+//   memref.copy %a, %b
+//   memref.dealloc %a
+// (bufferization's snapshot of a KV cache before its update), where %b is an
+// allocation. The second copy reads the argument instead, and %a and the
+// first copy go: the second copy is then an argument-to-allocation copy the
+// pattern eliminates if %b is updated and handed back. Exact for any layout of
+// the argument.
+static LogicalResult forwardReadOnlyCopy(memref::CopyOp copyOp,
+                                         memref::AllocOp allocOp,
+                                         PatternRewriter &rewriter) {
+  memref::CopyOp next;
+  SmallVector<memref::DeallocOp> deallocs;
+  for (OpOperand &use : allocOp->getUses()) {
+    Operation *user = use.getOwner();
+    if (user == copyOp.getOperation())
+      continue;
+    if (auto dealloc = dyn_cast<memref::DeallocOp>(user)) {
+      deallocs.push_back(dealloc);
+      continue;
+    }
+    auto copy = dyn_cast<memref::CopyOp>(user);
+    if (!copy || copy.getSource() != allocOp.getResult() || next)
+      return failure();
+    next = copy;
+  }
+  // The second copy's target must be a fresh allocation, so that it cannot
+  // overlap the argument it is going to read.
+  if (!next || !next.getTarget().getDefiningOp<memref::AllocOp>() ||
+      next->getBlock() != copyOp->getBlock() || !copyOp->isBeforeInBlock(next))
+    return failure();
+  for (Operation *op = copyOp->getNextNode(); op != next.getOperation();
+       op = op->getNextNode())
+    if (!isa<memref::AllocOp>(op) && !isMemoryEffectFree(op))
+      return failure();
+
+  rewriter.modifyOpInPlace(
+      next, [&] { next.getSourceMutable().assign(copyOp.getSource()); });
+  for (memref::DeallocOp dealloc : deallocs)
+    rewriter.eraseOp(dealloc);
+  rewriter.eraseOp(copyOp);
+  rewriter.eraseOp(allocOp);
+  return success();
+}
+
 // Pattern to eliminate memref.copy from function arguments to allocations
 struct EliminateMemRefCopyPattern : public OpRewritePattern<memref::CopyOp> {
   using OpRewritePattern<memref::CopyOp>::OpRewritePattern;
@@ -127,6 +281,23 @@ struct EliminateMemRefCopyPattern : public OpRewritePattern<memref::CopyOp> {
     // Check if destination is an allocation
     memref::AllocOp allocOp = dest.getDefiningOp<memref::AllocOp>();
     if (!allocOp)
+      return failure();
+
+    // The copy is replaced by the argument itself only for a buffer the
+    // function updates in place and hands back: the allocation is written and
+    // returned, or given to a kernel that updates it in place (a KV cache; the
+    // session passes those whole, at offset 0, and takes results that alias
+    // its inputs). The replacement casts the
+    // argument to the allocation's identity layout, which holds only at
+    // offset 0: a parameter, a view of the packed parameter buffer at its own
+    // offset, is never returned. Otherwise the copy stays: a copy only read
+    // reads the argument at its true offset (unless it only feeds another
+    // copy: forwardReadOnlyCopy), and a copy modified but not returned keeps
+    // the argument intact.
+    Value allocResult = allocOp.getResult();
+    if (!mayBeWritten(allocResult, copyOp.getOperation()))
+      return forwardReadOnlyCopy(copyOp, allocOp, rewriter);
+    if (!isHandedBack(allocResult))
       return failure();
 
     // Verify that the types are compatible (same shape and element type)

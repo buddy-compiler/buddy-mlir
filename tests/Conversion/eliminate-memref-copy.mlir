@@ -52,9 +52,9 @@ module {
     return %alloc : memref<1x2x1024x128xf32>
   }
 
-  // Test that the dealloc of an eliminated allocation is removed instead of
-  // being retargeted to a function argument alias.
-  func.func @test_dealloc_removed(%arg0: memref<10xf32, strided<[?], offset: ?>>) {
+  // A copy that is modified but not returned is kept: replacing it would
+  // write into the argument (e.g. a parameter).
+  func.func @test_local_modification_kept(%arg0: memref<10xf32, strided<[?], offset: ?>>) {
     %alloc = memref.alloc() : memref<10xf32>
     memref.copy %arg0, %alloc : memref<10xf32, strided<[?], offset: ?>> to memref<10xf32>
     %c0 = arith.constant 0 : index
@@ -70,7 +70,28 @@ module {
     %alloc = memref.alloc() : memref<10xf32>
     %cast = memref.cast %alloc : memref<10xf32> to memref<10xf32, strided<[?], offset: ?>>
     memref.copy %arg0, %alloc : memref<10xf32, strided<[?], offset: ?>> to memref<10xf32>
+    %c0 = arith.constant 0 : index
+    %cst = arith.constant 1.0 : f32
+    memref.store %cst, %cast[%c0] : memref<10xf32, strided<[?], offset: ?>>
     return %cast : memref<10xf32, strided<[?], offset: ?>>
+  }
+
+  // A copy that is returned but not modified is kept: the result would alias
+  // the argument through the identity layout.
+  func.func @test_returned_unmodified_kept(%arg0: memref<10xf32, strided<[?], offset: ?>>) -> memref<10xf32> {
+    %alloc = memref.alloc() : memref<10xf32>
+    memref.copy %arg0, %alloc : memref<10xf32, strided<[?], offset: ?>> to memref<10xf32>
+    return %alloc : memref<10xf32>
+  }
+
+  // A snapshot copied on into another argument is not forwarded: the two
+  // arguments may overlap, and only a fresh allocation cannot.
+  func.func @test_snapshot_into_argument_kept(%arg0: memref<4xf32, strided<[?], offset: ?>>, %arg1: memref<4xf32, strided<[?], offset: ?>>) {
+    %snapshot = memref.alloc() : memref<4xf32>
+    memref.copy %arg0, %snapshot : memref<4xf32, strided<[?], offset: ?>> to memref<4xf32>
+    memref.copy %snapshot, %arg1 : memref<4xf32> to memref<4xf32, strided<[?], offset: ?>>
+    memref.dealloc %snapshot : memref<4xf32>
+    return
   }
 
   // Test that the copy is preserved when the pre-copy alias is actually read
@@ -82,6 +103,73 @@ module {
     %val = memref.load %cast[%c0] : memref<10xf32, strided<[?], offset: ?>>
     memref.copy %arg0, %alloc : memref<10xf32, strided<[?], offset: ?>> to memref<10xf32>
     return %val : f32
+  }
+
+  // A copy that is only read is kept: replacing it would cast the argument
+  // to the allocation's identity layout, which drops a nonzero offset (a
+  // parameter is a view at its offset in the packed parameter buffer).
+  func.func @test_read_only_copy_kept(%arg0: memref<4x1x2xf32, strided<[?, ?, ?], offset: ?>>) -> f32 {
+    %alloc = memref.alloc() : memref<4x1x2xf32>
+    memref.copy %arg0, %alloc : memref<4x1x2xf32, strided<[?, ?, ?], offset: ?>> to memref<4x1x2xf32>
+    %rc = memref.reinterpret_cast %alloc to offset: [0], sizes: [4, 1], strides: [2, 1] : memref<4x1x2xf32> to memref<4x1xf32, strided<[2, 1]>>
+    %c0 = arith.constant 0 : index
+    %val = memref.load %rc[%c0, %c0] : memref<4x1xf32, strided<[2, 1]>>
+    memref.dealloc %alloc : memref<4x1x2xf32>
+    return %val : f32
+  }
+
+  // A snapshot of the argument that is only copied on into the buffer the
+  // function updates (bufferization's snapshot of a KV cache): the second
+  // copy reads the argument, and then the updated buffer is the argument.
+  func.func @test_snapshot_chain_forwarded(%arg0: memref<4xf32, strided<[?], offset: ?>>) -> memref<4xf32> {
+    %c0 = arith.constant 0 : index
+    %cst = arith.constant 1.0 : f32
+    %snapshot = memref.alloc() : memref<4xf32>
+    memref.copy %arg0, %snapshot : memref<4xf32, strided<[?], offset: ?>> to memref<4xf32>
+    %updated = memref.alloc() : memref<4xf32>
+    memref.copy %snapshot, %updated : memref<4xf32> to memref<4xf32>
+    memref.dealloc %snapshot : memref<4xf32>
+    memref.store %cst, %updated[%c0] : memref<4xf32>
+    return %updated : memref<4xf32>
+  }
+
+  // A copy yielded out of a region (scf.yield) and not returned by the
+  // function is kept: scf.yield is not func.return.
+  func.func @test_yield_not_return(%arg0: memref<4xf32, strided<[?], offset: ?>>, %cond: i1) -> f32 {
+    %c0 = arith.constant 0 : index
+    %cst = arith.constant 1.0 : f32
+    %alloc = memref.alloc() : memref<4xf32>
+    memref.copy %arg0, %alloc : memref<4xf32, strided<[?], offset: ?>> to memref<4xf32>
+    %r = scf.if %cond -> (memref<4xf32>) {
+      memref.store %cst, %alloc[%c0] : memref<4xf32>
+      scf.yield %alloc : memref<4xf32>
+    } else {
+      scf.yield %alloc : memref<4xf32>
+    }
+    %v = memref.load %r[%c0] : memref<4xf32>
+    return %v : f32
+  }
+
+  func.func private @update_in_place(memref<4xf32> {bufferization.access = "read-write"}) -> memref<4xf32>
+
+  // A copy given to a kernel that updates it in place and returns it, which
+  // the function returns (the K3 attention kernel and a KV cache): replaced.
+  func.func @test_in_place_call_returned(%arg0: memref<4xf32, strided<[?], offset: ?>>) -> memref<4xf32> {
+    %alloc = memref.alloc() : memref<4xf32>
+    memref.copy %arg0, %alloc : memref<4xf32, strided<[?], offset: ?>> to memref<4xf32>
+    %r = call @update_in_place(%alloc) : (memref<4xf32>) -> memref<4xf32>
+    return %r : memref<4xf32>
+  }
+
+  // The same kernel, but the function does not return its result: the copy
+  // is a local scratch and is kept.
+  func.func @test_in_place_call_not_returned(%arg0: memref<4xf32, strided<[?], offset: ?>>) -> f32 {
+    %c0 = arith.constant 0 : index
+    %alloc = memref.alloc() : memref<4xf32>
+    memref.copy %arg0, %alloc : memref<4xf32, strided<[?], offset: ?>> to memref<4xf32>
+    %r = call @update_in_place(%alloc) : (memref<4xf32>) -> memref<4xf32>
+    %v = memref.load %r[%c0] : memref<4xf32>
+    return %v : f32
   }
 
   // Both allocations are snapshots. Replacing them with the function
@@ -151,14 +239,11 @@ module {
 // CHECK: memref.store
 // CHECK: return
 
-// CHECK-LABEL: func.func @test_dealloc_removed
-// CHECK-NOT: memref.alloc
-// CHECK-NOT: memref.copy
-// CHECK: memref.extract_strided_metadata
-// CHECK: memref.reinterpret_cast
-// CHECK: memref.load
+// CHECK-LABEL: func.func @test_local_modification_kept
+// CHECK: memref.alloc
+// CHECK: memref.copy %arg0
 // CHECK: memref.store
-// CHECK-NOT: memref.dealloc
+// CHECK: memref.dealloc
 // CHECK: return
 
 // CHECK-LABEL: func.func @test_use_before_copy
@@ -170,10 +255,51 @@ module {
 // CHECK-NOT: memref.copy
 // CHECK: return
 
+// CHECK-LABEL: func.func @test_returned_unmodified_kept
+// CHECK: memref.alloc
+// CHECK: memref.copy %arg0
+// CHECK: return
+
+// CHECK-LABEL: func.func @test_snapshot_into_argument_kept
+// CHECK: memref.alloc
+// CHECK: memref.copy %arg0
+// CHECK: memref.copy %{{.*}}, %arg1
+// CHECK: return
+
 // CHECK-LABEL: func.func @test_real_use_before_copy
 // CHECK: memref.alloc
 // CHECK: memref.load
 // CHECK: memref.copy
+// CHECK: return
+
+// CHECK-LABEL: func.func @test_read_only_copy_kept
+// CHECK: memref.alloc
+// CHECK: memref.copy
+// CHECK: memref.reinterpret_cast %{{.*}} to offset: [0]
+// CHECK: memref.load
+// CHECK: return
+
+// CHECK-LABEL: func.func @test_snapshot_chain_forwarded
+// CHECK-NOT: memref.alloc
+// CHECK-NOT: memref.copy
+// CHECK: memref.store
+// CHECK: return
+
+// CHECK-LABEL: func.func @test_yield_not_return
+// CHECK: memref.alloc
+// CHECK: memref.copy %arg0
+// CHECK: scf.if
+
+// CHECK-LABEL: func.func @test_in_place_call_returned
+// CHECK-NOT: memref.alloc
+// CHECK-NOT: memref.copy
+// CHECK: call @update_in_place
+// CHECK: return
+
+// CHECK-LABEL: func.func @test_in_place_call_not_returned
+// CHECK: memref.alloc
+// CHECK: memref.copy %arg0
+// CHECK: call @update_in_place
 // CHECK: return
 
 // CHECK-LABEL: func.func @test_swap_preserves_snapshots
