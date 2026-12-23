@@ -25,8 +25,12 @@
 #include "buddy/Core/Container.h"
 #include "llvm/Support/JSON.h"
 
+// Multiple model runners may be linked into the same executable.
+#define STBIDEF [[maybe_unused]] static
 #define STB_IMAGE_IMPLEMENTATION
 #include "ImagePreprocess.h"
+#undef STBIDEF
+#undef STB_IMAGE_IMPLEMENTATION
 
 #include <algorithm>
 #include <chrono>

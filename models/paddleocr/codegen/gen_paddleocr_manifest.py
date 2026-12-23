@@ -208,36 +208,58 @@ def gen_manifest(
         )
         p(f'    backend = "cpu", uri = "{normalize_uri(dep)}"}}')
     p("")
-    p(
-        f'  rhal.buffer @input_ids {{space = "host", '
-        f"type = tensor<1x{max_seq_len}xi64>}}"
+
+    # RHAL dispatch lists buffers in kernel order. Weight packs are constants.
+    def buffer(name, shape):
+        p(f'  rhal.buffer @{name} {{space = "host", type = tensor<{shape}>}}')
+
+    def entry(name, inputs, outputs):
+        p(f"  rhal.func @{name} {{")
+        p(f"    inputs   = {json.dumps(inputs)},")
+        p(f"    outputs  = {json.dumps(outputs)},")
+        p('    dispatch = "model_kernels",')
+        p(f"    args     = {json.dumps(inputs + outputs)}}}")
+
+    buffer("input_ids", f"1x{max_seq_len}xi64")
+    buffer(
+        "pixel_values",
+        f"{num_image_patches}x3x{patch_size}x{patch_size}x{precision}",
     )
-    p(
-        f'  rhal.buffer @attention_mask {{space = "host", '
-        f"type = tensor<1x{max_seq_len}xi64>}}"
-    )
-    p(
-        f'  rhal.buffer @pixel_values {{space = "host", '
-        f"type = tensor<{num_image_patches}x3x{patch_size}x{patch_size}x{precision}>}}"
-    )
-    p(
-        f'  rhal.buffer @position_ids {{space = "host", '
-        f"type = tensor<3x1x{max_seq_len}xi64>}}"
-    )
-    p(
-        f'  rhal.buffer @logits {{space = "host", '
-        f"type = tensor<1x{logits_seq_len}x{vocab_size}x{precision}>}}"
-    )
-    p("")
-    p("  rhal.func @forward {")
-    p(
-        '    inputs   = ["input_ids", "attention_mask", "pixel_values",'
-        ' "position_ids"],'
-    )
-    p('    outputs  = ["logits"],')
-    p('    dispatch = "model_kernels",')
-    p('    args     = ["input_ids", "attention_mask", "pixel_values",')
-    p('                "position_ids", "logits"]}')
+    buffer("attention_mask", f"1x{max_seq_len}xi64")
+    buffer("position_ids", f"3x1x{max_seq_len}xi64")
+    buffer("logits", f"1x{logits_seq_len}x{vocab_size}x{precision}")
+    inputs = ["input_ids", "pixel_values", "attention_mask", "position_ids"]
+    if spec.get("kv_cache"):
+        layers = spec["num_hidden_layers"]
+        heads = spec["num_key_value_heads"]
+        dim = spec["head_dim"]
+        capacity = spec["max_cache_len"]
+        for kind in ("k", "v"):
+            buffer(
+                f"prefill_{kind}", f"{layers}x{heads}x{max_seq_len}x{dim}xf16"
+            )
+            buffer(
+                f"cache_{kind}", f"{layers}x{heads}x{capacity - 1}x{dim}xf16"
+            )
+            buffer(f"new_{kind}", f"{layers}x{heads}x1x{dim}xf16")
+        buffer("decode_token", "1x1xi64")
+        buffer("decode_positions", "3x1x1xi64")
+        buffer("decode_mask", f"1x1x1x{capacity}xf16")
+        buffer("decode_logits", f"1x1x{vocab_size}xf16")
+        entry("forward", inputs, ["logits", "prefill_k", "prefill_v"])
+        entry(
+            "forward_decode",
+            [
+                "decode_token",
+                "decode_positions",
+                "cache_k",
+                "cache_v",
+                "decode_mask",
+            ],
+            ["decode_logits", "new_k", "new_v"],
+        )
+    else:
+        entry("forward", inputs, ["logits"])
     p("}")
     return "\n".join(lines) + "\n"
 

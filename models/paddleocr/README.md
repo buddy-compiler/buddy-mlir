@@ -88,6 +88,12 @@ manifest generator rejects missing or stale metadata passed via `--import-abi`.
 The runner checks the shape and dense strides of logits, keys and values before
 reading either graph's results. The F32 single-forward path needs no KV file.
 
+The K3 manifest declares both graph entry points in buffer argument order.
+`forward` returns logits and the prompt keys and values. `forward_decode`
+reads the token, positions, past keys and values, and mask. It returns logits
+and one new key and value per layer and KV head. The runner appends them to
+the cache. Both functions share the same constant weight packs.
+
 The K3 pipeline folds single-use RHS transposes on tensors before
 bufferization. It opts into same-shape elementwise fusion, patch projection,
 and tiled attention. Each eight-row query tile reuses the packed keys and
@@ -110,7 +116,7 @@ The build emits these artifacts under `<build-dir>/models/paddleocr/`:
 | File | Description |
 | --- | --- |
 | `paddleocr.rax` | Model manifest (embeds weights, `paddleocr_model.so`, `tokenizer.json`, runner) |
-| `paddleocr_model.so` | Compiled MLIR kernels (exports `_mlir_ciface_forward`) |
+| `paddleocr_model.so` | Compiled kernels with `_mlir_ciface_forward` and, for KV, `_mlir_ciface_forward_decode` |
 | `paddleocr_runner.so` | `InferenceRunner` plugin loaded by `buddy-cli` |
 | `arg0.data` | Flattened weights (905,601,648 FP16 or 905,601,730 FP32 elements) |
 | `arg1.data` | FP32 auxiliary weights for the FP16 variant (82 elements) |
@@ -221,7 +227,8 @@ from the CLI measurements above.
   importer stages a patched copy of the snapshot in a unique temporary directory
   (symlinks + a patched `modeling_paddleocr_vl.py`)
   so the vision+language path is Dynamo-fullgraph traceable; the original
-  repo files are never modified.
+  repo files are never modified. Import stops before tracing if a required
+  source pattern occurs fewer or more times than expected.
 - The MLIR forward ABI is
   `forward(weights, input_ids, pixel_values, attention_mask, position_ids) ->
   logits` with shapes `[905601730]`, `[1, 982]`, `[3888, 3, 14, 14]`,

@@ -217,7 +217,8 @@ inline RGBImage resizeBicubicPillow(const RGBImage &src, int dstW, int dstH) {
   return out;
 }
 
-inline std::optional<RGBImage> loadRGB(const std::string &path) {
+// Keep calls bound to this translation unit's stb implementation.
+static inline std::optional<RGBImage> loadRGB(const std::string &path) {
   RGBImage image;
   int channels = 0;
   std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(

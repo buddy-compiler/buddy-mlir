@@ -134,6 +134,20 @@ print("[PaddleOCR-Import] Patching HF model for fullgraph tracing...")
 with open(hf_file_path, encoding="utf-8") as f:
     code = f.read()
 
+
+def patch_source(source, name, pattern, replacement, expected=1):
+    """Reject snapshot drift before tracing a partially patched model."""
+    if isinstance(pattern, str):
+        pattern = re.escape(pattern)
+    patched, count = re.subn(pattern, replacement, source)
+    if count != expected:
+        raise RuntimeError(
+            f"Unsupported PaddleOCR-VL source for {name}: "
+            f"expected {expected} matches, found {count}"
+        )
+    return patched
+
+
 # --- (A) thw loop: remove numpy/detach/cpu/numpy deps ---
 old_thw_loop = """                pro = 0
                 for idx, thw in enumerate(image_grid_thw):
@@ -156,26 +170,24 @@ new_thw_loop = """                pro = 0
                     sample_indices.append(torch.full((numel,), idx, dtype=torch.int64))
                     cu_seqlens.append(cu_seqlens[-1] + numel)"""
 
-if old_thw_loop not in code:
-    raise RuntimeError(
-        "Unsupported PaddleOCR-VL image-grid source; update patch A"
-    )
-code = code.replace(old_thw_loop, new_thw_loop)
-print("   -> (A) thw loop replaced (numpy/detach removed).")
+code = patch_source(code, "image grid", old_thw_loop, new_thw_loop)
 
-# --- (B) data-dependent assert -> True / disabled ---
-code = re.sub(
-    r"sum\(\[np\.prod\(x\) for x in flatten_image_grid_thw\]\)\s*==\s*embeddings\.shape\[1\]",
-    "True",
+# --- (B) The fixed input checks below replace the dynamic grid assertions.
+for tensor, count in (("embeddings", 1), ("hidden_states", 2)):
+    grid_check = re.compile(
+        r"sum\(\[np\.prod\(x\) for x in flatten_image_grid_thw\]\)"
+        rf"\s*==\s*{tensor}\.shape\[1\]"
+    )
+    code = patch_source(code, f"{tensor} grid check", grid_check, "True", count)
+code = patch_source(
     code,
+    "batch size",
+    re.compile(
+        r"(?m)^(?P<indent>[ \t]+)assert batch_size == 1(?:, hidden_states\.shape)?$"
+    ),
+    r"\g<indent>pass",
+    2,
 )
-code = re.sub(
-    r"sum\(\[np\.prod\(x\) for x in flatten_image_grid_thw\]\)\s*==\s*hidden_states\.shape\[1\]",
-    "True",
-    code,
-)
-code = re.sub(r"assert batch_size == 1", "pass # assert batch_size == 1", code)
-print("   -> (B) assert control-flow replaced.")
 
 # --- (C) cu_seqlens dynamic slice -> static squeeze ---
 old_slice = """        sample_hidden_state = list()
@@ -189,11 +201,7 @@ old_slice = """        sample_hidden_state = list()
 new_slice = """        assert cu_seqlens is not None
         sample_hidden_state = [last_hidden_state.squeeze(0)]"""
 
-if old_slice in code:
-    code = code.replace(old_slice, new_slice)
-    print("   -> (C) cu_seqlens dynamic slice replaced.")
-else:
-    print("   -> (C) cu_seqlens pattern not found (may already be patched).")
+code = patch_source(code, "vision slice", old_slice, new_slice)
 
 # --- (D) n_image_tokens data-dependent check -> removed ---
 old_check = """                n_image_tokens = (input_ids == self.config.image_token_id).sum().item()
@@ -208,22 +216,17 @@ old_check = """                n_image_tokens = (input_ids == self.config.image_
 new_check = """                # image_embeds is a list of tensor, each tensor is a image feature
                 image_embeds = torch.cat(image_embeds, dim=0)"""
 
-if old_check in code:
-    code = code.replace(old_check, new_check)
-    print("   -> (D) n_image_tokens check removed.")
-else:
-    print("   -> (D) n_image_tokens block not found.")
+code = patch_source(code, "image token check", old_check, new_check)
 
 # In inference only the final position predicts the next token. Avoid a
 # [sequence, vocabulary] projection when the package requests one logit row.
 if spec.get("last_token_only", False):
-    old_head = "logits = self.lm_head(hidden_states)"
-    if code.count(old_head) != 1:
-        raise RuntimeError("Unsupported PaddleOCR-VL LM head source")
-    code = code.replace(
-        old_head, "logits = self.lm_head(hidden_states[:, -1:, :])"
+    code = patch_source(
+        code,
+        "LM head",
+        "logits = self.lm_head(hidden_states)",
+        "logits = self.lm_head(hidden_states[:, -1:, :])",
     )
-    print("   -> LM head restricted to the final token.")
 
 # --- (E) SigLIPRotaryEmbedding.forward: fixed-size rope table ---
 old_rope_forward = """    def forward(self, seqlen: int) -> torch.Tensor:
@@ -241,11 +244,7 @@ new_rope_forward = """    def forward(self, seqlen=None) -> torch.Tensor:
         freqs = torch.outer(seq, self.inv_freq)
         return freqs"""
 
-if old_rope_forward in code:
-    code = code.replace(old_rope_forward, new_rope_forward)
-    print("   -> (E) SigLIPRotaryEmbedding.forward (fixed rope).")
-else:
-    print("   -> (E) SigLIPRotaryEmbedding.forward not found.")
+code = patch_source(code, "vision RoPE", old_rope_forward, new_rope_forward)
 
 with open(hf_file_path, "w", encoding="utf-8") as f:
     f.write(code)

@@ -244,6 +244,227 @@ static bool matchAttentionChain(linalg::BatchMatmulOp bmm1,
   return true;
 }
 
+// Packing and both GEMMs share the same 32-column panel layout.
+static Value panel(OpBuilder &rewriter, Location loc, Value packed, Value batch,
+                   Value tile, int64_t count, int64_t size) {
+  Value numPanels = arith::ConstantIndexOp::create(rewriter, loc, count);
+  Value stride = arith::ConstantIndexOp::create(rewriter, loc, size);
+  Value panelIdx = arith::AddIOp::create(
+      rewriter, loc, arith::MulIOp::create(rewriter, loc, batch, numPanels),
+      tile);
+  Value offset = arith::MulIOp::create(rewriter, loc, panelIdx, stride);
+  return memref::SubViewOp::create(
+      rewriter, loc, packed, SmallVector<OpFoldResult>{offset},
+      SmallVector<OpFoldResult>{rewriter.getIndexAttr(size)},
+      SmallVector<OpFoldResult>{rewriter.getIndexAttr(1)});
+}
+
+static void zeroPanel(OpBuilder &rewriter, Location loc, Value buffer) {
+  auto type = cast<MemRefType>(buffer.getType());
+  Value zero = arith::ConstantOp::create(
+      rewriter, loc,
+      rewriter.getZeroAttr(VectorType::get({32}, type.getElementType())));
+  Value c0 = arith::ConstantIndexOp::create(rewriter, loc, 0);
+  Value c32 = arith::ConstantIndexOp::create(rewriter, loc, 32);
+  Value end = arith::ConstantIndexOp::create(rewriter, loc, type.getDimSize(0));
+  auto loop = scf::ForOp::create(rewriter, loc, c0, end, c32);
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPointToStart(loop.getBody());
+  vector::StoreOp::create(rewriter, loc, zero, buffer,
+                          ValueRange{loop.getInductionVar()});
+}
+
+// Pre-pack K^T [D, N] into [B, numKP, D/8, 32, 8].
+static Value packKeys(OpBuilder &rewriter, Location loc, Value K) {
+  auto type = cast<MemRefType>(K.getType());
+  int64_t B = type.getDimSize(0), N = type.getDimSize(1),
+          D = type.getDimSize(2);
+  Type f16 = type.getElementType();
+  auto index = [&](int64_t v) -> Value {
+    return arith::ConstantIndexOp::create(rewriter, loc, v);
+  };
+  Value c0 = index(0), c1 = index(1), c8 = index(8), c32 = index(32);
+  Value vB = index(B), vN = index(N);
+  OpFoldResult idx0 = rewriter.getIndexAttr(0), idx1 = rewriter.getIndexAttr(1);
+  SmallVector<ReassociationIndices> reassocBN = {{0, 1}, {2}};
+  int64_t numKP = (N + 31) / 32, tiledN32 = N / 32;
+  Value vD = index(D);
+  auto vec8hTy = VectorType::get({8}, f16);
+  Value kFlat = memref::CollapseShapeOp::create(rewriter, loc, K, reassocBN);
+  Value packedK = memref::AllocOp::create(
+      rewriter, loc, MemRefType::get({B * numKP * D * 32}, f16));
+  if (tiledN32 > 0) {
+    Value vTiledKP = index(tiledN32);
+    auto packKLoop =
+        scf::ParallelOp::create(rewriter, loc, ValueRange{c0, c0},
+                                ValueRange{vB, vTiledKP}, ValueRange{c1, c1});
+    OpBuilder::InsertionGuard g(rewriter);
+    rewriter.setInsertionPointToStart(packKLoop.getBody());
+    Value b = packKLoop.getInductionVars()[0];
+    Value p = packKLoop.getInductionVars()[1];
+    Value bOff = arith::MulIOp::create(rewriter, loc, b, vN);
+    Value kSlice = memref::SubViewOp::create(
+        rewriter, loc, kFlat, SmallVector<OpFoldResult>{bOff, idx0},
+        SmallVector<OpFoldResult>{rewriter.getIndexAttr(tiledN32 * 32),
+                                  rewriter.getIndexAttr(D)},
+        SmallVector<OpFoldResult>{idx1, idx1});
+    Value ktView = memref::TransposeOp::create(
+        rewriter, loc, kSlice,
+        AffineMapAttr::get(AffineMap::getPermutationMap(
+            ArrayRef<unsigned>{1, 0}, rewriter.getContext())));
+    Value kPanel = panel(rewriter, loc, packedK, b, p, numKP, D * 32);
+    Value col = arith::MulIOp::create(rewriter, loc, p, c32);
+    PackBF16Op::create(rewriter, loc, kPanel, ktView, col,
+                       rewriter.getI64IntegerAttr(D));
+  }
+  if (N % 32 != 0) {
+    Value vColBase = index(tiledN32 * 32);
+    Value vRemN = index(N - tiledN32 * 32);
+    Value vTailKPIdx = index(numKP - 1);
+    auto tailKLoop = scf::ParallelOp::create(rewriter, loc, ValueRange{c0},
+                                             ValueRange{vB}, ValueRange{c1});
+    OpBuilder::InsertionGuard g(rewriter);
+    rewriter.setInsertionPointToStart(tailKLoop.getBody());
+    Value b = tailKLoop.getInductionVars()[0];
+    Value kPanel = panel(rewriter, loc, packedK, b, vTailKPIdx, numKP, D * 32);
+    zeroPanel(rewriter, loc, kPanel);
+    auto cLoop = scf::ForOp::create(rewriter, loc, c0, vRemN, c1);
+    rewriter.setInsertionPointToStart(cLoop.getBody());
+    Value cc = cLoop.getInductionVar();
+    Value nIdx = arith::AddIOp::create(rewriter, loc, vColBase, cc);
+    Value cOff = arith::MulIOp::create(rewriter, loc, cc, c8);
+    auto kbLoop = scf::ForOp::create(rewriter, loc, c0, vD, c8);
+    rewriter.setInsertionPointToStart(kbLoop.getBody());
+    Value kb = kbLoop.getInductionVar();
+    Value dstOff = arith::AddIOp::create(
+        rewriter, loc, arith::MulIOp::create(rewriter, loc, kb, c32), cOff);
+    Value vec = vector::LoadOp::create(rewriter, loc, vec8hTy, K,
+                                       ValueRange{b, nIdx, kb});
+    vector::StoreOp::create(rewriter, loc, vec, kPanel, ValueRange{dstOff});
+  }
+  return packedK;
+}
+
+// Pre-pack V [N, D] into [B, numVP, paddedN8/8, 32, 8].
+static Value packValues(OpBuilder &rewriter, Location loc, Value V) {
+  auto type = cast<MemRefType>(V.getType());
+  int64_t B = type.getDimSize(0), N = type.getDimSize(1),
+          D = type.getDimSize(2);
+  Type f16 = type.getElementType();
+  auto index = [&](int64_t v) -> Value {
+    return arith::ConstantIndexOp::create(rewriter, loc, v);
+  };
+  Value c0 = index(0), c1 = index(1), c8 = index(8), c32 = index(32);
+  Value vB = index(B), vN = index(N);
+  OpFoldResult idx0 = rewriter.getIndexAttr(0), idx1 = rewriter.getIndexAttr(1);
+  SmallVector<ReassociationIndices> reassocBN = {{0, 1}, {2}};
+  int64_t numVP = (D + 31) / 32, tiledD32 = D / 32;
+  int64_t completeN8 = (N / 8) * 8, paddedN8 = ((N + 7) / 8) * 8;
+  Value vFlat = memref::CollapseShapeOp::create(rewriter, loc, V, reassocBN);
+  Value packedV = memref::AllocOp::create(
+      rewriter, loc, MemRefType::get({B * numVP * paddedN8 * 32}, f16));
+  if (tiledD32 > 0) {
+    Value vTiledVP = index(tiledD32);
+    auto packVLoop =
+        scf::ParallelOp::create(rewriter, loc, ValueRange{c0, c0},
+                                ValueRange{vB, vTiledVP}, ValueRange{c1, c1});
+    OpBuilder::InsertionGuard g(rewriter);
+    rewriter.setInsertionPointToStart(packVLoop.getBody());
+    Value b = packVLoop.getInductionVars()[0];
+    Value p = packVLoop.getInductionVars()[1];
+    Value vPanel = panel(rewriter, loc, packedV, b, p, numVP, paddedN8 * 32);
+    Value col = arith::MulIOp::create(rewriter, loc, p, c32);
+    if (completeN8 > 0) {
+      Value bOff = arith::MulIOp::create(rewriter, loc, b, vN);
+      Value vSlice = memref::SubViewOp::create(
+          rewriter, loc, vFlat, SmallVector<OpFoldResult>{bOff, idx0},
+          SmallVector<OpFoldResult>{rewriter.getIndexAttr(completeN8),
+                                    rewriter.getIndexAttr(tiledD32 * 32)},
+          SmallVector<OpFoldResult>{idx1, idx1});
+      Value subPanel = memref::SubViewOp::create(
+          rewriter, loc, vPanel, SmallVector<OpFoldResult>{idx0},
+          SmallVector<OpFoldResult>{rewriter.getIndexAttr(completeN8 * 32)},
+          SmallVector<OpFoldResult>{idx1});
+      PackBF16Op::create(rewriter, loc, subPanel, vSlice, col,
+                         rewriter.getI64IntegerAttr(completeN8));
+    }
+    if (completeN8 < N) {
+      Value tailOff = index(completeN8 * 32);
+      Value tailPanel = memref::SubViewOp::create(
+          rewriter, loc, vPanel, SmallVector<OpFoldResult>{tailOff},
+          SmallVector<OpFoldResult>{rewriter.getIndexAttr(8 * 32)},
+          SmallVector<OpFoldResult>{idx1});
+      zeroPanel(rewriter, loc, tailPanel);
+      Value vCompN = index(completeN8);
+      Value remN = index(N - completeN8);
+      auto rLoop = scf::ForOp::create(rewriter, loc, c0, remN, c1);
+      rewriter.setInsertionPointToStart(rLoop.getBody());
+      Value r = rLoop.getInductionVar();
+      Value nIdx = arith::AddIOp::create(rewriter, loc, vCompN, r);
+      auto ccLoop = scf::ForOp::create(rewriter, loc, c0, c32, c1);
+      rewriter.setInsertionPointToStart(ccLoop.getBody());
+      Value cc = ccLoop.getInductionVar();
+      Value dIdx = arith::AddIOp::create(rewriter, loc, col, cc);
+      Value dstOff = arith::AddIOp::create(
+          rewriter, loc, arith::MulIOp::create(rewriter, loc, cc, c8), r);
+      Value val =
+          memref::LoadOp::create(rewriter, loc, V, ValueRange{b, nIdx, dIdx});
+      memref::StoreOp::create(rewriter, loc, val, tailPanel,
+                              ValueRange{dstOff});
+    }
+  }
+  if (D % 32 != 0) {
+    Value vColBase = index(tiledD32 * 32);
+    Value vRemD = index(D - tiledD32 * 32);
+    Value vTailVPIdx = index(numVP - 1);
+    auto tailVLoop = scf::ParallelOp::create(rewriter, loc, ValueRange{c0},
+                                             ValueRange{vB}, ValueRange{c1});
+    OpBuilder::InsertionGuard g(rewriter);
+    rewriter.setInsertionPointToStart(tailVLoop.getBody());
+    Value b = tailVLoop.getInductionVars()[0];
+    Value vPanel =
+        panel(rewriter, loc, packedV, b, vTailVPIdx, numVP, paddedN8 * 32);
+    zeroPanel(rewriter, loc, vPanel);
+    Value vCompN = index(completeN8);
+    auto packTailRow = [&](Value nIdx, Value rOff) {
+      OpBuilder::InsertionGuard guard(rewriter);
+      auto ccLoop = scf::ForOp::create(rewriter, loc, c0, vRemD, c1);
+      rewriter.setInsertionPointToStart(ccLoop.getBody());
+      Value cc = ccLoop.getInductionVar();
+      Value dIdx = arith::AddIOp::create(rewriter, loc, vColBase, cc);
+      Value dstOff = arith::AddIOp::create(
+          rewriter, loc, rOff, arith::MulIOp::create(rewriter, loc, cc, c8));
+      Value val =
+          memref::LoadOp::create(rewriter, loc, V, ValueRange{b, nIdx, dIdx});
+      memref::StoreOp::create(rewriter, loc, val, vPanel, ValueRange{dstOff});
+    };
+    if (completeN8 > 0) {
+      auto kbLoop = scf::ForOp::create(rewriter, loc, c0, vCompN, c8);
+      rewriter.setInsertionPointToStart(kbLoop.getBody());
+      Value kb = kbLoop.getInductionVar();
+      Value blkBase = arith::MulIOp::create(rewriter, loc, kb, c32);
+      auto rLoop = scf::ForOp::create(rewriter, loc, c0, c8, c1);
+      rewriter.setInsertionPointToStart(rLoop.getBody());
+      Value r = rLoop.getInductionVar();
+      Value nIdx = arith::AddIOp::create(rewriter, loc, kb, r);
+      Value rOff = arith::AddIOp::create(rewriter, loc, blkBase, r);
+      packTailRow(nIdx, rOff);
+    }
+    if (completeN8 < N) {
+      rewriter.setInsertionPoint(tailVLoop.getBody()->getTerminator());
+      Value remN = index(N - completeN8);
+      Value blkBase = index(completeN8 * 32);
+      auto rLoop = scf::ForOp::create(rewriter, loc, c0, remN, c1);
+      rewriter.setInsertionPointToStart(rLoop.getBody());
+      Value r = rLoop.getInductionVar();
+      Value nIdx = arith::AddIOp::create(rewriter, loc, vCompN, r);
+      Value rOff = arith::AddIOp::create(rewriter, loc, blkBase, r);
+      packTailRow(nIdx, rOff);
+    }
+  }
+  return packedV;
+}
+
 } // namespace
 
 void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
@@ -280,209 +501,15 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
     int64_t B = c.B, M = c.M, N = c.N, D = c.D;
     int64_t paddedM8 = ((M + 7) / 8) * 8, numQ = paddedM8 / 8;
     int64_t paddedN8 = ((N + 7) / 8) * 8;
-    int64_t paddedN32 = ((N + 31) / 32) * 32, numKP = paddedN32 / 32;
-    int64_t paddedD32 = ((D + 31) / 32) * 32, numVP = paddedD32 / 32;
-    int64_t tiledN32 = N / 32;
-    int64_t completeN8 = (N / 8) * 8;
-    int64_t tiledD32 = D / 32;
-
+    int64_t paddedN32 = ((N + 31) / 32) * 32;
+    int64_t paddedD32 = ((D + 31) / 32) * 32;
     Value vB = index(B), vM = index(M), vN = index(N), vD = index(D);
-    Value vNumQ = index(numQ), vNumKP = index(numKP), vNumVP = index(numVP);
-    Value vPaddedN8 = index(paddedN8);
-    Value kPanelStride = index(D * 32);
-    Value vPanelStride = index(paddedN8 * 32);
-
-    SmallVector<ReassociationIndices> reassocBN = {{0, 1}, {2}};
-    Value kFlat = memref::CollapseShapeOp::create(rewriter, loc, K, reassocBN);
-    Value vFlat = memref::CollapseShapeOp::create(rewriter, loc, V, reassocBN);
-
-    Value packedK = memref::AllocOp::create(
-        rewriter, loc, MemRefType::get({B * numKP * D * 32}, f16));
-    Value packedV = memref::AllocOp::create(
-        rewriter, loc, MemRefType::get({B * numVP * paddedN8 * 32}, f16));
-
+    Value vNumQ = index(numQ), vPaddedN8 = index(paddedN8);
     OpFoldResult idx0 = rewriter.getIndexAttr(0);
     OpFoldResult idx1 = rewriter.getIndexAttr(1);
 
-    // Packing and both GEMMs must use exactly the same panel layout.
-    auto panel = [&](Value packed, Value batch, Value tile, Value count,
-                     Value stride, int64_t size) -> Value {
-      Value panelIdx = arith::AddIOp::create(
-          rewriter, loc, arith::MulIOp::create(rewriter, loc, batch, count),
-          tile);
-      Value offset = arith::MulIOp::create(rewriter, loc, panelIdx, stride);
-      return memref::SubViewOp::create(
-          rewriter, loc, packed, SmallVector<OpFoldResult>{offset},
-          SmallVector<OpFoldResult>{rewriter.getIndexAttr(size)},
-          SmallVector<OpFoldResult>{idx1});
-    };
-
-    // Every packed panel contains a whole number of 32-element vectors.
-    auto zeroPanel = [&](Value buffer) {
-      Value end = index(cast<MemRefType>(buffer.getType()).getDimSize(0));
-      auto loop = scf::ForOp::create(rewriter, loc, c0, end, c32);
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(loop.getBody());
-      vector::StoreOp::create(rewriter, loc, zeroVec32h, buffer,
-                              ValueRange{loop.getInductionVar()});
-    };
-
-    // Pre-pack K^T [D, N] into [B, numKP, D/8, 32, 8].
-    if (tiledN32 > 0) {
-      Value vTiledKP = index(tiledN32);
-      auto packKLoop =
-          scf::ParallelOp::create(rewriter, loc, ValueRange{c0, c0},
-                                  ValueRange{vB, vTiledKP}, ValueRange{c1, c1});
-      OpBuilder::InsertionGuard g(rewriter);
-      rewriter.setInsertionPointToStart(packKLoop.getBody());
-      Value b = packKLoop.getInductionVars()[0];
-      Value p = packKLoop.getInductionVars()[1];
-      Value bOff = arith::MulIOp::create(rewriter, loc, b, vN);
-      Value kSlice = memref::SubViewOp::create(
-          rewriter, loc, kFlat, SmallVector<OpFoldResult>{bOff, idx0},
-          SmallVector<OpFoldResult>{rewriter.getIndexAttr(tiledN32 * 32),
-                                    rewriter.getIndexAttr(D)},
-          SmallVector<OpFoldResult>{idx1, idx1});
-      Value ktView = memref::TransposeOp::create(
-          rewriter, loc, kSlice,
-          AffineMapAttr::get(AffineMap::getPermutationMap(
-              ArrayRef<unsigned>{1, 0}, rewriter.getContext())));
-      Value kPanel = panel(packedK, b, p, vNumKP, kPanelStride, D * 32);
-      Value col = arith::MulIOp::create(rewriter, loc, p, c32);
-      PackBF16Op::create(rewriter, loc, kPanel, ktView, col,
-                         rewriter.getI64IntegerAttr(D));
-    }
-    if (N % 32 != 0) {
-      Value vColBase = index(tiledN32 * 32);
-      Value vRemN = index(N - tiledN32 * 32);
-      Value vTailKPIdx = index(numKP - 1);
-      auto tailKLoop = scf::ParallelOp::create(rewriter, loc, ValueRange{c0},
-                                               ValueRange{vB}, ValueRange{c1});
-      OpBuilder::InsertionGuard g(rewriter);
-      rewriter.setInsertionPointToStart(tailKLoop.getBody());
-      Value b = tailKLoop.getInductionVars()[0];
-      Value kPanel =
-          panel(packedK, b, vTailKPIdx, vNumKP, kPanelStride, D * 32);
-      zeroPanel(kPanel);
-      auto cLoop = scf::ForOp::create(rewriter, loc, c0, vRemN, c1);
-      rewriter.setInsertionPointToStart(cLoop.getBody());
-      Value cc = cLoop.getInductionVar();
-      Value nIdx = arith::AddIOp::create(rewriter, loc, vColBase, cc);
-      Value cOff = arith::MulIOp::create(rewriter, loc, cc, c8);
-      auto kbLoop = scf::ForOp::create(rewriter, loc, c0, vD, c8);
-      rewriter.setInsertionPointToStart(kbLoop.getBody());
-      Value kb = kbLoop.getInductionVar();
-      Value dstOff = arith::AddIOp::create(
-          rewriter, loc, arith::MulIOp::create(rewriter, loc, kb, c32), cOff);
-      Value vec = vector::LoadOp::create(rewriter, loc, vec8hTy, K,
-                                         ValueRange{b, nIdx, kb});
-      vector::StoreOp::create(rewriter, loc, vec, kPanel, ValueRange{dstOff});
-    }
-
-    // Pre-pack V [N, D] into [B, numVP, paddedN8/8, 32, 8].
-    if (tiledD32 > 0) {
-      Value vTiledVP = index(tiledD32);
-      auto packVLoop =
-          scf::ParallelOp::create(rewriter, loc, ValueRange{c0, c0},
-                                  ValueRange{vB, vTiledVP}, ValueRange{c1, c1});
-      OpBuilder::InsertionGuard g(rewriter);
-      rewriter.setInsertionPointToStart(packVLoop.getBody());
-      Value b = packVLoop.getInductionVars()[0];
-      Value p = packVLoop.getInductionVars()[1];
-      Value vPanel = panel(packedV, b, p, vNumVP, vPanelStride, paddedN8 * 32);
-      Value col = arith::MulIOp::create(rewriter, loc, p, c32);
-      if (completeN8 > 0) {
-        Value bOff = arith::MulIOp::create(rewriter, loc, b, vN);
-        Value vSlice = memref::SubViewOp::create(
-            rewriter, loc, vFlat, SmallVector<OpFoldResult>{bOff, idx0},
-            SmallVector<OpFoldResult>{rewriter.getIndexAttr(completeN8),
-                                      rewriter.getIndexAttr(tiledD32 * 32)},
-            SmallVector<OpFoldResult>{idx1, idx1});
-        Value subPanel = memref::SubViewOp::create(
-            rewriter, loc, vPanel, SmallVector<OpFoldResult>{idx0},
-            SmallVector<OpFoldResult>{rewriter.getIndexAttr(completeN8 * 32)},
-            SmallVector<OpFoldResult>{idx1});
-        PackBF16Op::create(rewriter, loc, subPanel, vSlice, col,
-                           rewriter.getI64IntegerAttr(completeN8));
-      }
-      if (completeN8 < N) {
-        Value tailOff = index(completeN8 * 32);
-        Value tailPanel = memref::SubViewOp::create(
-            rewriter, loc, vPanel, SmallVector<OpFoldResult>{tailOff},
-            SmallVector<OpFoldResult>{rewriter.getIndexAttr(8 * 32)},
-            SmallVector<OpFoldResult>{idx1});
-        zeroPanel(tailPanel);
-        Value vCompN = index(completeN8);
-        Value remN = index(N - completeN8);
-        auto rLoop = scf::ForOp::create(rewriter, loc, c0, remN, c1);
-        rewriter.setInsertionPointToStart(rLoop.getBody());
-        Value r = rLoop.getInductionVar();
-        Value nIdx = arith::AddIOp::create(rewriter, loc, vCompN, r);
-        auto ccLoop = scf::ForOp::create(rewriter, loc, c0, c32, c1);
-        rewriter.setInsertionPointToStart(ccLoop.getBody());
-        Value cc = ccLoop.getInductionVar();
-        Value dIdx = arith::AddIOp::create(rewriter, loc, col, cc);
-        Value dstOff = arith::AddIOp::create(
-            rewriter, loc, arith::MulIOp::create(rewriter, loc, cc, c8), r);
-        Value val =
-            memref::LoadOp::create(rewriter, loc, V, ValueRange{b, nIdx, dIdx});
-        memref::StoreOp::create(rewriter, loc, val, tailPanel,
-                                ValueRange{dstOff});
-      }
-    }
-    if (D % 32 != 0) {
-      Value vColBase = index(tiledD32 * 32);
-      Value vRemD = index(D - tiledD32 * 32);
-      Value vTailVPIdx = index(numVP - 1);
-      auto tailVLoop = scf::ParallelOp::create(rewriter, loc, ValueRange{c0},
-                                               ValueRange{vB}, ValueRange{c1});
-      OpBuilder::InsertionGuard g(rewriter);
-      rewriter.setInsertionPointToStart(tailVLoop.getBody());
-      Value b = tailVLoop.getInductionVars()[0];
-      Value vPanel =
-          panel(packedV, b, vTailVPIdx, vNumVP, vPanelStride, paddedN8 * 32);
-      zeroPanel(vPanel);
-      Value vCompN = index(completeN8);
-      if (completeN8 > 0) {
-        auto kbLoop = scf::ForOp::create(rewriter, loc, c0, vCompN, c8);
-        rewriter.setInsertionPointToStart(kbLoop.getBody());
-        Value kb = kbLoop.getInductionVar();
-        Value blkBase = arith::MulIOp::create(rewriter, loc, kb, c32);
-        auto rLoop = scf::ForOp::create(rewriter, loc, c0, c8, c1);
-        rewriter.setInsertionPointToStart(rLoop.getBody());
-        Value r = rLoop.getInductionVar();
-        Value nIdx = arith::AddIOp::create(rewriter, loc, kb, r);
-        Value rOff = arith::AddIOp::create(rewriter, loc, blkBase, r);
-        auto ccLoop = scf::ForOp::create(rewriter, loc, c0, vRemD, c1);
-        rewriter.setInsertionPointToStart(ccLoop.getBody());
-        Value cc = ccLoop.getInductionVar();
-        Value dIdx = arith::AddIOp::create(rewriter, loc, vColBase, cc);
-        Value dstOff = arith::AddIOp::create(
-            rewriter, loc, rOff, arith::MulIOp::create(rewriter, loc, cc, c8));
-        Value val =
-            memref::LoadOp::create(rewriter, loc, V, ValueRange{b, nIdx, dIdx});
-        memref::StoreOp::create(rewriter, loc, val, vPanel, ValueRange{dstOff});
-      }
-      if (completeN8 < N) {
-        rewriter.setInsertionPoint(tailVLoop.getBody()->getTerminator());
-        Value remN = index(N - completeN8);
-        Value blkBase = index(completeN8 * 32);
-        auto rLoop = scf::ForOp::create(rewriter, loc, c0, remN, c1);
-        rewriter.setInsertionPointToStart(rLoop.getBody());
-        Value r = rLoop.getInductionVar();
-        Value nIdx = arith::AddIOp::create(rewriter, loc, vCompN, r);
-        Value rOff = arith::AddIOp::create(rewriter, loc, blkBase, r);
-        auto ccLoop = scf::ForOp::create(rewriter, loc, c0, vRemD, c1);
-        rewriter.setInsertionPointToStart(ccLoop.getBody());
-        Value cc = ccLoop.getInductionVar();
-        Value dIdx = arith::AddIOp::create(rewriter, loc, vColBase, cc);
-        Value dstOff = arith::AddIOp::create(
-            rewriter, loc, rOff, arith::MulIOp::create(rewriter, loc, cc, c8));
-        Value val =
-            memref::LoadOp::create(rewriter, loc, V, ValueRange{b, nIdx, dIdx});
-        memref::StoreOp::create(rewriter, loc, val, vPanel, ValueRange{dstOff});
-      }
-    }
+    Value packedK = packKeys(rewriter, loc, K);
+    Value packedV = packValues(rewriter, loc, V);
 
     // Parallel attention tiles: Q_tile @ K^T -> Softmax(f32) -> P @ V
     auto faLoop =
@@ -522,42 +549,31 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
         Value r = qPackR.getInductionVar();
         Value qIdx = arith::AddIOp::create(rewriter, loc, qBase, r);
         Value rOff = arith::MulIOp::create(rewriter, loc, r, c8);
-        if (M % 8 == 0) {
-          auto qPackK = scf::ForOp::create(rewriter, loc, c0, vD, c8);
-          rewriter.setInsertionPointToStart(qPackK.getBody());
-          Value kb = qPackK.getInductionVar();
+        auto packRow = [&](bool pad) {
+          OpBuilder::InsertionGuard guard(rewriter);
+          auto loop = scf::ForOp::create(rewriter, loc, c0, vD, c8);
+          rewriter.setInsertionPointToStart(loop.getBody());
+          Value kb = loop.getInductionVar();
           Value dstOff = arith::AddIOp::create(
               rewriter, loc, arith::MulIOp::create(rewriter, loc, kb, c8),
               rOff);
-          Value vec = vector::LoadOp::create(rewriter, loc, vec8hTy, Q,
-                                             ValueRange{b, qIdx, kb});
+          Value vec = zeroVec8h;
+          if (!pad)
+            vec = vector::LoadOp::create(rewriter, loc, vec8hTy, Q,
+                                         ValueRange{b, qIdx, kb});
           vector::StoreOp::create(rewriter, loc, vec, packedQ,
                                   ValueRange{dstOff});
+        };
+        if (M % 8 == 0) {
+          packRow(/*pad=*/false);
         } else {
           Value inBound = arith::CmpIOp::create(
               rewriter, loc, arith::CmpIPredicate::ult, r, validRows);
           auto ifOp = scf::IfOp::create(rewriter, loc, inBound, true);
           rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
-          auto qPackK = scf::ForOp::create(rewriter, loc, c0, vD, c8);
-          rewriter.setInsertionPointToStart(qPackK.getBody());
-          Value kb = qPackK.getInductionVar();
-          Value dstOff = arith::AddIOp::create(
-              rewriter, loc, arith::MulIOp::create(rewriter, loc, kb, c8),
-              rOff);
-          Value vec = vector::LoadOp::create(rewriter, loc, vec8hTy, Q,
-                                             ValueRange{b, qIdx, kb});
-          vector::StoreOp::create(rewriter, loc, vec, packedQ,
-                                  ValueRange{dstOff});
-
+          packRow(/*pad=*/false);
           rewriter.setInsertionPointToStart(&ifOp.getElseRegion().front());
-          auto qZeroK = scf::ForOp::create(rewriter, loc, c0, vD, c8);
-          rewriter.setInsertionPointToStart(qZeroK.getBody());
-          Value kbZ = qZeroK.getInductionVar();
-          Value dstOffZ = arith::AddIOp::create(
-              rewriter, loc, arith::MulIOp::create(rewriter, loc, kbZ, c8),
-              rOff);
-          vector::StoreOp::create(rewriter, loc, zeroVec8h, packedQ,
-                                  ValueRange{dstOffZ});
+          packRow(/*pad=*/true);
         }
       }
 
@@ -566,7 +582,7 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
       auto emitProduct = [&](Value lhs, Value rhs, Value dst, int64_t k) {
         OpBuilder::InsertionGuard guard(rewriter);
         int64_t n = cast<MemRefType>(dst.getType()).getDimSize(1);
-        Value width = index(n), panels = index(n / 32), stride = index(k * 32);
+        Value width = index(n), panels = index(n / 32);
         auto rows = scf::ForOp::create(rewriter, loc, c0, c8, c1);
         rewriter.setInsertionPointToStart(rows.getBody());
         auto cols = scf::ForOp::create(rewriter, loc, c0, width, c32);
@@ -578,7 +594,7 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
         auto loop = scf::ForOp::create(rewriter, loc, c0, panels, c1);
         rewriter.setInsertionPointToStart(loop.getBody());
         Value p = loop.getInductionVar();
-        Value packed = panel(rhs, b, p, panels, stride, k * 32);
+        Value packed = panel(rewriter, loc, rhs, b, p, n / 32, k * 32);
         Value col = arith::MulIOp::create(rewriter, loc, p, c32);
         GemmF16Op::create(rewriter, loc, dst, lhs, packed, c0, col,
                           rewriter.getI64IntegerAttr(k),
