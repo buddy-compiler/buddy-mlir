@@ -66,6 +66,39 @@ def _is_unsupported_get_attr(gm_node) -> bool:
     return gm_node.op == "get_attr" and "_tensor_constant" not in gm_node.name
 
 
+def _placeholder_kind(node) -> str:
+    """Whether a placeholder of a Dynamo graph is a module's parameter
+    ("param"), a module's buffer ("buffer") or a runtime input ("input").
+
+    Dynamo records where each placeholder comes from (meta["grapharg"]
+    .source): a parameter or buffer is an item of a module's _parameters or
+    _buffers (L['self']._modules['a']._parameters['weight'], or
+    L['args'][0]._modules... when the module is an argument of a wrapped
+    forward, as in transformers 5.26). Other tensors reached from the
+    traced module itself (L['self'].x) count as parameters, as before.
+    Graphs without that record (not traced by Dynamo) go by the name
+    Dynamo would give: l_self_... is the module's."""
+    from torch._dynamo.source import AttrSource, LocalSource
+
+    source = getattr(node.meta.get("grapharg"), "source", None)
+    if source is None:
+        name = str(node)
+        if not name.startswith("l_self"):
+            return "input"
+        return "buffer" if "buffer" in name else "param"
+    s = source
+    while s is not None:
+        if isinstance(s, AttrSource) and s.member in (
+            "_parameters",
+            "_buffers",
+        ):
+            return "buffer" if s.member == "_buffers" else "param"
+        root, s = s, getattr(s, "base", None)
+    if isinstance(root, LocalSource) and root.local_name == "self":
+        return "buffer" if "buffer" in str(node) else "param"
+    return "input"
+
+
 class DynamoCompiler:
     """
     Dynamo Compiler is one of the frontends of Buddy Compiler.
@@ -939,9 +972,10 @@ class DynamoCompiler:
         for i, node in enumerate(gm.graph.nodes):
             if i >= len(inputs):
                 break
-            if not str(node).startswith("l_self"):
+            kind = _placeholder_kind(node)
+            if kind == "input":
                 inputs_pos.append(i)
-            elif "buffer" in str(node):
+            elif kind == "buffer":
                 buffers_pos.append(i)
             else:
                 params_pos.append(i)

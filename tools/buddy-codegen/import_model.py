@@ -97,6 +97,7 @@ try:
         simply_fuse,
     )
     from buddy.compiler.graph.type import DeviceType
+    from buddy.compiler.hf_compat import cache_positions_as_1d
     from buddy.compiler.ops import tosa
 except ImportError as err:
     print(
@@ -233,10 +234,6 @@ def compile_graphs(model, config: dict):
     )
 
     with torch.no_grad():
-        past_kv_decode = StaticCache(
-            config=model.config, max_cache_len=max_token_len
-        )
-
         data_prefill = {
             "input_ids": torch.zeros((1, max_token_len), dtype=torch.int64)
         }
@@ -250,12 +247,7 @@ def compile_graphs(model, config: dict):
             cache_implementation="static",
         )
 
-        model(
-            input_ids=data_decode["input_ids"],
-            past_key_values=past_kv_decode,
-            use_cache=True,
-            cache_implementation="static",
-        )
+        past_kv_decode = _warmed_static_cache(model, max_token_len)
 
         graphs_decode = decode_compiler.importer(
             model,
@@ -298,7 +290,7 @@ def _warmed_static_cache(model, max_token_len: int):
         use_cache=True,
         cache_implementation="static",
     )
-    return cache
+    return cache_positions_as_1d(cache)
 
 
 def compile_chunk_graphs(model, config: dict):
@@ -575,15 +567,8 @@ def compile_and_export_tiered_graphs(
         )
 
         with torch.no_grad():
-            past_kv = StaticCache(config=model.config, max_cache_len=cache_size)
+            past_kv = _warmed_static_cache(model, cache_size)
             cache_position = decode_trace_position(cache_size)
-
-            model(
-                input_ids=data_decode["input_ids"],
-                past_key_values=past_kv,
-                use_cache=True,
-                cache_implementation="static",
-            )
 
             graphs = compiler.importer(
                 model,
