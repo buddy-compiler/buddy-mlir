@@ -1273,12 +1273,17 @@ def avg_pool2d_op(node: AvgPool2dOp, symbol_table):
     From Buddy AvgPool2dOp to MLIR TOSA `avg_pool2d` operation.
     """
     input1 = symbol_table.get((str(node.args[0]), 0))
-    kernel = node.args[1]
-    stride = node.args[2]
-    if len(node.args) > 3:
-        pad = node.args[3]
-    else:
-        pad = [0 for _ in kernel]
+
+    def pair(values):
+        return list(values) * 2 if len(values) == 1 else list(values)
+
+    kernel = pair(node.args[1])
+    stride = (
+        pair(node.args[2]) if len(node.args) > 2 and node.args[2] else kernel
+    )
+    padding = pair(node.args[3]) if len(node.args) > 3 else [0, 0]
+    count_include_pad = node.args[5] if len(node.args) > 5 else True
+    divisor = node.args[6] if len(node.args) > 6 else None
     dtype = node.tensor_meta["dtype"]
     result_element_type = mlir_element_type_get(dtype)
     acc_type = ir.TypeAttr.get(result_element_type)
@@ -1300,22 +1305,51 @@ def avg_pool2d_op(node: AvgPool2dOp, symbol_table):
         )
         input1 = tosa.TransposeOp(permute_result_type, input1, perm_attr).result
 
-    # Get input shape in NHWC format (after transpose if needed)
-    input_shape_nhwc = list(ir.RankedTensorType(input1.type).shape)
-    N, H, W, C = input_shape_nhwc
+    # ATen's output shape already accounts for ceil_mode, including its
+    # rule against starting a window entirely inside the trailing padding.
+    output_shape_nhwc = list(node.tensor_meta["shape"])
+    if is_nchw:
+        n, c, h, w = output_shape_nhwc
+        output_shape_nhwc = [n, h, w, c]
 
-    # Expand pad to 4 elements if needed
-    if len(pad) == 1:
-        pad = [pad[0]] * 4
-    elif len(pad) == 2:
-        pad = [pad[0]] * 2 + [pad[1]] * 2
+    # TOSA requires exact stride divisibility and excludes implicit padding
+    # from the divisor. Trim unused input and materialize only the zeros that
+    # ATen counts. Extra space for a partial ceil-mode window stays implicit.
+    shape = list(ir.RankedTensorType(input1.type).shape)
+    used = shape.copy()
+    explicit = []
+    pad = []
+    for i, (k, s, before) in enumerate(zip(kernel, stride, padding), 1):
+        end = (output_shape_nhwc[i] - 1) * s + k - before
+        used[i] = min(shape[i], end)
+        after = end - used[i]
+        if divisor is not None:
+            explicit.extend([before, after])
+            pad.extend([0, 0])
+        elif count_include_pad:
+            explicit.extend([before, min(before, after)])
+            pad.extend([0, max(after - before, 0)])
+        else:
+            explicit.extend([0, 0])
+            pad.extend([before, after])
 
-    # Calculate output shape in NHWC format
-    # Formula: output = (input + pad_top + pad_bottom - kernel) / stride + 1
-    pad_top, pad_bottom, pad_left, pad_right = pad
-    output_h = (H + pad_top + pad_bottom - kernel[0]) // stride[0] + 1
-    output_w = (W + pad_left + pad_right - kernel[1]) // stride[1] + 1
-    output_shape_nhwc = [N, output_h, output_w, C]
+    if used != shape:
+        input1 = tosa.SliceOp(
+            ir.RankedTensorType.get(used, result_element_type),
+            input1,
+            _create_shape_operand([0] * 4),
+            _create_shape_operand(used),
+        ).result
+    if any(explicit):
+        top, bottom, left, right = explicit
+        used[1] += top + bottom
+        used[2] += left + right
+        input1 = tosa.PadOp(
+            ir.RankedTensorType.get(used, result_element_type),
+            input1,
+            _create_shape_operand([0, 0, *explicit, 0, 0]),
+            pad_const=_create_zero_point_tensor(input1),
+        ).result
 
     kernel_attr = ir._denseI64ArrayAttr(kernel, None)
     stride_attr = ir._denseI64ArrayAttr(stride, None)
@@ -1334,6 +1368,10 @@ def avg_pool2d_op(node: AvgPool2dOp, symbol_table):
         pad=pad_attr,
         acc_type=acc_type,
     )
+
+    if divisor is not None:
+        scale = kernel[0] * kernel[1] / divisor
+        op = _gen_arith_binary_op(op.result, scale, tosa.MulOp)
 
     # Convert back from NHWC to NCHW if needed
     if is_nchw:
