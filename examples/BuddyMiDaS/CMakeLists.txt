@@ -19,15 +19,20 @@ set(python ${CMAKE_COMMAND} -E env
     "PYTHONPATH=${BUDDY_MLIR_PYTHON_PACKAGES_DIR}:$ENV{PYTHONPATH}"
     "${BUDDY_MIDAS_PYTHON}" -B)
 
+# The package target only orders the import after synchronization. Track the
+# synchronized files and both external Python packages for incremental builds.
+get_directory_property(frontend_files DIRECTORY "${BUDDY_SOURCE_DIR}/frontend/Python"
+                       DEFINITION PYTHON_OUTPUT_FILES)
+file(GLOB_RECURSE model_files CONFIGURE_DEPENDS
+     "${BUDDY_MIDAS_DIR}/MiDaS/midas/*.py"
+     "${BUDDY_MIDAS_DIR}/gen-efficientnet-pytorch/geffnet/*.py")
 add_custom_command(
   OUTPUT forward.mlir subgraph0.mlir params.bin manifest.json midas-config.h
   COMMAND ${python} "${src}/import_midas.py" --model-dir "${BUDDY_MIDAS_DIR}"
           --output-dir "${out}"
-  DEPENDS ${BUDDY_PYTHON_IMPORT_DEPENDS} python-package-buddy "${midas_weights}"
+  DEPENDS ${BUDDY_PYTHON_IMPORT_DEPENDS} python-package-buddy ${frontend_files}
           "${src}/import_midas.py" "${src}/midas_model.py"
-          "${BUDDY_MIDAS_DIR}/MiDaS/midas/blocks.py"
-          "${BUDDY_MIDAS_DIR}/MiDaS/midas/model_loader.py"
-          "${BUDDY_MIDAS_DIR}/MiDaS/midas/midas_net_custom.py"
+          "${midas_weights}" ${model_files}
           "${BUDDY_MIDAS_DIR}/gen-efficientnet-pytorch/hubconf.py"
   VERBATIM)
 

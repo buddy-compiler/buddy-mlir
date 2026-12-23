@@ -260,15 +260,21 @@ def export_model(model, directory):
     (directory / "manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n"
     )
-    with (directory / "midas-config.h").open("w") as header:
-        header.write(
-            f"constexpr int64_t PARAMETER_COUNT = {manifest['nbytes'] // 4};\n"
-        )
-        header.write("constexpr FeatureSpec FEATURES[] = {\n")
-        for feature in manifest["outputs"][:-1]:
-            dims = ", ".join(map(str, feature["shape"]))
-            header.write(f'  {{"{feature["name"]}.bin", {{{dims}}}}},\n')
-        header.write("};\n")
+    (directory / "midas-config.h").write_text(config_header(manifest))
+
+
+def config_header(manifest):
+    """Record the ordered tensor metadata alongside the runner's shapes."""
+    entries = json.dumps(manifest["parameters"], sort_keys=True).encode()
+    lines = [
+        f"// Parameter metadata SHA-256 {hashlib.sha256(entries).hexdigest()}",
+        f"constexpr int64_t PARAMETER_COUNT = {manifest['nbytes'] // 4};",
+        "constexpr FeatureSpec FEATURES[] = {",
+    ]
+    for feature in manifest["outputs"][:-1]:
+        dims = ", ".join(map(str, feature["shape"]))
+        lines.append(f'  {{"{feature["name"]}.bin", {{{dims}}}}},')
+    return "\n".join([*lines, "};", ""])
 
 
 if __name__ == "__main__":

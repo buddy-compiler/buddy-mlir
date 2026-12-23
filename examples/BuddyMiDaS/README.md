@@ -79,12 +79,20 @@ The layout is NCHW with shape `[1, 3, 256, 256]`.
 | `inverse_depth` | 1 × 256 × 256 |
 
 Use the runner, `params.bin` and `manifest.json` from the same build.
+Keep the generated `midas-config.h` in the host artifact directory so
+the verifier can check the captured graph's parameter order and shapes.
 The manifest records input and output layouts and the ordered parameter
-names, shapes, byte ranges and SHA-256 digests. Rebuild after changing
-the model or the importer. The runner checks file lengths and result
-descriptors. It writes `inverse_depth.bin` and saves the eight other
-buffers with `--features`. The optional `--repeat N` measures N more
-forward calls after the first call. Only the last call writes tensors.
+names, shapes, byte ranges and SHA-256 digests. The host verifier checks
+the row-major layout and compares each named tensor with the checkpoint
+after applying the importer's evaluation transforms. It computes the
+reference outputs before applying these transforms. The build tracks the
+Buddy Python frontend and the MiDaS and EfficientNet Python sources so
+that changing them regenerates the graph and parameter pack.
+
+The runner checks file lengths and result descriptors. It writes
+`inverse_depth.bin` and saves the eight other buffers with `--features`.
+The optional `--repeat N` measures N more forward calls after the first
+call. Only the last call writes tensors.
 
 ```sh
 python -c 'import sys, numpy as np; np.linspace(-2, 2, 3*256*256, dtype="<f4").tofile(sys.argv[1])' "$OUT/input.bin"

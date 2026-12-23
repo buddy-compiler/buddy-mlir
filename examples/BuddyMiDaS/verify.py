@@ -24,6 +24,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from import_midas import config_header, prepare_model
 from midas_model import (
     INPUT_SHAPE,
     OUTPUTS,
@@ -33,33 +34,47 @@ from midas_model import (
 )
 
 
-def verify_parameters(directory):
+def verify_parameters(directory, model):
     manifest = json.loads((directory / "manifest.json").read_text())
     if (
         manifest["checkpoint_sha256"] != WEIGHTS_SHA256
         or manifest["dtype"] != "<f4"
     ):
         raise ValueError("Expected MiDaS v2.1 Small FP32 parameters")
+    if manifest["layout"] != "row-major":
+        raise ValueError("Unexpected parameter layout")
+    # The captured graph omits unused parameters. Consume each name at most
+    # once and check the bytes against the prepared checkpoint.
+    state = model.state_dict()
     digest = hashlib.sha256()
     with (directory / "params.bin").open("rb") as stream:
         for entry in manifest["parameters"]:
-            size = 4 * math.prod(entry["shape"])
+            name = entry["name"]
+            tensor = state.pop(name, None)
+            if tensor is None:
+                raise ValueError(f"Unknown or duplicate parameter {name}")
+            expected = tensor.contiguous().numpy()
             if (
-                entry["offset_bytes"] != stream.tell()
-                or entry["nbytes"] != size
+                expected.dtype != np.dtype("<f4")
+                or entry["shape"] != list(expected.shape)
+                or entry["offset_bytes"] != stream.tell()
+                or entry["nbytes"] != expected.nbytes
             ):
-                raise ValueError(f"Invalid range for {entry['name']}")
-            data = stream.read(size)
+                raise ValueError(f"Invalid parameter metadata for {name}")
+            data = stream.read(expected.nbytes)
             if (
-                len(data) != size
+                data != expected.tobytes()
                 or hashlib.sha256(data).hexdigest() != entry["sha256"]
             ):
-                raise ValueError(f"Invalid data for {entry['name']}")
+                raise ValueError(f"Invalid parameter data for {name}")
             digest.update(data)
         if stream.tell() != manifest["nbytes"] or stream.read(1):
             raise ValueError("Unexpected parameters file length")
     if digest.hexdigest() != manifest["sha256"]:
         raise ValueError("Packed parameters checksum mismatch")
+    # A reordered or shortened pack can still have consistent hashes.
+    if (directory / "midas-config.h").read_text() != config_header(manifest):
+        raise ValueError("Parameter manifest does not match the compiled graph")
     return manifest
 
 
@@ -134,13 +149,6 @@ def main():
     args = parser.parse_args()
 
     torch.set_num_threads(1)
-    manifest = verify_parameters(args.artifacts)
-    if manifest["input"] != {
-        "shape": list(INPUT_SHAPE),
-        "layout": "NCHW",
-        "dtype": "<f4",
-    }:
-        raise ValueError("Invalid input metadata")
     if args.input:
         image = np.load(args.input, allow_pickle=False)
     else:
@@ -152,6 +160,14 @@ def main():
 
     model, _ = load_model(args.model_dir)
     references = MiDaSFeatures(model).eval()(torch.from_numpy(image))
+    # Preparation replaces modules in place, so compute the reference first.
+    manifest = verify_parameters(args.artifacts, prepare_model(model))
+    if manifest["input"] != {
+        "shape": list(INPUT_SHAPE),
+        "layout": "NCHW",
+        "dtype": "<f4",
+    }:
+        raise ValueError("Invalid input metadata")
     with tempfile.TemporaryDirectory() as temp:
         directory = args.outputs or Path(temp)
         if args.runner:
