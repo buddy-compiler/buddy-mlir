@@ -1286,7 +1286,6 @@ def avg_pool2d_op(node: AvgPool2dOp, symbol_table):
     divisor = node.args[6] if len(node.args) > 6 else None
     dtype = node.tensor_meta["dtype"]
     result_element_type = mlir_element_type_get(dtype)
-    acc_type = ir.TypeAttr.get(result_element_type)
 
     # Convert NCHW to NHWC if needed
     is_nchw = node._layout.find("NCHW") != -1
@@ -1325,7 +1324,6 @@ def avg_pool2d_op(node: AvgPool2dOp, symbol_table):
         after = end - used[i]
         if divisor is not None:
             explicit.extend([before, after])
-            pad.extend([0, 0])
         elif count_include_pad:
             explicit.extend([before, min(before, after)])
             pad.extend([0, max(after - before, 0)])
@@ -1351,27 +1349,34 @@ def avg_pool2d_op(node: AvgPool2dOp, symbol_table):
             pad_const=_create_zero_point_tensor(input1),
         ).result
 
-    kernel_attr = ir._denseI64ArrayAttr(kernel, None)
-    stride_attr = ir._denseI64ArrayAttr(stride, None)
-    pad_attr = ir._denseI64ArrayAttr(pad, None)
-
     output = ir.RankedTensorType.get(output_shape_nhwc, result_element_type)
-    input_zp = _create_zero_point_tensor(input1)
-    output_zp = _create_zero_point_tensor(input1)
-    op = tosa.AvgPool2dOp(
-        output,
-        input1,
-        input_zp,
-        output_zp,
-        kernel=kernel_attr,
-        stride=stride_attr,
-        pad=pad_attr,
-        acc_type=acc_type,
-    )
-
-    if divisor is not None:
-        scale = kernel[0] * kernel[1] / divisor
-        op = _gen_arith_binary_op(op.result, scale, tosa.MulOp)
+    if divisor is None:
+        op = tosa.AvgPool2dOp(
+            output,
+            input1,
+            _create_zero_point_tensor(input1),
+            _create_zero_point_tensor(input1),
+            kernel=ir._denseI64ArrayAttr(kernel, None),
+            stride=ir._denseI64ArrayAttr(stride, None),
+            pad=ir._denseI64ArrayAttr(pad, None),
+            acc_type=ir.TypeAttr.get(result_element_type),
+        )
+    else:
+        # ATen divides the window sum once. Rescaling a rounded average
+        # can overflow even when the result fits in the output type.
+        acc_type = result_element_type
+        if dtype in (TensorDType.Float16, TensorDType.BFloat16):
+            acc_type = ir.F32Type.get()
+        window = tensor.EmptyOp(kernel, result_element_type)
+        init = _scalar_to_tensor(0, acc_type, output_shape_nhwc)
+        sums = linalg.pooling_nhwc_sum(
+            input1, window, outs=[init], strides=stride
+        )
+        divisor_tensor = _scalar_to_tensor(divisor, acc_type, output_shape_nhwc)
+        divide = arith.DivFOp if _is_float_type(acc_type) else arith.DivSIOp
+        op = divide(sums, divisor_tensor)
+        if acc_type != result_element_type:
+            op = arith.TruncFOp(output, op.result)
 
     # Convert back from NHWC to NCHW if needed
     if is_nchw:
