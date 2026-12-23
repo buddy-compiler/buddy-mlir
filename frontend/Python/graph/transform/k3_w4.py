@@ -109,7 +109,8 @@ PREFILL_MB = 4
 ATTN_ROWS = 32
 ATTN_DIMS = 16
 # "prefill_ime": the matrix-engine tiles cover this many rows (two halves of
-# 32, 4 row blocks of 8 each); gen_config.py requires prefill_chunk == 64.
+# 32, 4 row blocks of 8 each); a prefill chunk is a multiple of it
+# (gen_config.py), run in blocks of this many rows.
 IME_ROWS = 64
 # Threads of the one-row matmuls of 16 tiles and more, which stream their
 # weights: on the K3, 8 cores streaming read less in all than 5 or 6
@@ -232,15 +233,26 @@ def kernel_spec(
 ) -> dict:
     """A matmul kernel: kind "plain" (x W), "multi" (x [W0 | W1 | ...] with
     one result per part, q / k / v) or "glu" (silu(x Wg) * (x Wu)); with
-    `ime`, its tiles run on the matrix engine (IME layout, m == IME_ROWS)."""
+    `ime`, its tiles run on the matrix engine (IME layout, IME_ROWS rows
+    per call: m a multiple of IME_ROWS, in blocks of IME_ROWS rows)."""
     name = f"k3_q4_{kind}_m{m}_k{k}_n{'_'.join(map(str, ns))}"
     if bias:
         name += "_b"
+    direct = False
     if ime:
-        assert m == IME_ROWS, m
+        assert m % IME_ROWS == 0, m
         name += "_ime"
+        # "ime_direct": a chunk of several IME calls of a small K (<= 512:
+        # little work per tile): all its rows quantized at once and its
+        # (row block, tile) items in one parallel loop, the activations read
+        # where they are (a few KiB per row block), not copied into the TCM
+        # per row block
+        direct = m > IME_ROWS and k // G <= 16
+        if direct:
+            name += "_d"
     return {
         "ime": ime,
+        "ime_direct": direct,
         "name": name,
         "kind": kind,
         "m": m,
@@ -326,7 +338,7 @@ class _Rewriter:
         the matrix engine."""
         tiles, ime = packed
         self.set_param(name, tiles, TensorDType.Int8)
-        on_ime = self.use_ime and rows == self.m == IME_ROWS
+        on_ime = self.use_ime and rows == self.m and rows % IME_ROWS == 0
         if on_ime:
             self.ime_weights.add(name)
         if name in self.ime_weights:
@@ -1074,7 +1086,8 @@ def k3_w4_rewrite(
     start position in the graph input `pos_input`) to kernel calls; the
     kernels split their work over `threads` threads.
 
-    "prefill_ime": with `use_ime`, the kernels of m (IME_ROWS) rows run on
+    "prefill_ime": with `use_ime`, the kernels of m (a multiple of
+    IME_ROWS) rows run on
     the matrix engine, on a second copy of their weights in the IME layout,
     and their weights are added to `ime_weights`. The other graph is then
     rewritten with that set, so that its weights get the same copies.
@@ -1265,6 +1278,22 @@ def _alloc(t):
     return memref.AllocOp(t, [], [], alignment=128).result
 
 
+def _row_block(mem, row0, rows, cols):
+    """Rows [row0, row0 + rows) of a 2-D memref (last dim stride 1) as a
+    [rows, cols] view."""
+    t = ir.MemRefType(mem.type)
+    dyn = ir.ShapedType.get_dynamic_stride_or_offset()
+    strides, _ = t.get_strides_and_offset()
+    rt = ir.MemRefType.get(
+        [rows, cols],
+        t.element_type,
+        layout=ir.StridedLayoutAttr.get(dyn, [strides[0], 1]),
+    )
+    return memref.SubViewOp(
+        rt, mem, [row0], [], [], [dyn, 0], [rows, cols], [1, 1]
+    ).result
+
+
 def _parallel(fn, his):
     """scf.parallel over [0, hi) for each hi; returns (op, induction vars).
     The body must end with scf.ReduceOp([], 0)."""
@@ -1302,12 +1331,15 @@ def _act_types(ty, spec):
     """The quantized activations: int8 values and one f32 scale per group;
     for IME tiles, the A operands of smt.vmadot ([group][row block of 8]
     [k 0-15 | k 16-31][row % 8][16]) and the scale of each row 8 times (f16,
-    [group][row block][row % 8][8])."""
+    [group][row block][row % 8][8]), for the IME_ROWS rows of one IME
+    call."""
     m, k = spec["m"], spec["k"]
     if spec.get("ime"):
+        # ime_direct: those of all the row blocks, block after block
+        blocks = m // IME_ROWS if spec.get("ime_direct") else 1
         return (
-            _memref([k // G, m // 8, 256], ty.i8),
-            _memref([k // G, m // 8, 64], ty.f16),
+            _memref([blocks * k // G, IME_ROWS // 8, 256], ty.i8),
+            _memref([blocks * k // G, IME_ROWS // 8, 64], ty.f16),
         )
     return (
         _memref([m, k], ty.i8),
@@ -1555,99 +1587,190 @@ def _matmul_fn(ty, spec):
         xq_t, xs_t = _act_types(ty, spec)
         xq, xs = _alloc(xq_t), _alloc(xs_t)
 
-        # quantize x: one row serially (a parallel region costs more), but a
-        # long row without a fused norm (K >= 4096: 128 groups and more) in
-        # slices of its groups over the threads
-        split = m == 1 and not norm and groups >= 128
-        g_lo, g_hi = fn.idx(0), fn.idx(groups)
-        if split:
-            body, (sl,) = _parallel(fn, [fn.idx(threads)])
-            r = fn.idx(0)
-        elif m == 1:
-            rloop = scf.ForOp(fn.idx(0), fn.idx(1), fn.idx(1))
-            body, r = rloop.body, rloop.induction_variable
-        else:
-            body, (r,) = _parallel(fn, [fn.idx(m)])
-        with ir.InsertionPoint(body):
-            if split:
-                nt = fn.idx(threads)
-                g_lo = _divui(_muli(sl, fn.idx(groups)), nt)
-                g_hi = _divui(_muli(_addi(sl, fn.idx(1)), fn.idx(groups)), nt)
-            if norm:
-                ss = scf.ForOp(
-                    fn.idx(0), fn.idx(groups), fn.idx(1), [fn.const(vg, 0.0)]
-                )
-                with ir.InsertionPoint(ss.body):
-                    kk = _muli(ss.induction_variable, fn.idx(G))
-                    xv = _read(vg, a["x"], [r, kk], f0)
-                    scf.YieldOp([_fma(xv, xv, ss.inner_iter_args[0])])
-                total = _reduce(ty.f32, "add", ss.results[0], reassoc=True)
-                mean = _divf(total, fn.const(ty.f32, float(k)))
-                rinv = math.RsqrtOp(
-                    _addf(mean, fn.const(ty.f32, spec["norm_eps"]))
-                ).result
-                rinv = _bcast(vg, rinv)
-            gl = scf.ForOp(g_lo, g_hi, fn.idx(1))
-            with ir.InsertionPoint(gl.body):
-                g = gl.induction_variable
-                kk = _muli(g, fn.idx(G))
-                xv = _read(vg, a["x"], [r, kk], f0)
-                if norm:
-                    xv = _mulf(_mulf(xv, rinv), _read(vg, a["nw"], [kk], f0))
-                xi, scale = _q8_group(fn, ty, xv)
-                if spec.get("ime"):
-                    rb = _divui(r, fn.idx(8))
-                    at = _muli(arith.RemUIOp(r, fn.idx(8)).result, fn.idx(16))
-                    for half in (0, 1):
-                        part = vector.ExtractStridedSliceOp(
-                            _vec(16, ty.i8), xi, [16 * half], [16], [1]
+        def run_direct(a, ys, m):
+            """ime_direct: quantize the m rows (run_rows' quantization,
+            every row block's), then the (row block, tile) items."""
+            run_rows(a, ys, m, tiles_too=False)
+            tw = _tile_width(spec)
+            tiles = ns[0] // tw if kind == "glu" else sum(ns) // tw
+            blocks = m // IME_ROWS
+            body, (slot,) = _parallel(fn, [fn.idx(threads)])
+            with ir.InsertionPoint(body):
+                total, nthreads = fn.idx(blocks * tiles), fn.idx(threads)
+                lo = _divui(_muli(slot, total), nthreads)
+                hi = _divui(_muli(_addi(slot, fn.idx(1)), total), nthreads)
+                il = scf.ForOp(lo, hi, fn.idx(1))
+                with ir.InsertionPoint(il.body):
+                    it = il.induction_variable
+                    b = _divui(it, fn.idx(tiles))
+                    t = arith.RemUIOp(it, fn.idx(tiles)).result
+                    row0 = _muli(b, fn.idx(IME_ROWS))
+                    col = _muli(t, fn.idx(tw))
+                    dsts = [
+                        memref.CastOp(
+                            ty.mat, _row_block(y, row0, IME_ROWS, n)
                         ).result
-                        vector.StoreOp(
-                            part, xq, [g, rb, _addi(at, fn.idx(128 * half))]
-                        )
-                    sh = arith.TruncFOp(ty.f16, scale).result
-                    vector.StoreOp(
-                        _bcast(_vec(8, ty.f16), sh),
-                        xs,
-                        [
-                            g,
-                            rb,
-                            _muli(
-                                arith.RemUIOp(r, fn.idx(8)).result, fn.idx(8)
-                            ),
-                        ],
-                    )
-                else:
-                    vector.StoreOp(xi, xq, [r, kk])
-                    memref.StoreOp(scale, xs, [r, g])
-                scf.YieldOp([])
-            if m == 1 and not split:
-                scf.YieldOp([])
-            else:
+                        for y, n in zip(ys, ns)
+                    ]
+                    dst = dsts[-1]
+                    dcol = _subi(col, fn.idx(sum(ns[:-1])))
+                    for i in range(len(ns) - 2, -1, -1):
+                        inside = arith.CmpIOp(
+                            arith.CmpIPredicate.ult,
+                            t,
+                            fn.idx(sum(ns[: i + 1]) // tw),
+                        ).result
+                        dst = arith.SelectOp(inside, dsts[i], dst).result
+                        dcol = arith.SelectOp(
+                            inside, _subi(col, fn.idx(sum(ns[:i]))), dcol
+                        ).result
+                    args = [a["w"], xq, xs, t, dst, dcol]
+                    if kind == "glu":
+                        args.append(dst)
+                    if spec["bias"]:
+                        args += [a["bias"], col]
+                    args.append(b)
+                    func.CallOp([], f"{spec['name']}__tile", args)
+                    scf.YieldOp([])
                 scf.ReduceOp([], 0)
 
-        # the tiles on all threads: thread i gets tiles
-        # [tiles * i / threads, tiles * (i + 1) / threads); IME tiles in
-        # passes over K, each after a copy of its activations into the TCM
-        tw = _tile_width(spec)
-        tiles = ns[0] // tw if kind == "glu" else sum(ns) // tw
-        ks = _ksplit(spec)
-        # one row of many tiles: on DECODE_BW_THREADS threads
-        tthreads = threads
-        if m == 1 and ks == 1 and tiles >= 16:
-            tthreads = min(threads, DECODE_BW_THREADS)
-        if ks > 1:
-            _tiles_ksplit(fn, ty, spec, a, xq, xs, ys[0], ks)
-            passes = []
-        elif spec.get("ime"):
-            gp = _ime_pass_groups(groups)
-            passes = [p * gp for p in range(groups // gp)]
+        def run_rows(a, ys, m, tiles_too=True):
+            """Quantize the m rows of a["x"] and run the tiles into ys."""
+
+            # quantize x: one row serially (a parallel region costs more),
+            # but a long row without a fused norm (K >= 4096: 128 groups and
+            # more) in slices of its groups over the threads
+            split = m == 1 and not norm and groups >= 128
+            g_lo, g_hi = fn.idx(0), fn.idx(groups)
+            if split:
+                body, (sl,) = _parallel(fn, [fn.idx(threads)])
+                r = fn.idx(0)
+            elif m == 1:
+                rloop = scf.ForOp(fn.idx(0), fn.idx(1), fn.idx(1))
+                body, r = rloop.body, rloop.induction_variable
+            else:
+                body, (r,) = _parallel(fn, [fn.idx(m)])
+            with ir.InsertionPoint(body):
+                if split:
+                    nt = fn.idx(threads)
+                    g_lo = _divui(_muli(sl, fn.idx(groups)), nt)
+                    g_hi = _divui(
+                        _muli(_addi(sl, fn.idx(1)), fn.idx(groups)), nt
+                    )
+                if norm:
+                    ss = scf.ForOp(
+                        fn.idx(0),
+                        fn.idx(groups),
+                        fn.idx(1),
+                        [fn.const(vg, 0.0)],
+                    )
+                    with ir.InsertionPoint(ss.body):
+                        kk = _muli(ss.induction_variable, fn.idx(G))
+                        xv = _read(vg, a["x"], [r, kk], f0)
+                        scf.YieldOp([_fma(xv, xv, ss.inner_iter_args[0])])
+                    total = _reduce(ty.f32, "add", ss.results[0], reassoc=True)
+                    mean = _divf(total, fn.const(ty.f32, float(k)))
+                    rinv = math.RsqrtOp(
+                        _addf(mean, fn.const(ty.f32, spec["norm_eps"]))
+                    ).result
+                    rinv = _bcast(vg, rinv)
+                gl = scf.ForOp(g_lo, g_hi, fn.idx(1))
+                with ir.InsertionPoint(gl.body):
+                    g = gl.induction_variable
+                    kk = _muli(g, fn.idx(G))
+                    xv = _read(vg, a["x"], [r, kk], f0)
+                    if norm:
+                        xv = _mulf(
+                            _mulf(xv, rinv), _read(vg, a["nw"], [kk], f0)
+                        )
+                    xi, scale = _q8_group(fn, ty, xv)
+                    if spec.get("ime"):
+                        if spec.get("ime_direct"):
+                            # row r of the chunk: block r / IME_ROWS
+                            g = _addi(
+                                g,
+                                _muli(
+                                    _divui(r, fn.idx(IME_ROWS)), fn.idx(groups)
+                                ),
+                            )
+                            rb = _divui(
+                                arith.RemUIOp(r, fn.idx(IME_ROWS)).result,
+                                fn.idx(8),
+                            )
+                        else:
+                            rb = _divui(r, fn.idx(8))
+                        at = _muli(
+                            arith.RemUIOp(r, fn.idx(8)).result, fn.idx(16)
+                        )
+                        for half in (0, 1):
+                            part = vector.ExtractStridedSliceOp(
+                                _vec(16, ty.i8), xi, [16 * half], [16], [1]
+                            ).result
+                            vector.StoreOp(
+                                part, xq, [g, rb, _addi(at, fn.idx(128 * half))]
+                            )
+                        sh = arith.TruncFOp(ty.f16, scale).result
+                        vector.StoreOp(
+                            _bcast(_vec(8, ty.f16), sh),
+                            xs,
+                            [
+                                g,
+                                rb,
+                                _muli(
+                                    arith.RemUIOp(r, fn.idx(8)).result,
+                                    fn.idx(8),
+                                ),
+                            ],
+                        )
+                    else:
+                        vector.StoreOp(xi, xq, [r, kk])
+                        memref.StoreOp(scale, xs, [r, g])
+                    scf.YieldOp([])
+                if m == 1 and not split:
+                    scf.YieldOp([])
+                else:
+                    scf.ReduceOp([], 0)
+
+            if not tiles_too:
+                return
+            # the tiles on all threads: thread i gets tiles
+            # [tiles * i / threads, tiles * (i + 1) / threads); IME tiles in
+            # passes over K, each after a copy of its activations into the TCM
+            tw = _tile_width(spec)
+            tiles = ns[0] // tw if kind == "glu" else sum(ns) // tw
+            ks = _ksplit(spec)
+            # one row of many tiles: on DECODE_BW_THREADS threads
+            tthreads = threads
+            if m == 1 and ks == 1 and tiles >= 16:
+                tthreads = min(threads, DECODE_BW_THREADS)
+            if ks > 1:
+                _tiles_ksplit(fn, ty, spec, a, xq, xs, ys[0], ks)
+                passes = []
+            elif spec.get("ime"):
+                gp = _ime_pass_groups(groups)
+                passes = [p * gp for p in range(groups // gp)]
+            else:
+                passes = [None]
+            for g0 in passes:
+                if g0 is not None:
+                    _ime_stage(fn, ty, xq, xs, g0, gp)
+                _tiles(fn, ty, spec, a, xq, xs, ys, tw, tiles, tthreads, g0)
+
+        rows = spec["m"]
+        if spec.get("ime_direct"):
+            run_direct(a, ys, rows)
+        elif spec.get("ime") and rows > IME_ROWS:
+            # IME tiles of IME_ROWS rows: the chunk in blocks of IME_ROWS
+            # rows, each quantized and run as one IME call
+            bl = scf.ForOp(fn.idx(0), fn.idx(rows // IME_ROWS), fn.idx(1))
+            with ir.InsertionPoint(bl.body):
+                row0 = _muli(bl.induction_variable, fn.idx(IME_ROWS))
+                ab = dict(a, x=_row_block(a["x"], row0, IME_ROWS, k))
+                yb = [_row_block(y, row0, IME_ROWS, n) for y, n in zip(ys, ns)]
+                run_rows(ab, yb, IME_ROWS)
+                scf.YieldOp([])
         else:
-            passes = [None]
-        for g0 in passes:
-            if g0 is not None:
-                _ime_stage(fn, ty, xq, xs, g0, gp)
-            _tiles(fn, ty, spec, a, xq, xs, ys, tw, tiles, tthreads, g0)
+            run_rows(a, ys, rows)
         memref.DeallocOp(xq)
         memref.DeallocOp(xs)
         if spec.get("prefill_logits"):
@@ -3096,6 +3219,118 @@ def _ime_step_fn(ty):
         func.ReturnOp([])
 
 
+def _ime_step_emulated(ty):
+    """k3_ime_hp_step (_ime_step_fn) in scalar arithmetic, for tests on a
+    host: per row block i of the 4, row r and column c, over the groups,
+    p = round16((A0[r] . B0[c]) * ws[c]), q = round16(p + round16((A1[r] .
+    B1[c]) * ws[c])) (the two smt.vmadot.hp, fp16 sums), and the f32
+    accumulator += q * xs[i][r]."""
+    fn = _Fn(IME_STEP_FN, [ty.i64] * 6, [], public=False)
+    b, ng, a, s, o, first = fn.args
+    i64 = ty.i64
+    with ir.InsertionPoint(fn.entry):
+        ptr = _llvm_ptr()
+        bp, ap, sp, op = (llvm.IntToPtrOp(ptr, v).result for v in (b, a, s, o))
+        is_first = arith.CmpIOp(
+            arith.CmpIPredicate.ne, first, fn.const(i64, 0)
+        ).result
+        n = arith.IndexCastOp(ty.index, ng).result
+        c0, c1, c8 = fn.idx(0), fn.idx(1), fn.idx(8)
+        f0 = fn.const(ty.f32, 0.0)
+        four = fn.const(ty.i8, 4)
+
+        def i64_of(v):
+            return arith.IndexCastOp(i64, v).result
+
+        def c64(v):
+            return fn.const(i64, v)
+
+        def byte(base, at):
+            return llvm.LoadOp(ty.i8, _gep(base, at), alignment=1).result
+
+        def f16_at(base, at):
+            v = llvm.LoadOp(ty.f16, _gep(base, at), alignment=1).result
+            return arith.ExtFOp(ty.f32, v).result
+
+        def rnd16(v):
+            return arith.ExtFOp(ty.f32, arith.TruncFOp(ty.f16, v).result).result
+
+        il = scf.ForOp(c0, fn.idx(4), c1)
+        with ir.InsertionPoint(il.body):
+            i = i64_of(il.induction_variable)
+            rl = scf.ForOp(c0, c8, c1)
+            with ir.InsertionPoint(rl.body):
+                r = i64_of(rl.induction_variable)
+                cl = scf.ForOp(c0, c8, c1)
+                with ir.InsertionPoint(cl.body):
+                    c = i64_of(cl.induction_variable)
+                    lane = _addi(_muli(i, c64(64)), _addi(_muli(r, c64(8)), c))
+                    out_p = _gep(op, _muli(lane, c64(4)))
+                    start = arith.SelectOp(
+                        is_first,
+                        f0,
+                        llvm.LoadOp(ty.f32, out_p, alignment=4).result,
+                    ).result
+                    gl = scf.ForOp(c0, n, c1, [start])
+                    with ir.InsertionPoint(gl.body):
+                        g = i64_of(gl.induction_variable)
+                        bg = _gep(bp, _muli(g, c64(IME_BLOCK)))
+                        ag = _gep(
+                            ap,
+                            _addi(
+                                _muli(g, c64(IME_A_GROUP)), _muli(i, c64(256))
+                            ),
+                        )
+                        ws = f16_at(bg, _addi(c64(128), _muli(c, c64(2))))
+                        jl = scf.ForOp(c0, fn.idx(16), c1, [f0, f0])
+                        with ir.InsertionPoint(jl.body):
+                            j = i64_of(jl.induction_variable)
+                            wb = byte(bg, _addi(_muli(c, c64(16)), j))
+                            wlo = arith.ShRSIOp(
+                                arith.ShLIOp(wb, four).result, four
+                            ).result
+                            whi = arith.ShRSIOp(wb, four).result
+                            arow = _addi(_muli(r, c64(16)), j)
+                            x0 = byte(ag, arow)
+                            x1 = byte(ag, _addi(arow, c64(128)))
+                            sums = []
+                            for x, w_, acc in (
+                                (x0, wlo, jl.inner_iter_args[0]),
+                                (x1, whi, jl.inner_iter_args[1]),
+                            ):
+                                prod = arith.MulIOp(
+                                    arith.ExtSIOp(ty.i32, x).result,
+                                    arith.ExtSIOp(ty.i32, w_).result,
+                                ).result
+                                sums.append(
+                                    _addf(
+                                        acc, arith.SIToFPOp(ty.f32, prod).result
+                                    )
+                                )
+                            scf.YieldOp(sums)
+                        pv = rnd16(_mulf(jl.results[0], ws))
+                        q = rnd16(_addf(pv, rnd16(_mulf(jl.results[1], ws))))
+                        xs = f16_at(
+                            _gep(sp, _muli(g, c64(IME_S_GROUP))),
+                            _muli(lane, c64(2)),
+                        )
+                        scf.YieldOp([_fma(q, xs, gl.inner_iter_args[0])])
+                    llvm.StoreOp(gl.results[0], out_p, alignment=4)
+                    scf.YieldOp([])
+                scf.YieldOp([])
+            scf.YieldOp([])
+        func.ReturnOp([])
+
+
+def _tcm_absent(ty, name, nargs):
+    """A runtime/spacemit/BuddySpacemitTcm.c function that reports no TCM
+    (returns 0), for tests on a host: the IME tiles then read their
+    activations from xq / xs."""
+    fn = _Fn(name, [ty.i64] * nargs, [ty.i64], public=False)
+    with ir.InsertionPoint(fn.entry):
+        func.ReturnOp([fn.const(ty.i64, 0)])
+
+
 def _ime_tile_fn(ty, spec):
     """One prefill tile on the matrix engine: _tile_width(spec) columns (GLU:
     of gate and of up) for the IME_ROWS rows. Loops: row half (32 rows) > K
@@ -3104,9 +3339,11 @@ def _ime_tile_fn(ty, spec):
     groups g0 .. g0 + _ime_pass_groups(groups) - 1, its activations read
     from the TCM of the core pair (see _ime_stage)."""
     m, k, ns, kind = spec["m"], spec["k"], spec["ns"], spec["kind"]
-    assert m == IME_ROWS, spec
+    assert m % IME_ROWS == 0, spec
     groups = k // G
-    gp = _ime_pass_groups(groups)
+    direct = bool(spec.get("ime_direct"))
+    # ime_direct: one pass over all the groups, from xq / xs (no TCM)
+    gp = groups if direct else _ime_pass_groups(groups)
     glu = kind == "glu"
     # several passes: a pass resumes the sums of the previous one from the
     # output, which holds them (no GLU product, no bias)
@@ -3120,7 +3357,7 @@ def _ime_tile_fn(ty, spec):
         names.append("out2")
     if spec["bias"]:
         names += ["bias", "bcol"]
-    names.append("g0")
+    names.append("rb" if direct else "g0")
     fn = _Fn(f"{spec['name']}__tile", _tile_types(ty, spec), [], public=False)
     a = dict(zip(names, fn.args))
     acc_t = _memref([nb_tile * 512], ty.f32)
@@ -3142,14 +3379,23 @@ def _ime_tile_fn(ty, spec):
             as_i64(memref.ExtractAlignedPointerAsIndexOp(v).result)
             for v in (a["xq"], a["xs"], acc)
         )
-        g0 = as_i64(a["g0"])
+        if direct:
+            # the row block's activations in xq / xs
+            rbg = _muli(as_i64(a["rb"]), c64(groups))
+            xq_p = _addi(xq_p, _muli(rbg, c64(IME_A_GROUP)))
+            xs_p = _addi(xs_p, _muli(rbg, c64(IME_S_GROUP)))
+        g0 = c64(0) if direct else as_i64(a["g0"])
         # the pass's activations and scales: in the TCM of this core pair
         # (_ime_stage), else in xq / xs
-        tcm = func.CallOp(
-            [i64],
-            SPACEMIT_TCM_HERE_FN,
-            [c64(K3_TCM_REGIONS), c64(gp * (IME_A_GROUP + IME_S_GROUP))],
-        ).result
+        tcm = (
+            c64(0)
+            if direct
+            else func.CallOp(
+                [i64],
+                SPACEMIT_TCM_HERE_FN,
+                [c64(K3_TCM_REGIONS), c64(gp * (IME_A_GROUP + IME_S_GROUP))],
+            ).result
+        )
         in_tcm = arith.CmpIOp(arith.CmpIPredicate.ne, tcm, c64(0)).result
         xq_p = arith.SelectOp(
             in_tcm, tcm, _addi(xq_p, _muli(g0, c64(IME_A_GROUP)))
@@ -3231,7 +3477,8 @@ def _ime_tile_fn(ty, spec):
                     )
                     kbytes = _muli(
                         _addi(
-                            a["g0"], _muli(kl.induction_variable, fn.idx(kc))
+                            fn.idx(0) if direct else a["g0"],
+                            _muli(kl.induction_variable, fn.idx(kc)),
                         ),
                         fn.idx(IME_BLOCK),
                     )
@@ -3692,8 +3939,9 @@ def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
     active context; verified. part "main": the kernels, with the RVV tiles
     and declarations of the IME functions; part "ime": the IME tiles, their
     step and the matrix loops of the IME attention (compiled for the A100
-    cores). With `emulate_ime`, the main module defines the attention's
-    matrix loops without the IME instead (tests on a host)."""
+    cores). With `emulate_ime`, the main module defines the IME tiles, their
+    step and the attention's matrix loops without the IME instead, and a TCM
+    that is absent (tests on a host)."""
     ty = _Types()
     module = ir.Module.create()
     ime_attn = any(s["kind"] == "attn" and s.get("ime") for s in specs)
@@ -3705,6 +3953,10 @@ def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
             # runtime/spacemit/BuddySpacemitTcm.c
             if part == "ime":
                 _declare(ty, SPACEMIT_TCM_HERE_FN, [ty.i64] * 2, [ty.i64])
+            elif emulate_ime:
+                _tcm_absent(ty, SPACEMIT_TCM_PAIR_FN, 3)
+                _tcm_absent(ty, SPACEMIT_TCM_HERE_FN, 2)
+                _ime_step_emulated(ty)
             else:
                 _declare(ty, SPACEMIT_TCM_PAIR_FN, [ty.i64] * 3, [ty.i64])
         if part == "main" and any(s.get("prefill_logits") for s in specs):
@@ -3736,7 +3988,9 @@ def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
                     _attn_prefill_fn(ty, s)
             else:
                 _matmul_fn(ty, s)
-                if ime:
+                if ime and emulate_ime:
+                    _ime_tile_fn(ty, s)
+                elif ime:
                     _declare(ty, f"{s['name']}__tile", _tile_types(ty, s))
                 else:
                     _tile_fn(ty, s)

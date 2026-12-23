@@ -69,7 +69,9 @@ memory options of [ModelMemoryOptions.md](ModelMemoryOptions.md); with
 on a pinned pool of threads instead of libomp, so `--riscv-omp-shared` is not
 needed. With `prefill_ime`, the prefill tiles of the layers and the prefill
 attention run on the matrix engine of the A100 cores, the tiles reading
-their activations from the TCM of the core pairs (below); it needs `prefill_chunk` 64 and a RISC-V
+their activations from the TCM of the core pairs (below); it needs a
+`prefill_chunk` that is a multiple of 64 (a larger chunk runs its tiles in
+blocks of 64 rows, and its attention on the RVV kernel) and a RISC-V
 target, and gives each layer's weights a second copy in the IME layout (the
 LM head, which prefill computes for one row, has none): 1.74 instead of
 0.87 GB of int4 weights. The variant
@@ -362,4 +364,7 @@ keys go through stack buffers and was 2-5% slower (one call at position 900:
   TCM copies, and the `kernels_ime`
   pipeline down to the IME intrinsics and a riscv64 object. The host cannot
   run the IME instructions: the kernels' results are checked on a board, as
-  above.
+  above. `tests/Python/test_k3_w4_kernels.py` runs the IME tiles with their
+  step emulated in scalar arithmetic (`build_kernels(..., emulate_ime=True)`:
+  fp16 sums, no TCM), for one IME call and for chunks of several (in blocks
+  of 64 rows, or `ime_direct` for a small K).

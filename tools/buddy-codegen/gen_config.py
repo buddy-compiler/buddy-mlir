@@ -325,16 +325,17 @@ W4G32_IME_ROWS = 64
 def derive_prefill_ime(spec: dict, variant: str, prefill_chunk: int) -> bool:
     """Opt-in "prefill_ime" (docs/K3DeepSeekR1.md): the prefill tiles of
     w4g32 run on the matrix engine of the SpacemiT K3 A100 cores, on a second
-    copy of the weights in the IME layout."""
+    copy of the weights in the IME layout, W4G32_IME_ROWS rows per call
+    (a chunk of more rows in blocks of that many)."""
     raw = spec.get("prefill_ime", False)
     if not isinstance(raw, bool):
         raise ValueError(f"prefill_ime must be true or false, got {raw!r}")
     if raw and variant != "w4g32":
         raise ValueError("prefill_ime needs the variant w4g32")
-    if raw and prefill_chunk != W4G32_IME_ROWS:
+    if raw and prefill_chunk % W4G32_IME_ROWS:
         raise ValueError(
-            f"prefill_ime needs prefill_chunk {W4G32_IME_ROWS}, "
-            f"got {prefill_chunk}"
+            f"prefill_ime needs prefill_chunk to be a multiple of "
+            f"{W4G32_IME_ROWS}, got {prefill_chunk}"
         )
     return raw
 
