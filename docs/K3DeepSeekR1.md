@@ -182,8 +182,8 @@ SpacemiT K3, 8 A100 cores, `buddy-cli`, greedy:
 | the same, Q6_K LM head (`llama-quantize` default for Q4_0) | 1.95 s (234 tok/s) | | 24.5 tok/s |
 
 The one-row matmul changes (K split, sliced quantization, 6 threads for the
-streaming ones) raised decode from 26.52 to 27.36 tok/s (a 768-token
-generation after a 511-token prompt, 3 runs each); the K split changes the
+streaming ones) raised decode from 26.52 to 27.36 tok/s (275 generated
+tokens, `--max-tokens 768`, 3 runs each); the K split changes the
 summation order, wikitext-2 perplexity 43.52 -> 43.55 (40 chunks of 512).
 
 llama.cpp was measured on the same board, run as an ordinary process (it

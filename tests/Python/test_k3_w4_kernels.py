@@ -245,6 +245,18 @@ for spec, kk, nn in ((long_k, 4096, 2048), (many, 1024, 4096)):
 # CHECK-NEXT: k4096 n2048: (1, 2048) error ok
 # CHECK-NEXT: k1024 n4096: (1, 4096) error ok
 
+# Long tiles whose groups do not halve (K 4128: 129 groups) are not split:
+# the last group would be left out.
+odd_k = k3_w4.kernel_spec("plain", 1, 4128, [2048], False, 8)
+print("k4128 parts:", k3_w4._ksplit(odd_k))
+ee = jit([odd_k])
+x = rng.standard_normal((1, 4128)).astype(numpy.float32)
+wf = (rng.standard_normal((4128, 2048)) * 0.1).astype(numpy.float32)
+(y,) = call(ee, odd_k["name"], 1, [2], x, k3_w4.pack_q4(wf))
+report("k4128 n2048", y, ref_matmul(x, wf), 1e-5)
+# CHECK: k4128 parts: 1
+# CHECK-NEXT: k4128 n2048: (1, 2048) error ok
+
 # The lm_head of a prefill chunk ("prefill_logits") computes nothing after
 # buddy_set_prefill_logits(0), and its logits again after (1).
 lm = k3_w4.kernel_spec("plain", 1, 64, [256], False, THREADS)

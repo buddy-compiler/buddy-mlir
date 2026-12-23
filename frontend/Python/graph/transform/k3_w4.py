@@ -1455,8 +1455,13 @@ def _ksplit(spec) -> int:
         return 1
     tiles, threads = spec["ns"][0] // NB, spec["threads"]
     if tiles >= threads:
-        # long tiles (k 4096: 288 KiB each), two per thread: in halves
-        if spec["k"] >= 4096 and tiles < 4 * threads:
+        # long tiles (k 4096: 288 KiB each), two per thread: in halves,
+        # if the groups halve
+        if (
+            spec["k"] >= 4096
+            and tiles < 4 * threads
+            and (spec["k"] // G) % 2 == 0
+        ):
             return 2
         return 1
     ks = threads // tiles
@@ -1470,6 +1475,7 @@ def _tiles_ksplit(fn, ty, spec, a, xq, xs, y, ks):
     over the threads: the parts' sums into a scratch row each, then added
     up serially (with the bias and the fused residual, as _tile_fn)."""
     n, groups = spec["ns"][0], spec["k"] // G
+    assert groups % ks == 0, (groups, ks)
     nt, gpp = n // NB, groups // ks
     vf = _vec(NB, ty.f32)
     f0 = fn.const(ty.f32, 0.0)
