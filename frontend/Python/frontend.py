@@ -461,6 +461,8 @@ class DynamoCompiler:
             "bernoulli.p": BernoulliOp,
             "topk.default": TopkOp,
             "moe_experts.default": MoEExpertsOp,
+            "gated_delta_rule.default": GatedDeltaRuleOp,
+            "causal_conv1d.default": CausalConv1dOp,
             "unbind.int": UnbindOp,
             # Batched matrix operations
             "baddbmm.default": BaddbmmOp,
