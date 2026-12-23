@@ -179,6 +179,7 @@ class Graph:
         self._func_name = func_name
         self._ctx = ir.Context()
         self._output_memref = None
+        self._output_element_types = []
         self._output_descriptor = None
         self.execution_engine = None
         self.op_groups: dict[str, list[Op]] = {}
@@ -664,19 +665,25 @@ class Graph:
             outputs = fx_importer.get_output_nodes()
             self._outputs = outputs
         self._output_memref = []
+        self._output_element_types = []
         output_ranks = []
         output_dtypes = []
         for out_node in outputs:
             out_type = ir.RankedTensorType(out_node.type)
             shape = list(out_type.shape)
-            dtype = out_type.element_type
-            match str(dtype):
+            dtype = str(out_type.element_type)
+            self._output_element_types.append(dtype)
+            match dtype:
                 case "i1":
                     np_type = np.dtype(np.bool_)
                 case "i8":
                     np_type = np.dtype(np.int8)
                 case "i32":
                     np_type = np.dtype(np.int32)
+                case "ui8":
+                    np_type = np.dtype(np.uint8)
+                case "ui64":
+                    np_type = np.dtype(np.uint64)
                 case "i64":
                     np_type = np.dtype(np.int64)
                 case "f16":
@@ -912,6 +919,10 @@ class GraphImporter:
                 return ir.IntegerType.get_signless(8)
             case TensorDType.Int32:
                 return ir.IntegerType.get_signless(32)
+            case TensorDType.UInt8:
+                return ir.IntegerType.get_unsigned(8)
+            case TensorDType.UInt64:
+                return ir.IntegerType.get_unsigned(64)
             case TensorDType.Int64:
                 return ir.IntegerType.get_signless(64)
             case TensorDType.Float16:
