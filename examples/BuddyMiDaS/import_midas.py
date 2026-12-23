@@ -18,14 +18,11 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import torch
 import torch.nn.functional as F
-from buddy.compiler.frontend import DynamoCompiler
-from buddy.compiler.graph import GraphDriver
-from buddy.compiler.graph.transform import simply_fuse
-from buddy.compiler.ops import tosa
 from midas_model import (
     INPUT_SHAPE,
     OUTPUTS,
@@ -34,7 +31,6 @@ from midas_model import (
     load_model,
 )
 from torch import nn
-from torch._inductor.decomposition import decompositions
 
 
 class FrozenBatchNorm(nn.Module):
@@ -82,7 +78,7 @@ def _project(x, weight):
 
 
 class PointwiseConv(nn.Module):
-    """Use blocked dot products and add the bias after the reduction."""
+    """Accumulate the bias with the first panel of a blocked projection."""
 
     def __init__(self, conv):
         super().__init__()
@@ -98,29 +94,67 @@ class PointwiseConv(nn.Module):
         # share one convolution since each output is independent.
         panel = 8 * 6
         remainder = outputs % panel
-        if pixels <= 64 and outputs > panel and remainder > panel // 2:
+        if (
+            self.bias is None
+            and pixels <= 64
+            and outputs > panel
+            and remainder > panel // 2
+        ):
             last = (panel + remainder) // 2
             weights = self.weight.split([outputs - last, last], 0)
         else:
             weights = (self.weight,)
 
         project = _project if self.bias is None else F.conv2d
-        if channels > 256:
-            sizes = _panels(channels, pixels)
-            inputs = x.split(sizes, 1)
-            columns = []
-            for weight in weights:
-                parts = [
-                    project(a, b)
-                    for a, b in zip(inputs, weight.split(sizes, 1))
-                ]
-                columns.append(sum(parts[1:], parts[0]))
+        sizes = _panels(channels, pixels) if channels > 256 else None
+        inputs = x.split(sizes, 1) if sizes else (x,)
+        columns = []
+        for weight in weights:
+            slices = weight.split(sizes, 1) if sizes else (weight,)
+            parts = [project(a, b) for a, b in zip(inputs, slices)]
+            # The CPU GEMM adds the bias to the first partial dot
+            # product, then accumulates the remaining panels into it.
+            if self.bias is not None:
+                parts[0] = parts[0] + self.bias[None, :, None, None]
+            columns.append(sum(parts[1:], parts[0]))
+        return torch.cat(columns, dim=1) if len(columns) > 1 else columns[0]
+
+
+def bilinear_2x(x, *, scale_factor, mode, align_corners):
+    """Expand the two bilinear kernels used by the fixed MiDaS decoder."""
+    if scale_factor != 2 or mode != "bilinear":
+        raise ValueError("Expected 2x bilinear upsampling")
+
+    def axis(n):
+        index = torch.arange(2 * n, device=x.device).to(x.dtype)
+        if align_corners:
+            pos = index * ((n - 1) / (2 * n - 1))
         else:
-            columns = [project(x, weight) for weight in weights]
-        y = torch.cat(columns, dim=1) if len(columns) > 1 else columns[0]
-        if self.bias is not None:
-            y = y + self.bias[None, :, None, None]
-        return y
+            pos = ((index + 0.5) * 0.5 - 0.5).clamp(min=0)
+        lo = pos.to(torch.int64)
+        return lo, (lo + 1).clamp(max=n - 1), pos - lo
+
+    h, w = x.shape[-2:]
+    top, bottom, dy = axis(h)
+    left, right, dx = axis(w)
+    dy = dy.reshape(-1, 1)
+
+    def sample(row, col):
+        return torch.ops.aten._unsafe_index(
+            x, [None, None, row.reshape(-1, 1), col]
+        )
+
+    tl, tr = sample(top, left), sample(top, right)
+    bl, br = sample(bottom, left), sample(bottom, right)
+    # The reference CPU kernel combines the two axis weights first when
+    # the sum of the output height and width is at most 128.
+    # Keep the products on the left for multiply-add contraction.
+    if 2 * (h + w) <= 128:
+        lower = br * (dy * dx) + bl * (dy * (1 - dx))
+        return tl * ((1 - dy) * (1 - dx)) + (tr * ((1 - dy) * dx) + lower)
+    upper = tl * (1 - dx) + tr * dx
+    lower = bl * (1 - dx) + br * dx
+    return upper * (1 - dy) + lower * dy
 
 
 def prepare_model(model):
@@ -134,6 +168,8 @@ def prepare_model(model):
             and layer.stride == (1, 1)
             and layer.padding == (0, 0)
             and layer.groups == 1
+            # A single output uses the bias as the initial accumulator.
+            and layer.out_channels > 1
         ):
             model.set_submodule(name, PointwiseConv(layer))
     return MiDaSFeatures(model).eval()
@@ -172,6 +208,12 @@ def _pack_parameters(path, model, params):
 @torch.no_grad()
 def export_model(model, directory):
     """Emit the network, packed entry point, and their shared tensor metadata."""
+    from buddy.compiler.frontend import DynamoCompiler
+    from buddy.compiler.graph import GraphDriver
+    from buddy.compiler.graph.transform import simply_fuse
+    from buddy.compiler.ops import tosa
+    from torch._inductor.decomposition import decompositions
+
     directory.mkdir(parents=True, exist_ok=True)
     network = prepare_model(model)
     image = torch.zeros(INPUT_SHAPE)
@@ -181,7 +223,14 @@ def export_model(model, directory):
         primary_registry=tosa.ops_registry,
         aot_autograd_decomposition=decompositions,
     )
-    (graph,) = compiler.importer(network, image)
+    # Scope the decomposition to this export. The default Inductor
+    # decomposition evaluates a + (b - a) * t, changing FP32 rounding.
+    # The output head caches the function when the model is constructed.
+    with (
+        patch.object(F, "interpolate", bilinear_2x),
+        patch.object(model.scratch.output_conv[1], "interp", bilinear_2x),
+    ):
+        (graph,) = compiler.importer(network, image)
     graph.fuse_ops([simply_fuse])
     driver = GraphDriver(graph)
     (subgraph,) = driver.subgraphs

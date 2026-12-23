@@ -129,14 +129,19 @@ then applies the convolution schedule and lowers through loops and the
 LLVM dialect to LLVM IR. LLVM generates the two objects linked with the
 C++ runner. The runner owns and frees the returned allocations.
 
-Small rounding differences in the encoder can grow across the four
-fusion blocks, especially where large terms cancel. The importer
-precomputes the scale and shift of evaluation BatchNorm and adds each
-pointwise bias after the reduction. It splits wide dot products into
-panels to approximate the accumulation order of the reference CPU
-matrix multiplication. When a panel ends in a pair of output channels,
-the bias-free projection sums the even and odd input channels separately
-before combining them. The schedule tiles input channels and allows
-fused multiply-adds. These transformations preserve the real-valued
-operations but can change FP32 rounding. Different CPU math libraries
-may also change the reference.
+FP32 rounding can affect depths near zero after the fusion blocks.
+The importer precomputes the scale and shift of evaluation BatchNorm.
+For wide pointwise convolutions it splits dot products into panels and
+adds the bias to the first partial sum. A single-output convolution
+starts its accumulation with the bias. Bias-free projections ending
+in two channels accumulate the even and odd lanes separately.
+
+The bilinear lowering uses the four products of axis weights on small
+maps and two successive one-dimensional interpolations on larger maps.
+Both use the source coordinates of the original model. The convolution
+schedule tiles input channels and permits fused multiply-adds.
+
+The reference configuration uses one CPU thread with PyTorch's AVX2
+kernels and MKL. Other CPU kernels can round differently, especially
+in the fusion tensors. For comparisons across targets, run the original
+model and the verifier on the same reference host.
