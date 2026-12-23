@@ -3,7 +3,10 @@
 # import_model traces every graph at cache positions inside the KV cache it
 # hands the model, whatever max_token_len is. (A trace past the cache does
 # not necessarily fail -- it runs on fake tensors -- so the positions are
-# recorded and checked.) A tiny random Qwen2 model, no download.
+# recorded and checked.) Each layer's position in the cache
+# (cumulative_length), a graph input, has the shape [1] that the runtime and
+# the kernels pass, also with transformers 5.26, which made it a scalar. A
+# tiny random Qwen2 model, no download.
 
 import os
 import sys
@@ -44,7 +47,12 @@ def recording_importer(self, model, *args, **kwargs):
                 self._func_name,
                 int(position.min()),
                 int(position.max()),
-                cache.max_cache_len,
+                # max_cache_len before transformers 5.26
+                getattr(cache, "max_cache_len", None) or cache.get_max_length(),
+                {
+                    tuple(layer.cumulative_length.shape)
+                    for layer in cache.layers
+                },
             )
         )
     return importer(self, model, *args, **kwargs)
@@ -60,14 +68,16 @@ for chunk in (8, MAX_TOKEN_LEN):
         {"shape": {"max_token_len": MAX_TOKEN_LEN}, "prefill_chunk": chunk},
     )
 
-for func, lo, hi, cache_len in traces:
+for func, lo, hi, cache_len, shapes in traces:
     where = "in range" if 0 <= lo <= hi < cache_len else "OUT OF RANGE"
-    print(f"{func}: positions {lo}..{hi}, cache {cache_len}: {where}")
+    shape = "[1]" if shapes == {(1,)} else f"BAD {sorted(shapes)}"
+    print(f"{func}: positions {lo}..{hi}, cache {cache_len}: {where}, {shape}")
 # compile_graphs
-# CHECK: forward_decode: positions 1..1, cache 16: in range
+# CHECK: forward_decode: positions 1..1, cache 16: in range, [1]
 # compile_chunk_graphs, chunks of 8 and 16
-# CHECK: forward_prefill: positions 0..7, cache 16: in range
-# CHECK: forward_decode: positions 1..1, cache 16: in range
-# CHECK: forward_prefill: positions 0..15, cache 16: in range
-# CHECK: forward_decode: positions 1..1, cache 16: in range
+# CHECK: forward_prefill: positions 0..7, cache 16: in range, [1]
+# CHECK: forward_decode: positions 1..1, cache 16: in range, [1]
+# CHECK: forward_prefill: positions 0..15, cache 16: in range, [1]
+# CHECK: forward_decode: positions 1..1, cache 16: in range, [1]
 # CHECK-NOT: OUT OF RANGE
+# CHECK-NOT: BAD

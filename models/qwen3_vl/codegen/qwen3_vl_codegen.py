@@ -240,6 +240,33 @@ def capture_decoder_golden():
     return grab
 
 
+def vision_pos_and_rope(vm, grid_thw):
+    """The vision encoder's interpolated position embeddings and RoPE cos /
+    sin for `grid_thw`, as its forward computes them: through the encoder's
+    methods before transformers 5.26, through the module's functions since."""
+    if hasattr(vm, "fast_pos_embed_interpolate"):
+        pos_embeds = vm.fast_pos_embed_interpolate(grid_thw)
+        rotary = vm.rot_pos_emb(grid_thw)
+        emb = torch.cat((rotary, rotary), dim=-1)
+        return pos_embeds, emb.cos(), emb.sin()
+    from transformers.models.qwen3_vl.modeling_qwen3_vl import (
+        get_vision_interpolation_indices_and_weights,
+        get_vision_position_ids,
+    )
+
+    indices, weights = get_vision_interpolation_indices_and_weights(
+        grid_thw,
+        num_grid_per_side=vm.num_grid_per_side,
+        mode=vm.interpolation_mode,
+        align_corners=vm.interpolation_align_corners,
+        spatial_merge_size=vm.config.spatial_merge_size,
+    )
+    pos_embeds = (vm.pos_embed(indices) * weights[:, :, None]).sum(1)
+    position_ids = get_vision_position_ids(grid_thw, vm.spatial_merge_size)
+    cos, sin = vm.rotary_emb(pos_embeds, position_ids)
+    return pos_embeds, cos, sin
+
+
 class VisionTrace(nn.Module):
     """Trace-friendly Qwen3-VL vision encoder for a single, fixed-grid image."""
 
@@ -508,10 +535,8 @@ def cmd_import_vision(args):
         f"deepstack x{len(ref_ds)} each {tuple(ref_ds[0].shape)}"
     )
 
-    pos_embeds = vm.fast_pos_embed_interpolate(grid_thw)
-    rotary = vm.rot_pos_emb(grid_thw)
-    emb = torch.cat((rotary, rotary), dim=-1)
-    trace = VisionTrace(vm, pos_embeds, emb.cos(), emb.sin()).eval()
+    pos_embeds, cos, sin = vision_pos_and_rope(vm, grid_thw)
+    trace = VisionTrace(vm, pos_embeds, cos, sin).eval()
     out = trace(pixel_values)
     pooled, ds = out[0], list(out[1:])
     dp = (pooled - ref_pooled).abs().max().item()

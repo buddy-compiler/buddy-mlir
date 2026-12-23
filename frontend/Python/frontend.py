@@ -939,9 +939,18 @@ class DynamoCompiler:
         for i, node in enumerate(gm.graph.nodes):
             if i >= len(inputs):
                 break
-            if not str(node).startswith("l_self"):
+            # A module's parameters and buffers: l_self_modules_..._parameters_
+            # (transformers < 5.26), l_args_0_modules_..._parameters_ when
+            # transformers wraps forward and Dynamo sees the module as an
+            # argument (5.26).
+            name = str(node)
+            if not (
+                name.startswith("l_self")
+                or "_parameters_" in name
+                or "_buffers_" in name
+            ):
                 inputs_pos.append(i)
-            elif "buffer" in str(node):
+            elif "buffer" in name:
                 buffers_pos.append(i)
             else:
                 params_pos.append(i)

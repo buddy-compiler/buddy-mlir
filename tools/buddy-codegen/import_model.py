@@ -233,10 +233,6 @@ def compile_graphs(model, config: dict):
     )
 
     with torch.no_grad():
-        past_kv_decode = StaticCache(
-            config=model.config, max_cache_len=max_token_len
-        )
-
         data_prefill = {
             "input_ids": torch.zeros((1, max_token_len), dtype=torch.int64)
         }
@@ -250,12 +246,7 @@ def compile_graphs(model, config: dict):
             cache_implementation="static",
         )
 
-        model(
-            input_ids=data_decode["input_ids"],
-            past_key_values=past_kv_decode,
-            use_cache=True,
-            cache_implementation="static",
-        )
+        past_kv_decode = _warmed_static_cache(model, max_token_len)
 
         graphs_decode = decode_compiler.importer(
             model,
@@ -298,6 +289,13 @@ def _warmed_static_cache(model, max_token_len: int):
         use_cache=True,
         cache_implementation="static",
     )
+    # Each layer's position (cumulative_length) is a graph input of the
+    # traced graphs: [1] as in transformers < 5.26, which made it a scalar,
+    # so that the graphs keep the ABI of the runtime and the kernels.
+    for layer in getattr(cache, "layers", []):
+        n = getattr(layer, "cumulative_length", None)
+        if isinstance(n, torch.Tensor) and n.dim() == 0:
+            layer.cumulative_length = n.reshape(1)
     return cache
 
 
@@ -575,15 +573,8 @@ def compile_and_export_tiered_graphs(
         )
 
         with torch.no_grad():
-            past_kv = StaticCache(config=model.config, max_cache_len=cache_size)
+            past_kv = _warmed_static_cache(model, cache_size)
             cache_position = decode_trace_position(cache_size)
-
-            model(
-                input_ids=data_decode["input_ids"],
-                past_key_values=past_kv,
-                use_cache=True,
-                cache_implementation="static",
-            )
 
             graphs = compiler.importer(
                 model,

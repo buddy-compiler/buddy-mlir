@@ -196,6 +196,13 @@ if args.split_encoder_decoder or spec.get("encoder_cache", False):
             cache.early_initialization(
                 1, 8, 64, torch.float16, torch.device("cpu")
             )
+            # Each layer's position (cumulative_length) is a graph input and
+            # output: [1] as in transformers < 5.26, which made it a scalar,
+            # so that the graphs keep the ABI of the runtime.
+            for layer in cache.layers:
+                n = getattr(layer, "cumulative_length", None)
+                if isinstance(n, torch.Tensor) and n.dim() == 0:
+                    layer.cumulative_length = n.reshape(1)
         return EncoderDecoderCache(self_cache, cross_cache)
 
     def share_decoder_layout(graph, params, init_layout):
