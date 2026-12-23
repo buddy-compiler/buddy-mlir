@@ -55,7 +55,16 @@
 static char *arenaBase;
 static size_t arenaSize;
 static _Atomic size_t arenaUsed;
-static size_t arenaHigh;
+static _Atomic size_t arenaHigh; // the most used at once, for the statistics
+
+// arenaHigh = max(arenaHigh, used), atomically: threads allocate at once.
+static void noteHigh(size_t used) {
+  size_t high = atomic_load_explicit(&arenaHigh, memory_order_relaxed);
+  while (used > high && !atomic_compare_exchange_weak_explicit(
+                            &arenaHigh, &high, used, memory_order_relaxed,
+                            memory_order_relaxed))
+    ;
+}
 
 static size_t envMiB(const char *name, size_t fallback) {
   const char *e = getenv(name);
@@ -63,11 +72,9 @@ static size_t envMiB(const char *name, size_t fallback) {
 }
 
 static void arenaStats(void) {
-  size_t u = atomic_load(&arenaUsed);
-  if (u > arenaHigh)
-    arenaHigh = u;
+  noteHigh(atomic_load(&arenaUsed));
   fprintf(stderr, "[BuddyArena] largest call: %zu MiB of %zu MiB reserved\n",
-          arenaHigh >> 20, arenaSize >> 20);
+          atomic_load(&arenaHigh) >> 20, arenaSize >> 20);
 }
 
 // Reserves the range when the library is loaded, before any forward call
@@ -106,11 +113,7 @@ __attribute__((constructor)) static void arenaInit(void) {
 
 // Called by the session before each forward call: the buffers of the
 // previous call are dead.
-void buddy_arena_reset(void) {
-  size_t u = atomic_exchange(&arenaUsed, 0);
-  if (u > arenaHigh)
-    arenaHigh = u;
-}
+void buddy_arena_reset(void) { noteHigh(atomic_exchange(&arenaUsed, 0)); }
 
 // Each buffer is preceded by its range [start, end) of offsets in the arena
 // (the 16 bytes before it), which a free reads.
@@ -118,22 +121,28 @@ typedef struct {
   size_t start, end;
 } ArenaHeader;
 
+__attribute__((noreturn)) static void outOfSpace(void) {
+  fprintf(stderr,
+          "[BuddyArena] out of space: a forward call needs more than %zu "
+          "MiB (set BUDDY_ARENA_RESERVE_MB)\n",
+          arenaSize >> 20);
+  abort();
+}
+
 HIDDEN void *_mlir_memref_to_llvm_aligned_alloc(size_t alignment, size_t size) {
   if (alignment < 64)
     alignment = 64;
+  // A size or an alignment larger than the whole range cannot fit; checked
+  // first so that `need` below cannot overflow.
+  if (size > arenaSize || alignment > arenaSize)
+    outOfSpace();
   // Room for the header and the alignment, in multiples of 64 bytes so that
   // the next allocation starts 64-byte aligned.
   size_t need = (size + alignment + 64 + 63) & ~(size_t)63;
   size_t offset = atomic_fetch_add(&arenaUsed, need);
-  if (offset + need > arenaSize) {
-    fprintf(stderr,
-            "[BuddyArena] out of space: a forward call needs more than %zu "
-            "MiB (set BUDDY_ARENA_RESERVE_MB)\n",
-            arenaSize >> 20);
-    abort();
-  }
-  if (offset + need > arenaHigh) // statistics only: races are harmless
-    arenaHigh = offset + need;
+  if (offset > arenaSize || need > arenaSize - offset)
+    outOfSpace();
+  noteHigh(offset + need);
   uintptr_t p = (uintptr_t)(arenaBase + offset) + 64;
   p = (p + alignment - 1) & ~(uintptr_t)(alignment - 1);
   ArenaHeader *h = (ArenaHeader *)p - 1;
