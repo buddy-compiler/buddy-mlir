@@ -35,6 +35,7 @@
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/CallInterfaces.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/Pass.h"
@@ -85,17 +86,40 @@ static bool areAllUsesDominatedBy(Value value, Operation *dominator,
   return true;
 }
 
+// The access the callee of `use` (an argument of a call) declares for that
+// argument with bufferization.access ("read", "write", "read-write"), or ""
+// if it declares none or the callee is unknown.
+static StringRef calleeAccess(OpOperand &use) {
+  auto call = dyn_cast<CallOpInterface>(use.getOwner());
+  if (!call)
+    return "";
+  auto callee =
+      dyn_cast_if_present<FunctionOpInterface>(call.resolveCallable());
+  OperandRange args = call.getArgOperands();
+  unsigned index = use.getOperandNumber();
+  if (!callee || args.empty() || index < args.getBeginOperandIndex() ||
+      index - args.getBeginOperandIndex() >= callee.getNumArguments())
+    return "";
+  auto access = callee.getArgAttrOfType<StringAttr>(
+      index - args.getBeginOperandIndex(), "bufferization.access");
+  return access ? access.getValue() : "";
+}
+
 // Whether the memory of `value` may be written by an operation other than
 // `ignored`: through a write effect on it or on a view of it, by an operation
-// whose effects are unknown, or after it leaves the function (returned, or
-// passed to a call).
+// whose effects are unknown, or by a callee it is passed to (unless the callee
+// declares the argument read only). Returning it is not a write.
 static bool mayBeWritten(Value value, Operation *ignored) {
   for (OpOperand &use : value.getUses()) {
     Operation *user = use.getOwner();
-    if (user == ignored || isa<memref::DeallocOp>(user))
+    if (user == ignored || isa<memref::DeallocOp>(user) ||
+        user->hasTrait<OpTrait::ReturnLike>())
       continue;
-    if (user->hasTrait<OpTrait::ReturnLike>() || isa<CallOpInterface>(user))
-      return true;
+    if (isa<CallOpInterface>(user)) {
+      if (calleeAccess(use) != "read")
+        return true;
+      continue;
+    }
     if (isa<ViewLikeOpInterface, memref::CastOp,
             memref::ExtractStridedMetadataOp>(user)) {
       for (Value result : user->getResults())
@@ -117,6 +141,26 @@ static bool mayBeWritten(Value value, Operation *ignored) {
   return false;
 }
 
+// Whether the function hands `value` (or a view or cast of it) back to its
+// caller as an updated buffer: it returns it, or passes it to a callee that
+// declares it updated in place ("write" or "read-write" bufferization.access:
+// the K3 attention kernel updates a KV cache and returns it as a result).
+static bool isHandedBack(Value value) {
+  for (OpOperand &use : value.getUses()) {
+    Operation *user = use.getOwner();
+    if (user->hasTrait<OpTrait::ReturnLike>())
+      return true;
+    StringRef access = calleeAccess(use);
+    if (access == "write" || access == "read-write")
+      return true;
+    if (isa<ViewLikeOpInterface, memref::CastOp>(user))
+      for (Value result : user->getResults())
+        if (isa<BaseMemRefType>(result.getType()) && isHandedBack(result))
+          return true;
+  }
+  return false;
+}
+
 // A copy of an argument into an allocation that is only copied on, once, by
 // a later copy of the same block, with nothing between the two that may
 // write memory:
@@ -124,10 +168,11 @@ static bool mayBeWritten(Value value, Operation *ignored) {
 //   %b = memref.alloc()
 //   memref.copy %a, %b
 //   memref.dealloc %a
-// (bufferization's snapshot of a KV cache before its update). The second
-// copy reads the argument instead, and %a and the first copy go: the second
-// copy is then an argument-to-allocation copy the pattern eliminates when
-// %b is written. Exact for any layout of the argument.
+// (bufferization's snapshot of a KV cache before its update), where %b is an
+// allocation. The second copy reads the argument instead, and %a and the
+// first copy go: the second copy is then an argument-to-allocation copy the
+// pattern eliminates if %b is updated and handed back. Exact for any layout of
+// the argument.
 static LogicalResult forwardReadOnlyCopy(memref::CopyOp copyOp,
                                          memref::AllocOp allocOp,
                                          PatternRewriter &rewriter) {
@@ -146,8 +191,10 @@ static LogicalResult forwardReadOnlyCopy(memref::CopyOp copyOp,
       return failure();
     next = copy;
   }
-  if (!next || next->getBlock() != copyOp->getBlock() ||
-      !copyOp->isBeforeInBlock(next))
+  // The second copy's target must be a fresh allocation, so that it cannot
+  // overlap the argument it is going to read.
+  if (!next || !next.getTarget().getDefiningOp<memref::AllocOp>() ||
+      next->getBlock() != copyOp->getBlock() || !copyOp->isBeforeInBlock(next))
     return failure();
   for (Operation *op = copyOp->getNextNode(); op != next.getOperation();
        op = op->getNextNode())
@@ -210,15 +257,22 @@ struct EliminateMemRefCopyPattern : public OpRewritePattern<memref::CopyOp> {
     if (!allocOp)
       return failure();
 
-    // The replacement below casts the argument to the allocation's identity
-    // layout, which holds only if the argument's offset is 0. That is so for
-    // the buffers a graph updates in place (KV caches), which this pattern is
-    // for, but not for every argument: a parameter is a view into a packed
-    // parameter buffer at its own offset. A copy only read afterwards is
-    // kept: it reads the argument at its true offset, unless it only feeds
-    // another copy (forwardReadOnlyCopy).
-    if (!mayBeWritten(allocOp.getResult(), copyOp.getOperation()))
+    // The copy is replaced by the argument itself only for a buffer the
+    // function updates in place and hands back: the allocation is written and
+    // returned, or given to a kernel that updates it in place (a KV cache; the
+    // session passes those whole, at offset 0, and takes results that alias
+    // its inputs). The replacement casts the
+    // argument to the allocation's identity layout, which holds only at
+    // offset 0: a parameter, a view of the packed parameter buffer at its own
+    // offset, is never returned. Otherwise the copy stays: a copy only read
+    // reads the argument at its true offset (unless it only feeds another
+    // copy: forwardReadOnlyCopy), and a copy modified but not returned keeps
+    // the argument intact.
+    Value allocResult = allocOp.getResult();
+    if (!mayBeWritten(allocResult, copyOp.getOperation()))
       return forwardReadOnlyCopy(copyOp, allocOp, rewriter);
+    if (!isHandedBack(allocResult))
+      return failure();
 
     // Verify that the types are compatible (same shape and element type)
     auto sourceType = dyn_cast<MemRefType>(source.getType());
