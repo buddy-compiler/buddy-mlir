@@ -1,5 +1,6 @@
 // RUN: buddy-opt %s --lower-linalg-to-ame='target=gem5' | FileCheck %s
-// RUN: buddy-opt %s --lower-linalg-to-ame | FileCheck %s --check-prefix=PROFILE8
+// RUN: buddy-opt %s --lower-linalg-to-ame | \
+// RUN:   FileCheck %s --check-prefix=PROFILE8
 
 #id = affine_map<(m, n) -> (m, n)>
 #transpose = affine_map<(m, n) -> (n, m)>
@@ -376,7 +377,7 @@ func.func @unsupported_division(%a: memref<4x4xi32>, %b: memref<4x4xi32>,
 // CHECK-NOT: ame.
 // CHECK: return
 
-func.func @unsupported_f32_generic(%a: memref<4x4xf32>,
+func.func @unsupported_f32_division(%a: memref<4x4xf32>,
                                   %b: memref<4x4xf32>,
                                   %c: memref<4x4xf32>) {
   linalg.generic {indexing_maps = [#id, #id, #id],
@@ -384,15 +385,15 @@ func.func @unsupported_f32_generic(%a: memref<4x4xf32>,
       ins(%a, %b : memref<4x4xf32>, memref<4x4xf32>)
       outs(%c : memref<4x4xf32>) {
   ^bb0(%x: f32, %y: f32, %initial: f32):
-    %sum = arith.addf %x, %y : f32
-    linalg.yield %sum : f32
+    %quotient = arith.divf %x, %y : f32
+    linalg.yield %quotient : f32
   }
   return
 }
-// CHECK-LABEL: func.func @unsupported_f32_generic(
+// CHECK-LABEL: func.func @unsupported_f32_division(
 // CHECK-NOT: ame.
 // CHECK: linalg.generic
-// CHECK: arith.addf
+// CHECK: arith.divf
 // CHECK-NOT: ame.
 // CHECK: return
 
@@ -458,7 +459,8 @@ func.func @generic_fill(%c: memref<5x6xi32>, %value: i32) {
 
 // The loop dimensions are not inherently rows then columns. Normalization
 // against the output permutation makes both these transposes cancel.
-func.func @generic_cancelled_permutations(%a: memref<5x6xi32>, %c: memref<5x6xi32>) {
+func.func @generic_cancelled_permutations(
+    %a: memref<5x6xi32>, %c: memref<5x6xi32>) {
   linalg.generic {indexing_maps = [#transpose, #transpose],
                   iterator_types = ["parallel", "parallel"]}
       ins(%a : memref<5x6xi32>) outs(%c : memref<5x6xi32>) {
@@ -499,7 +501,8 @@ func.func @unsupported_multiple_outputs(%a: memref<5x6xi32>,
                                        %c: memref<5x6xi32>) {
   linalg.generic {indexing_maps = [#id, #id, #id],
                   iterator_types = ["parallel", "parallel"]}
-      ins(%a : memref<5x6xi32>) outs(%b, %c : memref<5x6xi32>, memref<5x6xi32>) {
+      ins(%a : memref<5x6xi32>)
+      outs(%b, %c : memref<5x6xi32>, memref<5x6xi32>) {
   ^bb0(%x: i32, %b_old: i32, %c_old: i32):
     linalg.yield %x, %x : i32, i32
   }

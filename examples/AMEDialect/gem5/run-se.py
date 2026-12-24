@@ -30,6 +30,9 @@ parser.add_argument(
 )
 parser.add_argument("--max-ticks", type=int, default=10_000_000_000)
 parser.add_argument("--max-insts", type=int, default=5_000_000)
+parser.add_argument(
+    "--scalar-fp", action="store_true", help="enable F, D and Zfh for FP demos"
+)
 args = parser.parse_args()
 if args.max_ticks < 1 or args.max_insts < 1:
     parser.error("execution limits must be positive")
@@ -60,7 +63,10 @@ system.cpu.workload = Process(cmd=[str(binary)])
 system.cpu.createThreads()
 isa = system.cpu.isa[0]
 isa.riscv_profile = "RVI20U64"
-isa.extra_extensions = ["M", "Zicsr", "Zifencei"]
+extensions = ["M", "Zicsr", "Zifencei"]
+if args.scalar_fp:
+    extensions.extend(["F", "D", "Zfh"])
+isa.extra_extensions = extensions
 
 root = Root(full_system=False, system=system)
 m5.instantiate()

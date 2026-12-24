@@ -1,9 +1,24 @@
-// RUN: buddy-opt %s --lower-linalg-to-ame='target=gem5' | FileCheck %s --check-prefix=AME
-// RUN: buddy-opt %s --lower-linalg-to-ame='target=gem5' --lower-ame --convert-linalg-to-loops --lower-affine --convert-scf-to-cf --expand-strided-metadata --lower-affine --convert-cf-to-llvm --convert-arith-to-llvm --convert-func-to-llvm --finalize-memref-to-llvm --reconcile-unrealized-casts | buddy-translate --buddy-to-llvmir -o %t.ll
-// RUN: buddy-llc %t.ll -mtriple=riscv64 -mattr=+m,+xame,+xame-gem5 -target-abi=lp64 -verify-machineinstrs -filetype=obj -o %t.o
-// RUN: buddy-llc %t.ll -mtriple=riscv64 -mattr=+m,+xame,+xame-gem5 -target-abi=lp64 -verify-machineinstrs -o - | FileCheck %s --check-prefix=ASM
-// RUN: buddy-opt %s --lower-linalg-to-ame --lower-ame --convert-linalg-to-loops --lower-affine --convert-scf-to-cf --expand-strided-metadata --lower-affine --convert-cf-to-llvm --convert-arith-to-llvm --convert-func-to-llvm --finalize-memref-to-llvm --reconcile-unrealized-casts | buddy-translate --buddy-to-llvmir -o %t.generic.ll
-// RUN: buddy-llc %t.generic.ll -mtriple=riscv64 -mattr=+m,+xame -target-abi=lp64 -verify-machineinstrs -filetype=obj -o %t.generic.o
+// RUN: buddy-opt %s --lower-linalg-to-ame='target=gem5' | \
+// RUN:   FileCheck %s --check-prefix=AME
+// RUN: buddy-opt %s --lower-linalg-to-ame='target=gem5' --lower-ame \
+// RUN:   --convert-linalg-to-loops --lower-affine --convert-scf-to-cf \
+// RUN:   --expand-strided-metadata --lower-affine --convert-cf-to-llvm \
+// RUN:   --convert-arith-to-llvm --convert-func-to-llvm \
+// RUN:   --finalize-memref-to-llvm --reconcile-unrealized-casts | \
+// RUN:   buddy-translate --buddy-to-llvmir -o %t.ll
+// RUN: buddy-llc %t.ll -mtriple=riscv64 -mattr=+m,+xame,+xame-gem5 \
+// RUN:   -target-abi=lp64 -verify-machineinstrs -filetype=obj -o %t.o
+// RUN: buddy-llc %t.ll -mtriple=riscv64 -mattr=+m,+xame,+xame-gem5 \
+// RUN:   -target-abi=lp64 -verify-machineinstrs -o - | \
+// RUN:   FileCheck %s --check-prefix=ASM
+// RUN: buddy-opt %s --lower-linalg-to-ame --lower-ame \
+// RUN:   --convert-linalg-to-loops --lower-affine --convert-scf-to-cf \
+// RUN:   --expand-strided-metadata --lower-affine --convert-cf-to-llvm \
+// RUN:   --convert-arith-to-llvm --convert-func-to-llvm \
+// RUN:   --finalize-memref-to-llvm --reconcile-unrealized-casts | \
+// RUN:   buddy-translate --buddy-to-llvmir -o %t.generic.ll
+// RUN: buddy-llc %t.generic.ll -mtriple=riscv64 -mattr=+m,+xame \
+// RUN:   -target-abi=lp64 -verify-machineinstrs -filetype=obj -o %t.generic.o
 
 // Standalone main for AME_gem5 Linux-SE execution. Every result is checked
 // against scalar arithmetic outside linalg.generic. Dimensions cross a 4x4
@@ -330,8 +345,10 @@ func.func @main() -> i32 {
       %broadcast_sum = arith.addi %rowv, %columnv : i32
       %broadcast_expected = arith.subi %broadcast_sum, %scalar_value : i32
       %broadcast_actual = memref.load %broadcast[%i, %j] : memref<5x6xi32>
-      %broadcast_bad = arith.cmpi ne, %broadcast_actual, %broadcast_expected : i32
-      %arithmetic_transpose_bad = arith.ori %arithmetic_bad, %either_transpose_bad : i1
+      %broadcast_bad = arith.cmpi ne, %broadcast_actual,
+          %broadcast_expected : i32
+      %arithmetic_transpose_bad = arith.ori %arithmetic_bad,
+          %either_transpose_bad : i1
       %shift = arith.andi %y, %mask : i32
       %left = arith.shli %x, %shift : i32
       %arithmetic_shift = arith.shrsi %left, %shift : i32
