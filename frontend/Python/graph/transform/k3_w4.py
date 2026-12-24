@@ -937,14 +937,19 @@ class _Rewriter:
                 or hv % hk
                 or self._shape(args[1]) != [m, qk]
                 or self._shape(args[2]) != [m, hv * dv]
+                or self._shape(args[3]) != [m, hv]
+                or self._shape(args[4]) != [m, hv]
                 or self._shape(args[6]) != [m, hv * dv]
+                or self._shape(args[7]) != [dv]
             ):
                 raise RuntimeError(
                     "k3_w4: gated_delta_rule: needs Dk and Dv multiples of "
-                    f"{G}, q / k [T, Hk * Dk], v / z [T, Hv * Dv], Hv a "
-                    f"multiple of Hk; got q {[m, qk]}, k "
-                    f"{self._shape(args[1])}, v {self._shape(args[2])}, "
-                    f"z {self._shape(args[6])}, state {sshape}"
+                    f"{G}, q / k [T, Hk * Dk], v / z [T, Hv * Dv], g / beta "
+                    f"[T, Hv], norm_w [Dv], Hv a multiple of Hk; got q "
+                    f"{[m, qk]}, k {self._shape(args[1])}, v "
+                    f"{self._shape(args[2])}, g {self._shape(args[3])}, beta "
+                    f"{self._shape(args[4])}, z {self._shape(args[6])}, "
+                    f"norm_w {self._shape(args[7])}, state {sshape}"
                 )
             spec = gdr_spec(
                 m, qk // dk, hv, dk, dv, self.threads, float(node.args[8])

@@ -133,3 +133,38 @@ try:
 except RuntimeError as e:
     print("refused:", e)
 # CHECK-NEXT: refused: k3_w4: causal_conv1d: needs channels a multiple of 32
+
+
+# A gate of one column for all value heads (PyTorch would broadcast it; the
+# kernel reads g[t, h]): refused.
+class BadGate(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.norm_w = torch.nn.Parameter(torch.ones(D))
+
+    def forward(self, q, k, v, g, beta, state, z):
+        return la.gated_delta_rule(
+            q, k, v, g, beta, state, z, self.norm_w, 1e-6
+        )
+
+
+compiler = DynamoCompiler(
+    primary_registry=tosa.ops_registry,
+    aot_autograd_decomposition=inductor_decomp,
+)
+with torch.no_grad():
+    (bad,) = compiler.importer(
+        BadGate().eval(),
+        torch.randn(T, HK * D),
+        torch.randn(T, HK * D),
+        torch.randn(T, HV * D),
+        torch.randn(T, 1),
+        torch.rand(T, 1),
+        torch.zeros(1, HV, D, D),
+        torch.randn(T, HV * D),
+    )
+try:
+    k3_w4.k3_w4_rewrite(bad, T, None, 4)
+except RuntimeError as e:
+    print("refused:", str(e).split(";")[0])
+# CHECK-NEXT: refused: k3_w4: gated_delta_rule: needs Dk and Dv multiples of 32, q / k [T, Hk * Dk], v / z [T, Hv * Dv], g / beta [T, Hv], norm_w [Dv], Hv a multiple of Hk
