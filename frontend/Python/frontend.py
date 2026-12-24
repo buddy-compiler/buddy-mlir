@@ -464,6 +464,10 @@ class DynamoCompiler:
             "moe_experts.default": MoEExpertsOp,
             "gated_delta_rule.default": GatedDeltaRuleOp,
             "causal_conv1d.default": CausalConv1dOp,
+            "group_rms_norm.default": GroupRMSNormOp,
+            "hc_mix.default": HCMixOp,
+            "hc_mix_inject.default": HCMixInjectOp,
+            "hc_post.default": HCPostOp,
             "unbind.int": UnbindOp,
             # Batched matrix operations
             "baddbmm.default": BaddbmmOp,
