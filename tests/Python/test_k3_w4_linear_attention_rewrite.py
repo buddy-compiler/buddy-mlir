@@ -5,8 +5,10 @@
 # become one kernel call each (rewrite_causal_conv1d, rewrite_gated_delta_rule;
 # the kernels update their states in place), and two Linears of a few
 # columns of one input (too narrow for the int4 tiles) one narrow f32 kernel
-# call (rewrite_narrow) with a result per Linear. The kernels of the specs
-# build and verify.
+# call (rewrite_narrow) with a result per Linear; a narrow weight shared by
+# two matmuls keeps its layout and its MatmulOps. The kernels of the specs
+# build and verify. Shapes the kernels do not take are refused with a
+# message.
 
 import torch
 from buddy.compiler import linear_attention as la
@@ -35,6 +37,7 @@ class Block(torch.nn.Module):
         self.in_a = torch.nn.Linear(C, HV, bias=False)  # decay input
         self.in_b = torch.nn.Linear(C, HV, bias=False)  # beta input
         self.norm_w = torch.nn.Parameter(torch.ones(D))
+        self.shared = torch.nn.Parameter(torch.randn(C, 33))
 
     def forward(self, x, qkv, conv_state, state, z, n_valid):
         mixed, conv_state = la.causal_conv1d(
@@ -46,7 +49,8 @@ class Block(torch.nn.Module):
         o, state = la.gated_delta_rule(
             q, k, v, g, beta, state, z, self.norm_w, 1e-6
         )
-        return o, conv_state, state
+        shared = x @ self.shared + qkv @ self.shared
+        return o, conv_state, state, shared
 
 
 torch.manual_seed(0)
@@ -76,7 +80,7 @@ print(
     f"conv {count(CausalConv1dOp)} gdr {count(GatedDeltaRuleOp)}",
     f"matmuls {count(MatmulOp)}",
 )
-# CHECK: before: conv 1 gdr 1 matmuls 2
+# CHECK: before: conv 1 gdr 1 matmuls 4
 specs = k3_w4.k3_w4_rewrite(graph, T, None, 4)
 calls = sorted(
     n.call_func_name.split("_m")[0]
@@ -88,7 +92,7 @@ print(
     f"conv {count(CausalConv1dOp)} gdr {count(GatedDeltaRuleOp)}",
     f"matmuls {count(MatmulOp)} calls {calls}",
 )
-# CHECK-NEXT: after: conv 0 gdr 0 matmuls 0 calls ['k3_conv', 'k3_gdr', 'k3_narrow']
+# CHECK-NEXT: after: conv 0 gdr 0 matmuls 2 calls ['k3_conv', 'k3_gdr', 'k3_narrow']
 print("kinds:", sorted(s["kind"] for s in specs))
 # CHECK-NEXT: kinds: ['conv', 'gdr', 'narrow']
 written = {
@@ -101,3 +105,31 @@ print("written:", written["k3_conv"], written["k3_gdr"], written["k3_narrow"])
 k3_w4.gen_kernels(specs)
 print("kernels verify: True")
 # CHECK-NEXT: kernels verify: True
+
+
+# Shapes the kernels do not take: a message, not an assertion in a kernel.
+class BadConv(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.randn(4, 48))
+
+    def forward(self, x, state, n_valid):
+        return la.causal_conv1d(x, state, self.w, n_valid, 1)
+
+
+compiler = DynamoCompiler(
+    primary_registry=tosa.ops_registry,
+    aot_autograd_decomposition=inductor_decomp,
+)
+with torch.no_grad():
+    (bad,) = compiler.importer(
+        BadConv().eval(),
+        torch.randn(T, 48),
+        torch.zeros(1, 1, 3, 48),
+        torch.tensor([T]),
+    )
+try:
+    k3_w4.k3_w4_rewrite(bad, T, None, 4)
+except RuntimeError as e:
+    print("refused:", e)
+# CHECK-NEXT: refused: k3_w4: causal_conv1d: needs channels a multiple of 32

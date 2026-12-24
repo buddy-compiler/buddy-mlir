@@ -6,7 +6,8 @@
 # compile_pipeline.py and run on the host against its PyTorch reference, for
 # one decode row and blocks of prefill rows, with dilations 1 and 3: the
 # kernel updates its state in place and keeps it at the last valid row
-# (n_valid, so that the padding rows of a chunk do not enter it).
+# (n_valid, so that the padding rows of a chunk do not enter it), an n_valid
+# past the rows counting as all of them.
 
 import ctypes
 import os
@@ -112,3 +113,28 @@ for m in (1, 8, 32):
 # CHECK-NEXT: m 8: causal_conv1d k4 d3 True state in place True
 # CHECK-NEXT: m 32: causal_conv1d k4 d1 True state in place True
 # CHECK-NEXT: m 32: causal_conv1d k4 d3 True state in place True
+
+# n_valid past the rows (or negative) is clamped to [0, m]: the state is that
+# of n_valid = m (resp. 0), and nothing past the rows is read.
+m, taps, d, c = 8, 4, 1, 256
+span = (taps - 1) * d
+xc, wc = torch.randn(m, c), torch.randn(taps, c)
+st = torch.randn(1, 1, span, c)
+for given, clamped in ((m + 5, m), (-3, 0)):
+    want_o, want_s = la.causal_conv1d(xc, st, wc, torch.tensor([clamped]), d)
+    state = st.numpy().copy()
+    o, _ = run(
+        k3_w4.conv_spec(m, c, taps, d, span, THREADS),
+        [2, 4],
+        xc.numpy(),
+        state,
+        wc.numpy(),
+        numpy.array([given], dtype=numpy.int64),
+    )
+    print(
+        f"n_valid {given}: as {clamped}",
+        close(o, want_o),
+        close(state, want_s),
+    )
+# CHECK-NEXT: n_valid 13: as 8 True True
+# CHECK-NEXT: n_valid -3: as 0 True True

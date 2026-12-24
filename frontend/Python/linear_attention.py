@@ -49,7 +49,8 @@
 #   causal_conv1d(x [T, C], state [1, 1, S, C], w [K, C], n_valid [1],
 #                 dilation)
 #       -> (silu of the causal convolution of x [T, C], the new state: the
-#           last S inputs up to row n_valid - 1); state holds the S inputs
+#           last S inputs up to row n_valid - 1, 0 <= n_valid <= T: the
+#           rows of x from n_valid on are padding); state holds the S inputs
 #           before x, S = (K - 1) * dilation, tap j weighs the input
 #           j * dilation rows after the first.
 #

@@ -923,7 +923,29 @@ class _Rewriter:
             args = [str(a) for a in node.args[:8]]
             m, qk = self._shape(args[0])
             sshape = self._shape(args[5])
+            if len(sshape) != 4 or sshape[0] != 1:
+                raise RuntimeError(
+                    "k3_w4: gated_delta_rule: the state must be [1, Hv, Dk, "
+                    f"Dv], got {sshape}"
+                )
             _, hv, dk, dv = sshape
+            hk = qk // dk
+            if (
+                dk % G
+                or dv % G
+                or qk % dk
+                or hv % hk
+                or self._shape(args[1]) != [m, qk]
+                or self._shape(args[2]) != [m, hv * dv]
+                or self._shape(args[6]) != [m, hv * dv]
+            ):
+                raise RuntimeError(
+                    "k3_w4: gated_delta_rule: needs Dk and Dv multiples of "
+                    f"{G}, q / k [T, Hk * Dk], v / z [T, Hv * Dv], Hv a "
+                    f"multiple of Hk; got q {[m, qk]}, k "
+                    f"{self._shape(args[1])}, v {self._shape(args[2])}, "
+                    f"z {self._shape(args[6])}, state {sshape}"
+                )
             spec = gdr_spec(
                 m, qk // dk, hv, dk, dv, self.threads, float(node.args[8])
             )
@@ -953,8 +975,20 @@ class _Rewriter:
             args = [str(a) for a in node.args[:4]]
             m, c = self._shape(args[0])
             taps = self._shape(args[2])[0]
-            span = self._shape(args[1])[2]
-            spec = conv_spec(m, c, taps, int(node.args[4]), span, self.threads)
+            dilation = int(node.args[4])
+            span = (taps - 1) * dilation
+            if (
+                c % HC_VW
+                or self._shape(args[1]) != [1, 1, span, c]
+                or self._shape(args[2]) != [taps, c]
+            ):
+                raise RuntimeError(
+                    "k3_w4: causal_conv1d: needs channels a multiple of "
+                    f"{HC_VW} and a state [1, 1, (K - 1) * dilation, C]; got "
+                    f"x {[m, c]}, state {self._shape(args[1])}, w "
+                    f"{self._shape(args[2])}, dilation {dilation}"
+                )
+            spec = conv_spec(m, c, taps, dilation, span, self.threads)
             self._call_for(node, spec, args, written=[1])
 
     def _call_for(self, node, spec, args, written=()):
@@ -1009,6 +1043,11 @@ class _Rewriter:
             ):
                 continue
             x, w = str(node.args[0]), str(node.args[1])
+            # the weight is repacked (padded, concatenated): only when this
+            # matmul is its only consumer (a weight shared with another
+            # matmul or operation keeps its layout, and its MatmulOps)
+            if set(self.g.node_table[w]._children) != {node.name}:
+                continue
             wshape = self._shape(w)
             if len(self._shape(x)) != 2 or len(wshape) != 2 or wshape[1] < 2:
                 continue
@@ -4431,9 +4470,11 @@ def _conv_fn(ty, spec):
 
     with ir.InsertionPoint(fn.entry):
         o = _alloc(out)
-        nvalid = arith.IndexCastOp(
-            ty.index, memref.LoadOp(nv, [fn.idx(0)]).result
-        ).result
+        # n_valid clamped to [0, m]: the state never reads past the rows
+        nraw = memref.LoadOp(nv, [fn.idx(0)]).result
+        nraw = arith.MaxSIOp(nraw, fn.const(ty.i64, 0)).result
+        nraw = arith.MinSIOp(nraw, fn.const(ty.i64, m)).result
+        nvalid = arith.IndexCastOp(ty.index, nraw).result
         body, (it,) = _parallel(fn, [fn.idx(m * chunks)])
         with ir.InsertionPoint(body):
             t = _divui(it, fn.idx(chunks))
