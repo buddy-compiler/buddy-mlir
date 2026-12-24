@@ -1096,6 +1096,17 @@ class _Rewriter:
             ):
                 continue
             g = self.kernels[node.call_func_name]
+            post = self.kernels[x.call_func_name]
+            # the same groups (else the fused kernel reads inject with the
+            # norm's group count)
+            if any(g[key] != post[key] for key in ("m", "groups", "h")):
+                continue
+            # the fused call takes the place of hc_post: the norm's weight
+            # must be defined before it (not computed from its result)
+            w = self.g.node_table.get(str(node.args[1]))
+            body = self.g.body
+            if w in body and body.index(w) > body.index(x):
+                continue
             shape = list(x.tensor_meta["shape"])
             spec = hcpg_spec(
                 g["m"], g["groups"], g["h"], g["eps"], self.threads

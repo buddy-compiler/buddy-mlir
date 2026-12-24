@@ -4,8 +4,10 @@
 # hyper_connection.py): group_rms_norm, hc_mix_inject and hc_post become
 # one kernel call each (rewrite_hyper_connections), and an hc_post whose
 # result feeds a group_rms_norm becomes one call computing both
-# (fuse_hcpost_grms, two results). The kernels of the specs build and
-# verify. Shapes the kernels do not take are refused with a message.
+# (fuse_hcpost_grms, two results), unless the two group the values
+# differently or the norm's weight is computed from the hc_post result. The
+# kernels of the specs build and verify. Shapes the kernels do not take are
+# refused with a message.
 
 import torch
 from buddy.compiler import hyper_connection as hc
@@ -103,3 +105,58 @@ try:
 except RuntimeError as e:
     print("refused:", str(e).split(",")[0])
 # CHECK-NEXT: refused: k3_w4: GroupRMSNormOp: needs G groups of H values
+
+
+def rewritten_calls(module, *inputs):
+    with torch.no_grad():
+        (g,) = compiler().importer(module.eval(), *inputs)
+    k3_w4.k3_w4_rewrite(g, T, None, 4)
+    return sorted(
+        n.call_func_name.split("_m")[0]
+        for n in g.body
+        if isinstance(n, CallExternalOp)
+    )
+
+
+class OtherGroups(torch.nn.Module):
+    """hc_post of 2 groups of 64, then a norm of 4 groups of 32."""
+
+    def __init__(self):
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.ones(128))
+
+    def forward(self, hyper, y, inject):
+        post = hc.hc_post(hyper, y, inject)
+        return hc.group_rms_norm(post, self.w, 1e-6, 4)
+
+
+print(
+    "other groups:",
+    rewritten_calls(
+        OtherGroups(),
+        torch.randn(T, 128),
+        torch.randn(T, 64),
+        torch.randn(T, 2),
+    ),
+)
+# CHECK-NEXT: other groups: ['k3_grms', 'k3_hcpost']
+
+
+class WeightFromPost(torch.nn.Module):
+    """The norm's weight computed from the hc_post result."""
+
+    def forward(self, hyper, y, inject):
+        post = hc.hc_post(hyper, y, inject)
+        return hc.group_rms_norm(post, post.mean(dim=0), 1e-6, G)
+
+
+print(
+    "weight from post:",
+    rewritten_calls(
+        WeightFromPost(),
+        torch.randn(T, G * H),
+        torch.randn(T, H),
+        torch.randn(T, G),
+    ),
+)
+# CHECK-NEXT: weight from post: ['k3_grms', 'k3_hcpost']
