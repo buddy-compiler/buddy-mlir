@@ -4133,14 +4133,11 @@ def scaled_dot_product_flash_attention_for_cpu_op(
     key = symbol_table.get((str(node.args[1]), 0), node.args[1])
     value = symbol_table.get((str(node.args[2]), 0), node.args[2])
 
-    if len(node.args) == 4:
-        dropout_p = node.args[3]
-        assert dropout_p == 0.0
-    if len(node.args) == 5:
-        dropout_p = node.args[3]
-        is_causal = node.args[4]
-        assert dropout_p == 0.0
-        assert is_causal == True
+    dropout_p = node.args[3] if len(node.args) > 3 else 0.0
+    is_causal = bool(
+        node.args[4] if len(node.args) > 4 else node.kwargs.get("is_causal")
+    )
+    assert dropout_p == 0.0
 
     attn_mask = node.kwargs.get("attn_mask", None)
     scale = node.kwargs.get("scale", None)
@@ -4148,6 +4145,14 @@ def scaled_dot_product_flash_attention_for_cpu_op(
     query_shape = query.type.shape
     key_shape = key.type.shape
     value_shape = value.type.shape
+    # One key / value head per query head: grouped heads (SDPA's enable_gqa)
+    # are not lowered here (the importer has transformers repeat them).
+    if key_shape[1] != query_shape[1] or value_shape[1] != query_shape[1]:
+        raise NotImplementedError(
+            "scaled_dot_product_attention: needs as many key / value heads as "
+            f"query heads, got q {list(query_shape)}, k {list(key_shape)}, "
+            f"v {list(value_shape)}"
+        )
     output_shape = list(node.tensor_meta["shape"])
     L, S = query_shape[-2], key_shape[-2]
     scale_factor = (
@@ -4191,6 +4196,18 @@ def scaled_dot_product_flash_attention_for_cpu_op(
                 )
                 attn_mask = tosa.ReshapeOp(attn_mask, attn_mask_operand)
             attn_bias = tosa.AddOp(attn_bias.type, attn_bias, attn_mask).result
+    if is_causal:
+        # is_causal: row i attends to columns 0 .. i (upper-left aligned)
+        causal = numpy.where(
+            numpy.tril(numpy.ones((L, S), dtype=bool)), 0.0, -numpy.inf
+        ).astype(numpy.float32)
+        causal_type = ir.RankedTensorType.get([L, S], ir.F32Type.get())
+        causal_bias = tosa.ConstOp(
+            ir.DenseElementsAttr.get(causal, type=causal_type)
+        ).result
+        if mlir_dtype != ir.F32Type.get():
+            causal_bias = tosa.CastOp(attn_bias.type, causal_bias).result
+        attn_bias = tosa.AddOp(attn_bias.type, attn_bias, causal_bias).result
 
     # Matrix multiplication of query and key
     query_reshape_operand = _create_shape_operand(
