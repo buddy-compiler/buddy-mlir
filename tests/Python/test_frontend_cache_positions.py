@@ -5,6 +5,8 @@
 # pass them (MemRef<long long, 1>), whatever transformers made them
 # (transformers 5.26 makes them scalars): the graph's position inputs are
 # [1]. The examples' importers hand it caches as transformers built them.
+# Arguments that only look like caches (an object with a `layers`
+# attribute) are left alone.
 
 import torch
 from buddy.compiler.frontend import DynamoCompiler
@@ -60,3 +62,17 @@ print(
     [tuple(l.cumulative_length.shape) for l in cache.layers],
 )
 # CHECK-NEXT: layers' positions now: [(1,), (1,)]
+
+# Not transformers caches: untouched, no error.
+from types import SimpleNamespace  # noqa: E402
+
+from buddy.compiler.hf_compat import cache_args_positions_as_1d  # noqa: E402
+
+others = [
+    SimpleNamespace(layers=12),
+    SimpleNamespace(layers=None),
+    torch.zeros(2),
+]
+cache_args_positions_as_1d(others, {"x": SimpleNamespace(layers=[1, 2])})
+print("other arguments:", [o.layers for o in others[:2]])
+# CHECK-NEXT: other arguments: [12, None]

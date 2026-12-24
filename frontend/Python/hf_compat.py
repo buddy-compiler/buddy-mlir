@@ -27,22 +27,40 @@ def cache_positions_as_1d(cache):
     input and an output of the graphs traced with the cache, which the
     runtime and the kernels pass as memref<1xi64>. Call it once the cache's
     layers are allocated; later updates keep the shape. Returns the cache."""
-    for layer in getattr(cache, "layers", []):
+    layers = getattr(cache, "layers", None)
+    if not isinstance(layers, (list, tuple)):
+        return cache
+    for layer in layers:
         n = getattr(layer, "cumulative_length", None)
         if isinstance(n, torch.Tensor) and n.dim() == 0:
             layer.cumulative_length = n.reshape(1)
     return cache
 
 
+def _cache_class():
+    """transformers' Cache base class, or None without transformers (an
+    optional dependency of the frontend)."""
+    try:
+        from transformers.cache_utils import Cache
+    except ImportError:
+        return None
+    return Cache
+
+
 def cache_args_positions_as_1d(args, kwargs):
-    """cache_positions_as_1d on every cache among the arguments of a traced
-    call: a StaticCache, and the self- and cross-attention caches of an
-    EncoderDecoderCache."""
+    """cache_positions_as_1d on every transformers cache among the arguments
+    of a traced call: a StaticCache, and the self- and cross-attention caches
+    of an EncoderDecoderCache. Other arguments are left alone."""
+    cache_class = _cache_class()
+    if cache_class is None:
+        return
     for value in list(args) + list(kwargs.values()):
-        caches = [value] + [
-            getattr(value, name, None)
-            for name in ("self_attention_cache", "cross_attention_cache")
-        ]
-        for cache in caches:
-            if cache is not None and hasattr(cache, "layers"):
+        if not isinstance(value, cache_class):
+            continue
+        for cache in (
+            value,
+            getattr(value, "self_attention_cache", None),
+            getattr(value, "cross_attention_cache", None),
+        ):
+            if isinstance(cache, cache_class):
                 cache_positions_as_1d(cache)
