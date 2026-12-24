@@ -1304,6 +1304,31 @@ class MoEExpertsOp(Op):
         self._op_type = OpType.ReduceType
 
 
+class GatedDeltaRuleOp(Op):
+    """
+    The gated delta rule of a linear-attention layer,
+    buddy::gated_delta_rule (frontend/Python/linear_attention.py): args
+    (q, k, v, g, beta, state), results (o, state'). A backend replaces it
+    with a kernel (graph/transform/k3_w4.py).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class CausalConv1dOp(Op):
+    """
+    buddy::causal_conv1d (frontend/Python/linear_attention.py): args (x,
+    state, w, n_valid, dilation), results (out, state'). A backend replaces
+    it with a kernel.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
 class CumSumOp(Op):
     """
     Cumulative sum operation.

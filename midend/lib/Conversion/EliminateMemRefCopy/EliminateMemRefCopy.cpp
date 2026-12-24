@@ -236,6 +236,30 @@ static LogicalResult forwardReadOnlyCopy(memref::CopyOp copyOp,
   return success();
 }
 
+// Whether the memory of the function argument `root` is used, through
+// `root` or a view, cast or metadata of it, by an operation after `copyOp`
+// other than `copyOp` itself.
+static bool isUsedAfter(Value root, Operation *copyOp, DominanceInfo &dom) {
+  SmallVector<Value> worklist = {root};
+  while (!worklist.empty()) {
+    Value value = worklist.pop_back_val();
+    for (Operation *user : value.getUsers()) {
+      if (user == copyOp)
+        continue;
+      if (isa<ViewLikeOpInterface, memref::CastOp,
+              memref::ExtractStridedMetadataOp>(user)) {
+        for (Value result : user->getResults())
+          if (isa<BaseMemRefType>(result.getType()))
+            worklist.push_back(result);
+        continue;
+      }
+      if (dom.properlyDominates(copyOp, user))
+        return true;
+    }
+  }
+  return false;
+}
+
 // Pattern to eliminate memref.copy from function arguments to allocations
 struct EliminateMemRefCopyPattern : public OpRewritePattern<memref::CopyOp> {
   using OpRewritePattern<memref::CopyOp>::OpRewritePattern;
@@ -299,6 +323,14 @@ struct EliminateMemRefCopyPattern : public OpRewritePattern<memref::CopyOp> {
       return forwardReadOnlyCopy(copyOp, allocOp, rewriter);
     if (!isHandedBack(allocResult))
       return failure();
+    // Writing the allocation's updates into the argument would also change
+    // what is read from the argument after the copy (the old state of an
+    // in-place kernel, still read by the caller's graph): keep the copy.
+    {
+      DominanceInfo argDominance(copyOp->getParentOp());
+      if (isUsedAfter(sourceRoot, copyOp.getOperation(), argDominance))
+        return failure();
+    }
 
     // Verify that the types are compatible (same shape and element type)
     auto sourceType = dyn_cast<MemRefType>(source.getType());

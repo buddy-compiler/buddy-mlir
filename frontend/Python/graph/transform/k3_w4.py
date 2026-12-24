@@ -67,8 +67,10 @@ from ..operation import (
     AddMMOp,
     AmaxOp,
     CallExternalOp,
+    CausalConv1dOp,
     DivOp,
     ExpOp,
+    GatedDeltaRuleOp,
     GetItemOp,
     IndexPutOp,
     MatmulOp,
@@ -456,15 +458,24 @@ class _Rewriter:
             return 1, 2, 0
         return None
 
-    def is_linear(self, node):
+    def is_linear(self, node, tiled=True):
+        """x W with a parameter W. With `tiled`, only a Linear the int4
+        kernels compute: W [K, N] with K a multiple of G and N of NB (the
+        tiles); the others (a few columns: a gate, the decay of a
+        linear-attention layer) stay f32 MatmulOps."""
         pos = self._weight_arg(node)
         if pos is None:
             return False
         w = str(node.args[pos[1]])
-        return (
+        if not (
             isinstance(self.g.node_table.get(w), PlaceholderOp)
             and self.param_index(w) is not None
-        )
+        ):
+            return False
+        if not tiled:
+            return True
+        shape = self._shape(w)
+        return len(shape) == 2 and shape[0] % G == 0 and shape[1] % NB == 0
 
     # -- rewrites -----------------------------------------------------------
 
@@ -657,7 +668,7 @@ class _Rewriter:
             return None
         if (
             not isinstance(router, MatmulOp)
-            or not self.is_linear(router)
+            or not self.is_linear(router, tiled=False)
             or self._unview(str(router.args[0])) != self._unview(x)
             or self._shape(str(router.args[1])) != [self._shape(x)[-1], experts]
         ):
@@ -900,6 +911,178 @@ class _Rewriter:
             self.getitem(vput, call, 3, cshape)
             self.getitem(out, call, 0, [m, heads * dim])
 
+    def rewrite_gated_delta_rule(self):
+        """buddy::gated_delta_rule (frontend linear_attention.py) -> the
+        "gdr" kernel, which updates the state in place."""
+        for node in list(self.g.body):
+            if not isinstance(node, GatedDeltaRuleOp):
+                continue
+            if self.PREFIX != "k3":
+                raise RuntimeError(f"{self.PREFIX}_w4: no gated delta rule")
+            # q, k, v, g, beta, state, z, norm weight; eps
+            args = [str(a) for a in node.args[:8]]
+            m, qk = self._shape(args[0])
+            sshape = self._shape(args[5])
+            if len(sshape) != 4 or sshape[0] != 1:
+                raise RuntimeError(
+                    "k3_w4: gated_delta_rule: the state must be [1, Hv, Dk, "
+                    f"Dv], got {sshape}"
+                )
+            _, hv, dk, dv = sshape
+            hk = qk // dk
+            if (
+                dk % G
+                or dv % G
+                or qk % dk
+                or hv % hk
+                or self._shape(args[1]) != [m, qk]
+                or self._shape(args[2]) != [m, hv * dv]
+                or self._shape(args[3]) != [m, hv]
+                or self._shape(args[4]) != [m, hv]
+                or self._shape(args[6]) != [m, hv * dv]
+                or self._shape(args[7]) != [dv]
+            ):
+                raise RuntimeError(
+                    "k3_w4: gated_delta_rule: needs Dk and Dv multiples of "
+                    f"{G}, q / k [T, Hk * Dk], v / z [T, Hv * Dv], g / beta "
+                    f"[T, Hv], norm_w [Dv], Hv a multiple of Hk; got q "
+                    f"{[m, qk]}, k {self._shape(args[1])}, v "
+                    f"{self._shape(args[2])}, g {self._shape(args[3])}, beta "
+                    f"{self._shape(args[4])}, z {self._shape(args[6])}, "
+                    f"norm_w {self._shape(args[7])}, state {sshape}"
+                )
+            spec = gdr_spec(
+                m, qk // dk, hv, dk, dv, self.threads, float(node.args[8])
+            )
+            self.kernels[spec["name"]] = spec
+            call = CallExternalOp(
+                call_func_name=spec["name"],
+                args=args,
+                args_index=[0] * len(args),
+                tensor_meta={
+                    "shape": [[m, hv * dv], sshape],
+                    "dtype": [TensorDType.Float32] * 2,
+                },
+                name=node.name,
+                written_args=[5],
+            )
+            self.replace(node, call)
+            self.link(call, args)
+
+    def rewrite_causal_conv1d(self):
+        """buddy::causal_conv1d (frontend linear_attention.py) -> the "conv"
+        kernel (_conv_fn), which updates the state in place."""
+        for node in list(self.g.body):
+            if not isinstance(node, CausalConv1dOp):
+                continue
+            if self.PREFIX != "k3":
+                raise RuntimeError(f"{self.PREFIX}_w4: no causal convolution")
+            args = [str(a) for a in node.args[:4]]
+            m, c = self._shape(args[0])
+            taps = self._shape(args[2])[0]
+            dilation = int(node.args[4])
+            span = (taps - 1) * dilation
+            if (
+                c % HC_VW
+                or self._shape(args[1]) != [1, 1, span, c]
+                or self._shape(args[2]) != [taps, c]
+            ):
+                raise RuntimeError(
+                    "k3_w4: causal_conv1d: needs channels a multiple of "
+                    f"{HC_VW} and a state [1, 1, (K - 1) * dilation, C]; got "
+                    f"x {[m, c]}, state {self._shape(args[1])}, w "
+                    f"{self._shape(args[2])}, dilation {dilation}"
+                )
+            spec = conv_spec(m, c, taps, dilation, span, self.threads)
+            self._call_for(node, spec, args, written=[1])
+
+    def _call_for(self, node, spec, args, written=()):
+        """Put a call of the kernel `spec` with `args` in place of `node`
+        (same name and results: getitems of a node of several results stay
+        as they are)."""
+        self.kernels[spec["name"]] = spec
+        shape = node.tensor_meta["shape"]
+        multi = isinstance(shape, (list, tuple)) and isinstance(
+            shape[0], (list, tuple, torch.Size)
+        )
+        shapes = [list(x) for x in shape] if multi else [list(shape)]
+        call = CallExternalOp(
+            call_func_name=spec["name"],
+            args=args,
+            args_index=[0] * len(args),
+            tensor_meta={
+                "shape": shapes if multi else shapes[0],
+                "dtype": (
+                    [TensorDType.Float32] * len(shapes)
+                    if multi
+                    else TensorDType.Float32
+                ),
+            },
+            name=node.name,
+            written_args=list(written),
+        )
+        self.replace(node, call)
+        self.link(call, args)
+
+    # Whether rewrite_narrow runs (the K3 kernels have _narrow_fn).
+    NARROW_KERNELS = True
+
+    def rewrite_narrow(self):
+        """The f32 Linears of a few columns that the int4 kernels leave (the
+        decay and gate inputs of the linear-attention layers) -> one f32
+        kernel (_narrow_fn) per input, for the Linears of that input
+        together: as MatmulOps they ran serially. Their weights are
+        concatenated, each padded to whole vectors of HC_VW columns. A
+        Linear of one column stays: a graph of one row computes it as a
+        product and a sum (Qwen4's shared-expert gate), and the weights are
+        shared by the prefill and decode graphs."""
+        if not self.NARROW_KERNELS:
+            return
+        groups = {}
+        for node in self.g.body:
+            if not (
+                isinstance(node, MatmulOp)
+                and node.name not in self.keep_f32
+                and self.is_linear(node, tiled=False)
+                and not self.is_linear(node)
+            ):
+                continue
+            x, w = str(node.args[0]), str(node.args[1])
+            # the weight is repacked (padded, concatenated): only when this
+            # matmul is its only consumer (a weight shared with another
+            # matmul or operation keeps its layout, and its MatmulOps)
+            if set(self.g.node_table[w]._children) != {node.name}:
+                continue
+            wshape = self._shape(w)
+            if len(self._shape(x)) != 2 or len(wshape) != 2 or wshape[1] < 2:
+                continue
+            groups.setdefault(x, []).append(node)
+        for x, nodes in groups.items():
+            ws = [str(n.args[1]) for n in nodes]
+            mats = [self.weight(w) for w in ws]
+            m, k = self._shape(x)
+            ns = [mm.shape[1] for mm in mats]
+            packed = numpy.concatenate(
+                [
+                    numpy.pad(mm, ((0, 0), (0, -n % HC_VW)))
+                    for mm, n in zip(mats, ns)
+                ],
+                axis=1,
+            ).astype(numpy.float32)
+            self.set_param(ws[0], packed, TensorDType.Float32)
+            spec = narrow_spec(m, k, ns, self.threads)
+            if len(nodes) == 1:
+                self._call_for(nodes[0], spec, [x, ws[0]])
+                continue
+            for n in nodes:
+                self.unlink(n)
+                n._parents = []
+            call = self.call(spec, [x, ws[0]], [(m, n) for n in ns], nodes[0])
+            for i, n in enumerate(nodes):
+                self.getitem(n, call, i, [m, ns[i]])
+            for w in ws[1:]:
+                self.drop_param(w)
+
     def _rmsnorm_of(self, name):
         """If `name` is view(w * (x * rsqrt(mean(x^2) + eps))) with a
         parameter w, return (x, w, eps), else None."""
@@ -1107,6 +1290,9 @@ def k3_w4_rewrite(
     rw.rewrite_moe()
     rw.rewrite_plain()
     rw.rewrite_attention(pos_input)
+    rw.rewrite_gated_delta_rule()
+    rw.rewrite_causal_conv1d()
+    rw.rewrite_narrow()
     rw.fuse_rmsnorm()
     rw.fuse_residual()
     rw.remove_dead()
@@ -3934,6 +4120,399 @@ def _declare(ty, name, types, results=()):
     op.attributes["sym_visibility"] = ir.StringAttr.get("private")
 
 
+# Hyper-connection and convolution kernels: columns per vector (one f32
+# register at VLEN 1024).
+HC_VW = 32
+
+
+def _eps_name(eps: float) -> str:
+    """eps as a part of a symbol name: 1e-06 -> 1em06."""
+    return repr(float(eps)).replace(".", "p").replace("-", "m").replace("+", "")
+
+
+def gdr_spec(m, hk, hv, dk, dv, threads, eps) -> dict:
+    """The gated delta rule of a linear-attention layer and the gated
+    RMSNorm of its output (buddy::gated_delta_rule, frontend
+    linear_attention.py) over m tokens."""
+    return {
+        "name": f"k3_gdr_m{m}_hk{hk}_hv{hv}_dk{dk}_dv{dv}_e{_eps_name(eps)}",
+        "kind": "gdr",
+        "m": m,
+        "hk": hk,
+        "hv": hv,
+        "dk": dk,
+        "dv": dv,
+        "eps": eps,
+        "threads": threads,
+    }
+
+
+def _gdr_fn(ty, spec):
+    """The gated delta rule (frontend linear_attention.py) with the state
+    S [1, hv, dk, dv] updated in place:
+
+      args q, k [m, hk * dk], v [m, hv * dv], g, beta [m, hv], S,
+           z [m, hv * dv], norm weight [dv]
+      -> o [m, hv * dv], S
+
+    The value heads are the work items (spread over the threads); a head
+    runs its tokens in order. For token t, with qn / kn the L2-normalized
+    q / k of the head's key head (qn scaled by dk^-1/2) and e = exp(g):
+
+      pass 1: S[i] = e S[i], u += kn[i] S[i]           (rows i of S, dv wide)
+      delta = beta (v - u)
+      pass 2: S[i] += kn[i] delta, o += qn[i] S[i]
+
+    One pass over S per token: the pass 2 of token t with the pass 1 of
+    token t + 1 (the same arithmetic per element, in the same order). qn /
+    kn are kept per head in scratch rows (the current token's and the
+    next's), read as scalars. The output
+    o of each head is then RMS-normalized, scaled by the norm weight and by
+    sigmoid(z) (the gated RMSNorm of the layer)."""
+    m, hk, hv, dk, dv = (spec[x] for x in ("m", "hk", "hv", "dk", "dv"))
+    rep = hv // hk
+    assert hv % hk == 0 and dk % G == 0 and dv % G == 0, spec
+    out = _memref([m, hv * dv], ty.f32)
+    sres = _memref([1, hv, dk, dv], ty.f32)
+    fn = _Fn(
+        spec["name"],
+        [ty.mat, ty.mat, ty.mat, ty.mat, ty.mat, ty.cache, ty.mat, ty.row],
+        [out, sres],
+    )
+    q, k, v, g, beta, st, z, nw = fn.args
+    vk, vv = _vec(dk, ty.f32), _vec(dv, ty.f32)
+    f0 = fn.const(ty.f32, 0.0)
+    with ir.InsertionPoint(fn.entry):
+        o = _alloc(out)
+        qs = _alloc(_memref([hv, 2, dk], ty.f32))
+        ks = _alloc(_memref([hv, 2, dk], ty.f32))
+        body, (h,) = _parallel(fn, [fn.idx(hv)])
+        with ir.InsertionPoint(body):
+            kh = _divui(h, fn.idx(rep))
+            kcol = _muli(kh, fn.idx(dk))
+            vcol = _muli(h, fn.idx(dv))
+
+            def l2(src, t, scale):
+                x = _read(vk, src, [t, kcol], f0)
+                ss = _reduce(ty.f32, "add", _mulf(x, x), reassoc=True)
+                r = math.RsqrtOp(_addf(ss, fn.const(ty.f32, 1e-6))).result
+                if scale != 1.0:
+                    r = _mulf(r, fn.const(ty.f32, scale))
+                return _mulf(x, _bcast(vk, r))
+
+            def prepare(t, slot):
+                """qn / kn of token t into scratch slot `slot`; its decay."""
+                vector.StoreOp(l2(q, t, dk**-0.5), qs, [h, slot, fn.idx(0)])
+                vector.StoreOp(l2(k, t, 1.0), ks, [h, slot, fn.idx(0)])
+                return _bcast(
+                    vv, math.ExpOp(memref.LoadOp(g, [t, h]).result).result
+                )
+
+            def kq(slot, i, src):
+                return _bcast(vv, memref.LoadOp(src, [h, slot, i]).result)
+
+            def pass1(slot, ev):
+                """S[i] = e S[i], u += kn[i] S[i]."""
+                p1 = scf.ForOp(
+                    fn.idx(0), fn.idx(dk), fn.idx(1), [fn.const(vv, 0.0)]
+                )
+                with ir.InsertionPoint(p1.body):
+                    i = p1.induction_variable
+                    at = [fn.idx(0), h, i, fn.idx(0)]
+                    row = _mulf(_read(vv, st, at, f0), ev)
+                    _write(row, st, at)
+                    scf.YieldOp(
+                        [_fma(kq(slot, i, ks), row, p1.inner_iter_args[0])]
+                    )
+                return p1.results[0]
+
+            def finish(t, ov):
+                """The gated RMSNorm of the head's output of token t."""
+                ss = _reduce(ty.f32, "add", _mulf(ov, ov), reassoc=True)
+                rinv = math.RsqrtOp(
+                    _addf(
+                        _divf(ss, fn.const(ty.f32, float(dv))),
+                        fn.const(ty.f32, spec["eps"]),
+                    )
+                ).result
+                ov = _mulf(
+                    _mulf(ov, _bcast(vv, rinv)), _read(vv, nw, [fn.idx(0)], f0)
+                )
+                ov = _mulf(
+                    ov, _sigmoid(fn, ty, _read(vv, z, [t, vcol], f0), dv)
+                )
+                vector.StoreOp(ov, o, [t, vcol])
+
+            def delta_of(t, u):
+                bt = _bcast(vv, memref.LoadOp(beta, [t, h]).result)
+                return _mulf(_subf(_read(vv, v, [t, vcol], f0), u), bt)
+
+            # token 0's pass 1; then per token t its pass 2 fused with the
+            # pass 1 of token t + 1 (one pass over S per token: each row
+            # updated, read into o, decayed and read into the next u, the
+            # same arithmetic in the same order), the last token's pass 2
+            # alone
+            u0 = pass1(fn.idx(0), prepare(fn.idx(0), fn.idx(0)))
+            tl = scf.ForOp(fn.idx(0), fn.idx(m - 1), fn.idx(1), [u0])
+            with ir.InsertionPoint(tl.body):
+                t = tl.induction_variable
+                cur = arith.RemUIOp(t, fn.idx(2)).result
+                nxt = _subi(fn.idx(1), cur)
+                delta = delta_of(t, tl.inner_iter_args[0])
+                ev = prepare(_addi(t, fn.idx(1)), nxt)
+                p2 = scf.ForOp(
+                    fn.idx(0), fn.idx(dk), fn.idx(1), [fn.const(vv, 0.0)] * 2
+                )
+                with ir.InsertionPoint(p2.body):
+                    i = p2.induction_variable
+                    at = [fn.idx(0), h, i, fn.idx(0)]
+                    row = _fma(kq(cur, i, ks), delta, _read(vv, st, at, f0))
+                    ov = _fma(kq(cur, i, qs), row, p2.inner_iter_args[0])
+                    row = _mulf(row, ev)
+                    _write(row, st, at)
+                    un = _fma(kq(nxt, i, ks), row, p2.inner_iter_args[1])
+                    scf.YieldOp([ov, un])
+                finish(t, p2.results[0])
+                scf.YieldOp([p2.results[1]])
+            last = fn.idx(m - 1)
+            lslot = fn.idx((m - 1) % 2)
+            delta = delta_of(last, tl.results[0])
+            p2 = scf.ForOp(
+                fn.idx(0), fn.idx(dk), fn.idx(1), [fn.const(vv, 0.0)]
+            )
+            with ir.InsertionPoint(p2.body):
+                i = p2.induction_variable
+                at = [fn.idx(0), h, i, fn.idx(0)]
+                row = _fma(kq(lslot, i, ks), delta, _read(vv, st, at, f0))
+                _write(row, st, at)
+                scf.YieldOp(
+                    [_fma(kq(lslot, i, qs), row, p2.inner_iter_args[0])]
+                )
+            finish(last, p2.results[0])
+            scf.ReduceOp([], 0)
+        memref.DeallocOp(qs)
+        memref.DeallocOp(ks)
+        func.ReturnOp([o, memref.CastOp(sres, st).result])
+
+
+def _sigmoid(fn, ty, x, lanes):
+    """sigmoid(x) = 1 / (1 + exp(-x)) for vector<lanes x f32>."""
+    vf = _vec(lanes, ty.f32)
+    one = fn.const(vf, 1.0)
+    return _divf(one, _addf(one, _exp(fn, ty, arith.NegFOp(x).result, lanes)))
+
+
+# Narrow f32 Linears (_narrow_fn): rows per work item.
+NARROW_RB = 8
+
+
+def narrow_spec(m, k, ns, threads) -> dict:
+    """f32 rows x [m, k] times f32 weights [k, n] for each n of ns, the
+    weights concatenated, each padded to whole vectors of HC_VW columns
+    (k3_w4_rewrite rewrite_narrow): one output [m, n] per weight."""
+    return {
+        "name": f"k3_narrow_m{m}_k{k}_n{'_'.join(str(n) for n in ns)}",
+        "kind": "narrow",
+        "m": m,
+        "k": k,
+        "ns": list(ns),
+        "threads": threads,
+    }
+
+
+def _narrow_split(spec):
+    """(rows per work item, parts of K): items of NARROW_RB rows (all the
+    rows when m is not a multiple), and K split into parts so that there
+    are about `threads` items (one row: one part of K per thread)."""
+    m, k, threads = spec["m"], spec["k"], spec["threads"]
+    rb = NARROW_RB if m % NARROW_RB == 0 else m
+    ks = max(1, threads // (m // rb))
+    while k % ks:
+        ks -= 1
+    return rb, ks
+
+
+def _narrow_fn(ty, spec):
+    """y_i = x W_i for each weight of _narrow_spec. A work item multiplies
+    its rows by its part of K, one weight row (all the columns) at a time;
+    with K split, the parts are added up after the parallel loop."""
+    m, k, ns = spec["m"], spec["k"], spec["ns"]
+    pads = [n + (-n % HC_VW) for n in ns]
+    nv = sum(pads) // HC_VW
+    starts = [sum(pads[:i]) for i in range(len(ns))]
+    rb, ks = _narrow_split(spec)
+    kc = k // ks
+    outs = [_memref([m, n], ty.f32) for n in ns]
+    fn = _Fn(spec["name"], [ty.mat, ty.mat], outs)
+    x, w = fn.args
+    vf = _vec(HC_VW, ty.f32)
+    f0 = fn.const(ty.f32, 0.0)
+    inb = ir.ArrayAttr.get([ir.BoolAttr.get(False)])
+
+    def store(v, row, j):
+        """Vector j of the concatenated columns into its output (the
+        columns past n of a padded vector are not written)."""
+        i = max(i for i in range(len(ns)) if starts[i] <= j * HC_VW)
+        vector.TransferWriteOp(
+            None,
+            v,
+            ys[i],
+            [row, fn.idx(j * HC_VW - starts[i])],
+            ir.AffineMap.get_minor_identity(2, 1),
+            inb,
+        )
+
+    with ir.InsertionPoint(fn.entry):
+        ys = [_alloc(o) for o in outs]
+        part = _alloc(_memref([ks, m, nv * HC_VW], ty.f32)) if ks > 1 else None
+        body, (it,) = _parallel(fn, [fn.idx(m // rb * ks)])
+        with ir.InsertionPoint(body):
+            kp = arith.RemUIOp(it, fn.idx(ks)).result
+            r0 = _muli(_divui(it, fn.idx(ks)), fn.idx(rb))
+            k0 = _muli(kp, fn.idx(kc))
+            loop = scf.ForOp(
+                fn.idx(0),
+                fn.idx(kc),
+                fn.idx(1),
+                [fn.const(vf, 0.0)] * (rb * nv),
+            )
+            with ir.InsertionPoint(loop.body):
+                kk = _addi(k0, loop.induction_variable)
+                wv = [
+                    vector.LoadOp(vf, w, [kk, fn.idx(j * HC_VW)]).result
+                    for j in range(nv)
+                ]
+                acc = list(loop.inner_iter_args)
+                new = []
+                for r in range(rb):
+                    xr = memref.LoadOp(x, [_addi(r0, fn.idx(r)), kk]).result
+                    xs = _bcast(vf, xr)
+                    new += [_fma(xs, wv[j], acc[r * nv + j]) for j in range(nv)]
+                scf.YieldOp(new)
+            for r in range(rb):
+                row = _addi(r0, fn.idx(r))
+                for j in range(nv):
+                    v = loop.results[r * nv + j]
+                    if part is None:
+                        store(v, row, j)
+                    else:
+                        vector.StoreOp(v, part, [kp, row, fn.idx(j * HC_VW)])
+            scf.ReduceOp([], 0)
+        if part is not None:
+            rl = scf.ForOp(fn.idx(0), fn.idx(m), fn.idx(1))
+            with ir.InsertionPoint(rl.body):
+                row = rl.induction_variable
+                for j in range(nv):
+                    col = fn.idx(j * HC_VW)
+                    s = vector.LoadOp(vf, part, [fn.idx(0), row, col]).result
+                    for p in range(1, ks):
+                        s = _addf(
+                            s,
+                            vector.LoadOp(
+                                vf, part, [fn.idx(p), row, col]
+                            ).result,
+                        )
+                    store(s, row, j)
+                scf.YieldOp([])
+            memref.DeallocOp(part)
+        func.ReturnOp(ys)
+
+
+def conv_spec(m, c, taps, dilation, span, threads) -> dict:
+    """buddy::causal_conv1d (frontend hyper_connection.py): m rows of c
+    channels, `taps` taps `dilation` rows apart, a state of `span` rows."""
+    assert span == (taps - 1) * dilation, (taps, dilation, span)
+    return {
+        "name": f"k3_conv_m{m}_c{c}_k{taps}_d{dilation}",
+        "kind": "conv",
+        "m": m,
+        "c": c,
+        "taps": taps,
+        "dilation": dilation,
+        "span": span,
+        "threads": threads,
+    }
+
+
+CONV_VECS = 8  # vectors of HC_VW columns per convolution work item
+
+
+def _conv_fn(ty, spec):
+    """The causal depthwise convolution with silu of m rows x [m, c] after
+    the state S [1, 1, span, c], the weight w [taps, c], updating S in
+    place to the span inputs before row n_valid:
+
+      args x, S, w, n_valid -> out [m, c], S
+
+    The (row, chunk of CONV_VECS vectors of columns) pairs are spread over
+    the threads, each reading its rows' inputs where they are (x, or S for
+    the rows before x: rows, not columns, are contiguous); then the column
+    chunks write the new S (after every read of the old one)."""
+    m, c, taps, d, span = (
+        spec[x] for x in ("m", "c", "taps", "dilation", "span")
+    )
+    assert c % HC_VW == 0, spec
+    out = _memref([m, c], ty.f32)
+    sres = _memref([1, 1, span, c], ty.f32)
+    fn = _Fn(spec["name"], [ty.mat, ty.cache, ty.mat, ty.pos], [out, sres])
+    x, st, w, nv = fn.args
+    vf = _vec(HC_VW, ty.f32)
+    f0 = fn.const(ty.f32, 0.0)
+    z = fn.idx(0)
+    nvec = c // HC_VW
+    cv = max(v for v in range(1, CONV_VECS + 1) if nvec % v == 0)
+    chunks = nvec // cv
+
+    def input_row(i, col):
+        """Row i of [S; x] (i < span: S) at col."""
+        in_state = arith.CmpIOp(arith.CmpIPredicate.ult, i, fn.idx(span)).result
+        br = scf.IfOp(in_state, [vf], has_else=True)
+        with ir.InsertionPoint(br.then_block):
+            scf.YieldOp([_read(vf, st, [z, z, i, col], f0)])
+        with ir.InsertionPoint(br.else_block):
+            scf.YieldOp([_read(vf, x, [_subi(i, fn.idx(span)), col], f0)])
+        return br.result
+
+    with ir.InsertionPoint(fn.entry):
+        o = _alloc(out)
+        # n_valid clamped to [0, m]: the state never reads past the rows
+        nraw = memref.LoadOp(nv, [fn.idx(0)]).result
+        nraw = arith.MaxSIOp(nraw, fn.const(ty.i64, 0)).result
+        nraw = arith.MinSIOp(nraw, fn.const(ty.i64, m)).result
+        nvalid = arith.IndexCastOp(ty.index, nraw).result
+        body, (it,) = _parallel(fn, [fn.idx(m * chunks)])
+        with ir.InsertionPoint(body):
+            t = _divui(it, fn.idx(chunks))
+            c0 = _muli(
+                arith.RemUIOp(it, fn.idx(chunks)).result, fn.idx(cv * HC_VW)
+            )
+            for v in range(cv):
+                col = _addi(c0, fn.idx(v * HC_VW))
+                acc = fn.const(vf, 0.0)
+                for j in range(taps):
+                    wv = _read(vf, w, [fn.idx(j), col], f0)
+                    acc = _fma(input_row(_addi(t, fn.idx(j * d)), col), wv, acc)
+                vector.StoreOp(
+                    _mulf(acc, _sigmoid(fn, ty, acc, HC_VW)), o, [t, col]
+                )
+            scf.ReduceOp([], 0)
+        # the new state: rows n_valid .. n_valid + span - 1 of [S; x], read
+        # (all of them) before any is written: S rows move down
+        body, (ch,) = _parallel(fn, [fn.idx(chunks)])
+        with ir.InsertionPoint(body):
+            c0 = _muli(ch, fn.idx(cv * HC_VW))
+            for v in range(cv):
+                col = _addi(c0, fn.idx(v * HC_VW))
+                rows = [
+                    input_row(_addi(nvalid, fn.idx(s_)), col)
+                    for s_ in range(span)
+                ]
+                for s_, fv in enumerate(rows):
+                    _write(fv, st, [z, z, fn.idx(s_), col])
+            scf.ReduceOp([], 0)
+        func.ReturnOp([o, memref.CastOp(sres, st).result])
+
+
 def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
     """The module of the kernels `specs` (k3_w4_rewrite) describe, in the
     active context; verified. part "main": the kernels, with the RVV tiles
@@ -3979,6 +4558,12 @@ def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
                     _ime_tile_fn(ty, s)
             elif s["kind"] == "moe":
                 _moe_fn(ty, s)
+            elif s["kind"] == "gdr":
+                _gdr_fn(ty, s)
+            elif s["kind"] == "narrow":
+                _narrow_fn(ty, s)
+            elif s["kind"] == "conv":
+                _conv_fn(ty, s)
             elif s["kind"] == "attn":
                 if s["m"] == 1:
                     _attn_decode_vir_fn(ty, s)

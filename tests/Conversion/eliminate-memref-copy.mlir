@@ -172,6 +172,18 @@ module {
     return %v : f32
   }
 
+  // The argument is read after the copy: replacing the updated and returned
+  // allocation by it would make that read see the update. The copy stays.
+  func.func @test_argument_read_after_kept(%arg0: memref<4xf32, strided<[?], offset: ?>>) -> (memref<4xf32>, f32) {
+    %c0 = arith.constant 0 : index
+    %cst = arith.constant 1.0 : f32
+    %alloc = memref.alloc() : memref<4xf32>
+    memref.copy %arg0, %alloc : memref<4xf32, strided<[?], offset: ?>> to memref<4xf32>
+    memref.store %cst, %alloc[%c0] : memref<4xf32>
+    %old = memref.load %arg0[%c0] : memref<4xf32, strided<[?], offset: ?>>
+    return %alloc, %old : memref<4xf32>, f32
+  }
+
   // Both allocations are snapshots. Replacing them with the function
   // arguments would turn the second write into a read of the already modified
   // first argument and break swap semantics.
@@ -300,6 +312,13 @@ module {
 // CHECK: memref.alloc
 // CHECK: memref.copy %arg0
 // CHECK: call @update_in_place
+// CHECK: return
+
+// CHECK-LABEL: func.func @test_argument_read_after_kept
+// CHECK: memref.alloc
+// CHECK: memref.copy %arg0
+// CHECK: memref.store
+// CHECK: memref.load %arg0
 // CHECK: return
 
 // CHECK-LABEL: func.func @test_swap_preserves_snapshots
