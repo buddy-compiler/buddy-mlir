@@ -1329,6 +1329,51 @@ class CausalConv1dOp(Op):
         self._op_type = OpType.ReduceType
 
 
+class GroupRMSNormOp(Op):
+    """
+    buddy::group_rms_norm (frontend/Python/hyper_connection.py): args
+    (x, w, eps, groups). A backend replaces it with a kernel.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class HCMixOp(Op):
+    """
+    buddy::hc_mix (frontend/Python/hyper_connection.py): args (up, normed,
+    groups). A backend replaces it with a kernel.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class HCMixInjectOp(Op):
+    """
+    buddy::hc_mix_inject (frontend/Python/hyper_connection.py): args (up,
+    normed, winj, groups), results (mixed, inject). A backend replaces it
+    with a kernel.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class HCPostOp(Op):
+    """
+    buddy::hc_post (frontend/Python/hyper_connection.py): args (hyper, y,
+    inject). A backend replaces it with a kernel.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
 class CumSumOp(Op):
     """
     Cumulative sum operation.

@@ -72,6 +72,10 @@ from ..operation import (
     ExpOp,
     GatedDeltaRuleOp,
     GetItemOp,
+    GroupRMSNormOp,
+    HCMixInjectOp,
+    HCMixOp,
+    HCPostOp,
     IndexPutOp,
     MatmulOp,
     MeanOp,
@@ -996,6 +1000,122 @@ class _Rewriter:
             spec = conv_spec(m, c, taps, dilation, span, self.threads)
             self._call_for(node, spec, args, written=[1])
 
+    def rewrite_hyper_connections(self):
+        """The elementwise operations of hyper-connection residuals (frontend
+        hyper_connection.py) -> one kernel each (_grms_fn, _hcmix_fn,
+        _hcpost_fn), after checking the shapes the kernels take: G groups of
+        H values per row, H a multiple of HC_VW."""
+        for node in list(self.g.body):
+            if not isinstance(
+                node, (GroupRMSNormOp, HCMixOp, HCMixInjectOp, HCPostOp)
+            ):
+                continue
+            if self.PREFIX != "k3":
+                raise RuntimeError(f"{self.PREFIX}_w4: no hyper-connections")
+            if isinstance(node, GroupRMSNormOp):
+                x, w = str(node.args[0]), str(node.args[1])
+                m, width = self._shape(x)
+                groups = int(node.args[3])
+                self._check_hc(
+                    node,
+                    width,
+                    groups,
+                    self._shape(w) == [width],
+                    f"x [T, G * H], w [G * H]; got x {[m, width]}, w "
+                    f"{self._shape(w)}",
+                )
+                spec = grms_spec(
+                    m,
+                    groups,
+                    width // groups,
+                    float(node.args[2]),
+                    self.threads,
+                )
+                self._call_for(node, spec, [x, w])
+            elif isinstance(node, (HCMixOp, HCMixInjectOp)):
+                inject = isinstance(node, HCMixInjectOp)
+                args = [str(a) for a in node.args[: 3 if inject else 2]]
+                m, width = self._shape(args[0])
+                groups = int(node.args[-1])
+                ok = self._shape(args[1]) == [m, width] and (
+                    not inject or self._shape(args[2]) == [groups, width]
+                )
+                self._check_hc(
+                    node,
+                    width,
+                    groups,
+                    ok,
+                    f"up, normed [T, G * H]{', winj [G, G * H]' if inject else ''}; "
+                    f"got {[self._shape(a) for a in args]}",
+                )
+                spec = hcmix_spec(
+                    m, groups, width // groups, inject, self.threads
+                )
+                self._call_for(node, spec, args)
+            else:
+                args = [str(a) for a in node.args[:3]]
+                m, width = self._shape(args[0])
+                groups = self._shape(args[2])[-1]
+                self._check_hc(
+                    node,
+                    width,
+                    groups,
+                    self._shape(args[1]) == [m, width // groups]
+                    and self._shape(args[2]) == [m, groups],
+                    "hyper [T, G * H], y [T, H], inject [T, G]; got "
+                    f"{[self._shape(a) for a in args]}",
+                )
+                spec = hcpost_spec(m, groups, width // groups, self.threads)
+                self._call_for(node, spec, args)
+
+    def _check_hc(self, node, width, groups, ok, shapes):
+        """Refuse a hyper-connection operation whose shapes the kernels do
+        not take."""
+        if not ok or groups <= 0 or width % groups or (width // groups) % HC_VW:
+            raise RuntimeError(
+                f"k3_w4: {type(node).__name__}: needs G groups of H values, H "
+                f"a multiple of {HC_VW}, and {shapes}"
+            )
+
+    def fuse_hcpost_grms(self):
+        """grms(hcpost(hyper, y, inject), w) -> one kernel computing both
+        (_hcpg_fn): the residual stream after a hyper-connection, and its
+        group RMSNorm for the next one, in one pass over each group."""
+        if self.PREFIX != "k3":
+            return
+        for node in list(self.g.body):
+            if not (
+                isinstance(node, CallExternalOp)
+                and node.call_func_name.startswith("k3_grms_")
+            ):
+                continue
+            x = self.g.node_table.get(str(node.args[0]))
+            if not (
+                isinstance(x, CallExternalOp)
+                and x.call_func_name.startswith("k3_hcpost_")
+            ):
+                continue
+            g = self.kernels[node.call_func_name]
+            post = self.kernels[x.call_func_name]
+            # the same groups (else the fused kernel reads inject with the
+            # norm's group count)
+            if any(g[key] != post[key] for key in ("m", "groups", "h")):
+                continue
+            # the fused call takes the place of hc_post: the norm's weight
+            # must be defined before it (not computed from its result)
+            w = self.g.node_table.get(str(node.args[1]))
+            body = self.g.body
+            if w in body and body.index(w) > body.index(x):
+                continue
+            shape = list(x.tensor_meta["shape"])
+            spec = hcpg_spec(
+                g["m"], g["groups"], g["h"], g["eps"], self.threads
+            )
+            args = [str(a) for a in x.args] + [str(node.args[1])]
+            call = self.call(spec, args, [shape, shape], x)
+            self.getitem(x, call, 0, shape)
+            self.getitem(node, call, 1, shape)
+
     def _call_for(self, node, spec, args, written=()):
         """Put a call of the kernel `spec` with `args` in place of `node`
         (same name and results: getitems of a node of several results stay
@@ -1292,7 +1412,9 @@ def k3_w4_rewrite(
     rw.rewrite_attention(pos_input)
     rw.rewrite_gated_delta_rule()
     rw.rewrite_causal_conv1d()
+    rw.rewrite_hyper_connections()
     rw.rewrite_narrow()
+    rw.fuse_hcpost_grms()
     rw.fuse_rmsnorm()
     rw.fuse_residual()
     rw.remove_dead()
@@ -4418,6 +4540,338 @@ def _narrow_fn(ty, spec):
         func.ReturnOp(ys)
 
 
+def grms_spec(m, groups, h, eps, threads) -> dict:
+    """buddy::group_rms_norm (frontend hyper_connection.py): m rows of
+    `groups` groups of h values."""
+    return {
+        "name": f"k3_grms_m{m}_g{groups}_h{h}_e{_eps_name(eps)}",
+        "kind": "grms",
+        "m": m,
+        "groups": groups,
+        "h": h,
+        "eps": eps,
+        "threads": threads,
+    }
+
+
+def _grms_fn(ty, spec):
+    """y = x * rsqrt(mean(x^2 over each group of h) + eps) * w, the (row,
+    group) pairs spread over the threads."""
+    m, groups, h = spec["m"], spec["groups"], spec["h"]
+    assert h % HC_VW == 0, spec
+    out = _memref([m, groups * h], ty.f32)
+    fn = _Fn(spec["name"], [ty.mat, ty.row], [out])
+    x, w = fn.args
+    vf = _vec(HC_VW, ty.f32)
+    f0 = fn.const(ty.f32, 0.0)
+    with ir.InsertionPoint(fn.entry):
+        y = _alloc(out)
+        body, (it,) = _parallel(fn, [fn.idx(m * groups)])
+        with ir.InsertionPoint(body):
+            r = _divui(it, fn.idx(groups))
+            c0 = _muli(arith.RemUIOp(it, fn.idx(groups)).result, fn.idx(h))
+            ss = scf.ForOp(
+                fn.idx(0), fn.idx(h // HC_VW), fn.idx(1), [fn.const(vf, 0.0)]
+            )
+            with ir.InsertionPoint(ss.body):
+                c = _addi(c0, _muli(ss.induction_variable, fn.idx(HC_VW)))
+                xv = _read(vf, x, [r, c], f0)
+                scf.YieldOp([_fma(xv, xv, ss.inner_iter_args[0])])
+            total = _reduce(ty.f32, "add", ss.results[0], reassoc=True)
+            rinv = math.RsqrtOp(
+                _addf(
+                    _divf(total, fn.const(ty.f32, float(h))),
+                    fn.const(ty.f32, spec["eps"]),
+                )
+            ).result
+            rv = _bcast(vf, rinv)
+            sl = scf.ForOp(fn.idx(0), fn.idx(h // HC_VW), fn.idx(1))
+            with ir.InsertionPoint(sl.body):
+                c = _addi(c0, _muli(sl.induction_variable, fn.idx(HC_VW)))
+                xv = _mulf(_read(vf, x, [r, c], f0), rv)
+                vector.StoreOp(_mulf(xv, _read(vf, w, [c], f0)), y, [r, c])
+                scf.YieldOp([])
+            scf.ReduceOp([], 0)
+        func.ReturnOp([y])
+
+
+def hcmix_spec(m, groups, h, inject, threads) -> dict:
+    """buddy::hc_mix / hc_mix_inject (frontend hyper_connection.py)."""
+    return {
+        "name": f"k3_hcmix_m{m}_g{groups}_h{h}" + ("_inj" if inject else ""),
+        "kind": "hcmix",
+        "m": m,
+        "groups": groups,
+        "h": h,
+        "inject": inject,
+        "threads": threads,
+    }
+
+
+def _hcmix_fn(ty, spec):
+    """mixed[r, c] = mean over g of sigmoid(up[r, g h + c]) normed[r, g h + c],
+    the (row, slice of column tiles) pairs spread over the threads; with
+    "inject", also inject[r, j] = 2 sigmoid(sum_k normed[r, k] winj[j, k] /
+    groups): each slice reduces its part of the dot products into a scratch
+    array, which a loop over the rows sums. Many rows: _hcmix_rows."""
+    m, groups, h, inj = spec["m"], spec["groups"], spec["h"], spec["inject"]
+    assert h % HC_VW == 0, spec
+    tiles = h // HC_VW
+    outs = [_memref([m, h], ty.f32)]
+    args = [ty.mat, ty.mat]
+    if inj:
+        outs.append(_memref([m, groups], ty.f32))
+        args.append(ty.mat)
+    fn = _Fn(spec["name"], args, outs)
+    up, nx = fn.args[:2]
+    vf = _vec(HC_VW, ty.f32)
+    f0 = fn.const(ty.f32, 0.0)
+    if m >= 4 * spec["threads"]:
+        _hcmix_rows(fn, ty, spec, outs)
+        return
+    # few rows: each row's tiles in one slice per thread, the inject dot
+    # products summed in vectors along a slice and reduced once per slice;
+    # the slices' sums then added serially
+    threads = spec["threads"]
+    slices = max(1, min(threads, tiles))
+    with ir.InsertionPoint(fn.entry):
+        mixed = _alloc(outs[0])
+        if inj:
+            winj = fn.args[2]
+            part = _alloc(_memref([m, slices, groups], ty.f32))
+        body, (it,) = _parallel(fn, [fn.idx(m * slices)])
+        with ir.InsertionPoint(body):
+            r = _divui(it, fn.idx(slices))
+            sl = arith.RemUIOp(it, fn.idx(slices)).result
+            t_lo = _divui(_muli(sl, fn.idx(tiles)), fn.idx(slices))
+            t_hi = _divui(
+                _muli(_addi(sl, fn.idx(1)), fn.idx(tiles)), fn.idx(slices)
+            )
+            tl = scf.ForOp(
+                t_lo,
+                t_hi,
+                fn.idx(1),
+                [fn.const(vf, 0.0)] * (groups if inj else 0),
+            )
+            with ir.InsertionPoint(tl.body):
+                c = _muli(tl.induction_variable, fn.idx(HC_VW))
+                acc = fn.const(vf, 0.0)
+                dots = list(tl.inner_iter_args)
+                for g in range(groups):
+                    col = _addi(c, fn.idx(g * h))
+                    nv = _read(vf, nx, [r, col], f0)
+                    sg = _sigmoid(fn, ty, _read(vf, up, [r, col], f0), HC_VW)
+                    acc = _fma(sg, nv, acc)
+                    if inj:
+                        for j in range(groups):
+                            wv = _read(vf, winj, [fn.idx(j), col], f0)
+                            dots[j] = _fma(nv, wv, dots[j])
+                vector.StoreOp(
+                    _mulf(acc, fn.const(vf, 1.0 / groups)), mixed, [r, c]
+                )
+                scf.YieldOp(dots)
+            if inj:
+                for j in range(groups):
+                    memref.StoreOp(
+                        _reduce(ty.f32, "add", tl.results[j], reassoc=True),
+                        part,
+                        [r, sl, fn.idx(j)],
+                    )
+            scf.ReduceOp([], 0)
+        results = [mixed]
+        if inj:
+            injv = _alloc(outs[1])
+            rl = scf.ForOp(fn.idx(0), fn.idx(m), fn.idx(1))
+            with ir.InsertionPoint(rl.body):
+                r = rl.induction_variable
+                for j in range(groups):
+                    tot = memref.LoadOp(part, [r, fn.idx(0), fn.idx(j)]).result
+                    for q in range(1, slices):
+                        tot = _addf(
+                            tot,
+                            memref.LoadOp(
+                                part, [r, fn.idx(q), fn.idx(j)]
+                            ).result,
+                        )
+                    xs = _mulf(tot, fn.const(ty.f32, -1.0 / groups))
+                    sg = _divf(
+                        fn.const(ty.f32, 2.0),
+                        _addf(fn.const(ty.f32, 1.0), math.ExpOp(xs).result),
+                    )
+                    memref.StoreOp(sg, injv, [r, fn.idx(j)])
+                scf.YieldOp([])
+            memref.DeallocOp(part)
+            results.append(injv)
+        func.ReturnOp(results)
+
+
+def _hcmix_rows(fn, ty, spec, outs):
+    """_hcmix_fn with one row per work item (many rows): the inject dot
+    products summed in vectors along the row, reduced once each."""
+    m, groups, h, inj = spec["m"], spec["groups"], spec["h"], spec["inject"]
+    tiles = h // HC_VW
+    up, nx = fn.args[:2]
+    vf = _vec(HC_VW, ty.f32)
+    f0 = fn.const(ty.f32, 0.0)
+    with ir.InsertionPoint(fn.entry):
+        mixed = _alloc(outs[0])
+        injv = _alloc(outs[1]) if inj else None
+        body, (r,) = _parallel(fn, [fn.idx(m)])
+        with ir.InsertionPoint(body):
+            # two passes over the row (fewer live vectors: no spills)
+            ml = scf.ForOp(fn.idx(0), fn.idx(tiles), fn.idx(1))
+            with ir.InsertionPoint(ml.body):
+                c = _muli(ml.induction_variable, fn.idx(HC_VW))
+                acc = fn.const(vf, 0.0)
+                for g in range(groups):
+                    col = _addi(c, fn.idx(g * h))
+                    nv = _read(vf, nx, [r, col], f0)
+                    sg = _sigmoid(fn, ty, _read(vf, up, [r, col], f0), HC_VW)
+                    acc = _fma(sg, nv, acc)
+                vector.StoreOp(
+                    _mulf(acc, fn.const(vf, 1.0 / groups)), mixed, [r, c]
+                )
+                scf.YieldOp([])
+            tl = scf.ForOp(
+                fn.idx(0),
+                fn.idx(groups * tiles if inj else 0),
+                fn.idx(1),
+                [fn.const(vf, 0.0)] * (groups if inj else 0),
+            )
+            with ir.InsertionPoint(tl.body):
+                col = _muli(tl.induction_variable, fn.idx(HC_VW))
+                nv = _read(vf, nx, [r, col], f0)
+                dots = (
+                    [
+                        _fma(
+                            nv,
+                            _read(vf, fn.args[2], [fn.idx(j), col], f0),
+                            tl.inner_iter_args[j],
+                        )
+                        for j in range(groups)
+                    ]
+                    if inj
+                    else []
+                )
+                scf.YieldOp(dots)
+            if inj:
+                for j in range(groups):
+                    tot = _reduce(ty.f32, "add", tl.results[j], reassoc=True)
+                    xs = _mulf(tot, fn.const(ty.f32, -1.0 / groups))
+                    sg = _divf(
+                        fn.const(ty.f32, 2.0),
+                        _addf(fn.const(ty.f32, 1.0), math.ExpOp(xs).result),
+                    )
+                    memref.StoreOp(sg, injv, [r, fn.idx(j)])
+            scf.ReduceOp([], 0)
+        func.ReturnOp([mixed] + ([injv] if inj else []))
+
+
+def hcpost_spec(m, groups, h, threads) -> dict:
+    """buddy::hc_post (frontend hyper_connection.py)."""
+    return {
+        "name": f"k3_hcpost_m{m}_g{groups}_h{h}",
+        "kind": "hcpost",
+        "m": m,
+        "groups": groups,
+        "h": h,
+        "threads": threads,
+    }
+
+
+def _hcpost_fn(ty, spec):
+    """out[r, g h + c] = hyper[r, g h + c] + inject[r, g] y[r, c], the (row,
+    column tile) pairs spread over the threads."""
+    m, groups, h = spec["m"], spec["groups"], spec["h"]
+    assert h % HC_VW == 0, spec
+    tiles = h // HC_VW
+    out = _memref([m, groups * h], ty.f32)
+    fn = _Fn(spec["name"], [ty.mat, ty.mat, ty.mat], [out])
+    hyper, y, inj = fn.args
+    vf = _vec(HC_VW, ty.f32)
+    f0 = fn.const(ty.f32, 0.0)
+    with ir.InsertionPoint(fn.entry):
+        o = _alloc(out)
+        body, (it,) = _parallel(fn, [fn.idx(m * tiles)])
+        with ir.InsertionPoint(body):
+            r = _divui(it, fn.idx(tiles))
+            c = _muli(arith.RemUIOp(it, fn.idx(tiles)).result, fn.idx(HC_VW))
+            yv = _read(vf, y, [r, c], f0)
+            for g in range(groups):
+                col = _addi(c, fn.idx(g * h))
+                s = _bcast(vf, memref.LoadOp(inj, [r, fn.idx(g)]).result)
+                vector.StoreOp(
+                    _fma(s, yv, _read(vf, hyper, [r, col], f0)), o, [r, col]
+                )
+            scf.ReduceOp([], 0)
+        func.ReturnOp([o])
+
+
+def hcpg_spec(m, groups, h, eps, threads) -> dict:
+    """hc_post followed by the group RMSNorm of its result (k3_w4_rewrite
+    fuse_hcpost_grms)."""
+    return {
+        "name": f"k3_hcpg_m{m}_g{groups}_h{h}_e{_eps_name(eps)}",
+        "kind": "hcpg",
+        "m": m,
+        "groups": groups,
+        "h": h,
+        "eps": eps,
+        "threads": threads,
+    }
+
+
+def _hcpg_fn(ty, spec):
+    """out = hyper + inject[:, g] y on each group g (as _hcpost_fn), and
+    normed = the group RMSNorm of out times w (as _grms_fn), the same
+    arithmetic: one (row, group) per work item, out written and its squares
+    summed in one pass, then normalized from the cache."""
+    m, groups, h = spec["m"], spec["groups"], spec["h"]
+    assert h % HC_VW == 0, spec
+    out_t = _memref([m, groups * h], ty.f32)
+    fn = _Fn(spec["name"], [ty.mat, ty.mat, ty.mat, ty.row], [out_t, out_t])
+    hyper, y, inj, w = fn.args
+    vf = _vec(HC_VW, ty.f32)
+    f0 = fn.const(ty.f32, 0.0)
+    nv = h // HC_VW
+    with ir.InsertionPoint(fn.entry):
+        out = _alloc(out_t)
+        nrm = _alloc(out_t)
+        body, (it,) = _parallel(fn, [fn.idx(m * groups)])
+        with ir.InsertionPoint(body):
+            r = _divui(it, fn.idx(groups))
+            g = arith.RemUIOp(it, fn.idx(groups)).result
+            c0 = _muli(g, fn.idx(h))
+            sv = _bcast(vf, memref.LoadOp(inj, [r, g]).result)
+            ss = scf.ForOp(
+                fn.idx(0), fn.idx(nv), fn.idx(1), [fn.const(vf, 0.0)]
+            )
+            with ir.InsertionPoint(ss.body):
+                i = _muli(ss.induction_variable, fn.idx(HC_VW))
+                c = _addi(c0, i)
+                hv = _fma(
+                    sv, _read(vf, y, [r, i], f0), _read(vf, hyper, [r, c], f0)
+                )
+                vector.StoreOp(hv, out, [r, c])
+                scf.YieldOp([_fma(hv, hv, ss.inner_iter_args[0])])
+            total = _reduce(ty.f32, "add", ss.results[0], reassoc=True)
+            rinv = math.RsqrtOp(
+                _addf(
+                    _divf(total, fn.const(ty.f32, float(h))),
+                    fn.const(ty.f32, spec["eps"]),
+                )
+            ).result
+            rv = _bcast(vf, rinv)
+            nl = scf.ForOp(fn.idx(0), fn.idx(nv), fn.idx(1))
+            with ir.InsertionPoint(nl.body):
+                c = _addi(c0, _muli(nl.induction_variable, fn.idx(HC_VW)))
+                xv = _mulf(vector.LoadOp(vf, out, [r, c]).result, rv)
+                vector.StoreOp(_mulf(xv, _read(vf, w, [c], f0)), nrm, [r, c])
+                scf.YieldOp([])
+            scf.ReduceOp([], 0)
+        func.ReturnOp([out, nrm])
+
+
 def conv_spec(m, c, taps, dilation, span, threads) -> dict:
     """buddy::causal_conv1d (frontend hyper_connection.py): m rows of c
     channels, `taps` taps `dilation` rows apart, a state of `span` rows."""
@@ -4564,6 +5018,14 @@ def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
                 _narrow_fn(ty, s)
             elif s["kind"] == "conv":
                 _conv_fn(ty, s)
+            elif s["kind"] == "grms":
+                _grms_fn(ty, s)
+            elif s["kind"] == "hcmix":
+                _hcmix_fn(ty, s)
+            elif s["kind"] == "hcpost":
+                _hcpost_fn(ty, s)
+            elif s["kind"] == "hcpg":
+                _hcpg_fn(ty, s)
             elif s["kind"] == "attn":
                 if s["m"] == 1:
                     _attn_decode_vir_fn(ty, s)
