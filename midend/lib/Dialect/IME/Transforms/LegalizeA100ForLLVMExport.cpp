@@ -20,6 +20,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/Matchers.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -190,6 +191,16 @@ static bool contiguousBuffer(Value value, int64_t elements) {
          strides[0] == 1;
 }
 
+static bool contiguousBufferAtLeast(Value value, int64_t minElements) {
+  auto type = cast<MemRefType>(value.getType());
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  return type.hasStaticShape() && type.getRank() == 1 &&
+         type.getDimSize(0) >= minElements &&
+         succeeded(type.getStridesAndOffset(strides, offset)) &&
+         strides[0] == 1;
+}
+
 struct IMEVfwmadotLowering : public ConvertOpToLLVMPattern<VfwmadotOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -326,67 +337,137 @@ struct IMEGemmF16Lowering : public ConvertOpToLLVMPattern<GemmF16Op> {
     int64_t k = op.getKAttr().getInt(), n = op.getNAttr().getInt();
     if (k <= 0 || k % 8 || n < 32)
       return op.emitError("A100 GEMM requires K%8=0 and N>=32");
+    int64_t tileM = op.getTileM();
+    if (tileM != 8 && tileM != 16)
+      return op.emitError("A100 GEMM requires tile_m = 8 or 16");
+    int64_t aKStrideAttr = op.getAKStride();
+    if (aKStrideAttr < 0 ||
+        (aKStrideAttr != 0 && (aKStrideAttr < k || aKStrideAttr % 8)))
+      return op.emitError(
+          "A100 GEMM requires a_k_stride = 0 or a multiple of 8 >= K");
+    int64_t effectiveAKStride = aKStrideAttr ? aKStrideAttr : k;
+
     auto outputType = cast<MemRefType>(op.getVd().getType());
-    // GemmF16Op is emitted only for complete eight-row tiles. The containing
+    // Paired 16-row tiles target contiguous row-major F16 output; keep any
+    // non-F16 accumulator layout (e.g. K-blocked packed F32 tiles) on tile_m=8.
+    if (!outputType.getElementType().isF16()) {
+      if (tileM != 8)
+        return op.emitError(
+            "A100 GEMM requires tile_m = 8 for non-F16 accumulators");
+      return op.emitError("A100 GEMM requires row-major F16 output");
+    }
+    // GemmF16Op is emitted only for complete tile_m-row tiles. The containing
     // matmul may have a short scalar row tail in the same output buffer.
     SmallVector<int64_t> strides;
     int64_t offset;
-    if (!outputType.hasStaticShape() || outputType.getDimSize(0) < 8 ||
+    if (!outputType.hasStaticShape() || outputType.getDimSize(0) < tileM ||
         outputType.getDimSize(1) != n ||
         failed(outputType.getStridesAndOffset(strides, offset)) ||
         strides != SmallVector<int64_t>{n, 1} ||
-        !contiguousBuffer(op.getVs1(), outputType.getDimSize(0) * k) ||
         !contiguousBuffer(op.getVs2(), k * 32))
+      return op.emitError(
+          "A100 GEMM requires row-major C and matching packed A/B buffers");
+    const bool zeroRow = matchPattern(op.getRow(), m_Zero());
+    const int64_t aRowBlocks =
+        zeroRow ? (tileM / 8) : (outputType.getDimSize(0) / 8);
+    const int64_t minAElements = ((aRowBlocks - 1) * effectiveAKStride + k) * 8;
+    const bool validA =
+        aKStrideAttr == 0 && !zeroRow
+            ? contiguousBuffer(op.getVs1(), outputType.getDimSize(0) * k)
+            : contiguousBufferAtLeast(op.getVs1(), minAElements);
+    if (!validA)
       return op.emitError(
           "A100 GEMM requires row-major C and matching packed A/B buffers");
     auto index = [&](int64_t value) -> Value {
       return arith::ConstantIndexOp::create(rewriter, loc, value);
     };
-    Value aOffset = arith::MulIOp::create(rewriter, loc, op.getRow(), index(k));
+    Value aOffset = arith::MulIOp::create(rewriter, loc, op.getRow(),
+                                          index(effectiveAKStride));
     Value cOffset = arith::MulIOp::create(rewriter, loc, op.getRow(), index(n));
     cOffset = arith::AddIOp::create(rewriter, loc, cOffset, op.getColumn());
+    const bool paired = tileM == 16;
     SmallVector<Value> operands{
         getF16Pointer(rewriter, loc, op.getVs1(), aOffset),
         getF16Pointer(rewriter, loc, op.getVs2(), index(0)),
         getF16Pointer(rewriter, loc, op.getVd(), cOffset),
         arith::ConstantIntOp::create(rewriter, loc, k / 8, 64),
         arith::ConstantIntOp::create(rewriter, loc, n * 2, 64)};
+    if (paired)
+      operands.push_back(arith::ConstantIntOp::create(
+          rewriter, loc, effectiveAKStride * 16, 64));
     std::string assembly =
-        "mv t1, $0\n\tmv t2, $1\n\tmv t3, $2\n\tmv t4, $3\n\t"
-        "vsetvli t0, zero, e32, m2, ta, ma\n\t"
-        "vid.v v4\n\tvsrl.vi v4, v4, 3\n\tvmul.vx v4, v4, $4\n\t"
-        "vid.v v6\n\tvand.vi v6, v6, 7\n\tvsll.vi v6, v6, 1\n\t"
-        "vadd.vv v4, v4, v6\n\t"
-        "vsetvli t0, zero, e16, m1, ta, ma\n\t";
-    for (int panel = 0; panel < 4; ++panel) {
-      assembly += "addi t0, t3, " + std::to_string(panel * 16) +
-                  "\n\tvluxei32.v v6, (t0), v4\n\tvfwcvt.f.f.v v" +
-                  std::to_string(16 + panel * 2) + ", v6\n\t";
+        "mv t1, $0\n\tmv t2, $1\n\tmv t3, $2\n\tmv t4, $3\n\t";
+    // The second packed A subtile is 16 * effectiveAKStride bytes after the
+    // first. Keep the second C pointer and row offsets live across the K loop.
+    if (paired)
+      assembly += "add t5, t1, $5\n\t"
+                  "slli t6, $4, 3\n\tadd t6, t3, t6\n\t";
+    assembly += "vsetvli t0, zero, e32, m2, ta, ma\n\t"
+                "vid.v v4\n\tvsrl.vi v4, v4, 3\n\tvmul.vx v4, v4, $4\n\t"
+                "vid.v v6\n\tvand.vi v6, v6, 7\n\tvsll.vi v6, v6, 1\n\t"
+                "vadd.vv v4, v4, v6\n\t"
+                "vsetvli t0, zero, e16, m1, ta, ma\n\t";
+    auto emitOutputTile = [&](bool store) {
+      for (int row = 0; row < tileM / 8; ++row) {
+        for (int panel = 0; panel < 4; ++panel) {
+          const char *base = row == 0 ? "t3" : "t6";
+          auto acc = std::to_string(16 + row * 8 + panel * 2);
+          assembly += std::string("addi t0, ") + base + ", " +
+                      std::to_string(panel * 16) + "\n\t";
+          if (store)
+            assembly +=
+                "vfncvt.f.f.w v6, v" + acc + "\n\tvsuxei32.v v6, (t0), v4\n\t";
+          else
+            assembly +=
+                "vluxei32.v v6, (t0), v4\n\tvfwcvt.f.f.v v" + acc + ", v6\n\t";
+        }
+      }
+    };
+    emitOutputTile(false);
+    assembly += "1:\n\tvle16.v v2, (t1)\n\t";
+    if (paired) {
+      // Preserve the packed B layout. Its four K8 panels occupy one aligned
+      // register group and feed both sets of accumulators.
+      assembly += "vle16.v v3, (t5)\n\tvl4re16.v v8, (t2)\n\t";
+    } else {
+      assembly += "mv t6, t2\n\t";
+      for (int panel = 0; panel < 4; ++panel) {
+        assembly += "vle16.v v" + std::to_string(8 + panel * 2) +
+                    ", (t6)\n\taddi t6, t6, 128\n\t";
+      }
     }
-    assembly += "1:\n\tvle16.v v2, (t1)\n\tmv t6, t2\n\t";
-    for (int panel = 0; panel < 4; ++panel) {
-      assembly += "vle16.v v" + std::to_string(8 + panel * 2) +
-                  ", (t6)\n\taddi t6, t6, 128\n\t";
+    auto emitDot = [&](unsigned dst, unsigned a, unsigned b) {
+      constexpr unsigned vfwmadot = 0x9e00402b;
+      assembly += ".word 0x" +
+                  llvm::utohexstr(vfwmadot | (b << 20) | (a << 15) | (dst << 7),
+                                  /*LowerCase=*/true) +
+                  " # smt.vfwmadot v" + std::to_string(dst) + ", v" +
+                  std::to_string(a) + ", v" + std::to_string(b) + "\n\t";
+    };
+    for (unsigned panel = 0; panel < 4; ++panel) {
+      unsigned b = 8 + panel * (paired ? 1 : 2);
+      emitDot(16 + panel * 2, 2, b);
+      if (paired)
+        emitDot(24 + panel * 2, 3, b);
     }
-    assembly += ".word 0x9e81482b # smt.vfwmadot v16, v2, v8\n\t"
-                ".word 0x9ea1492b # smt.vfwmadot v18, v2, v10\n\t"
-                ".word 0x9ec14a2b # smt.vfwmadot v20, v2, v12\n\t"
-                ".word 0x9ee14b2b # smt.vfwmadot v22, v2, v14\n\t"
-                "addi t1, t1, 128\n\taddi t2, t2, 512\n\t"
+    if (paired)
+      assembly += "addi t5, t5, 128\n\t";
+    assembly += "addi t1, t1, 128\n\taddi t2, t2, 512\n\t"
                 "addi t4, t4, -1\n\tbnez t4, 1b\n\t";
-    for (int panel = 0; panel < 4; ++panel) {
-      assembly += "addi t0, t3, " + std::to_string(panel * 16) +
-                  "\n\tvfncvt.f.f.w v6, v" + std::to_string(16 + panel * 2) +
-                  "\n\tvsuxei32.v v6, (t0), v4\n\t";
-    }
+    emitOutputTile(true);
+    std::string constraints = paired ? "r,r,r,r,r,r," : "r,r,r,r,r,";
+    constraints += "~{t0},~{t1},~{t2},~{t3},~{t4},~{t6},"
+                   "~{v2},~{v4},~{v5},~{v6},~{v7},~{v8},~{v10},"
+                   "~{v16},~{v17},~{v18},~{v19},~{v20},~{v21},~{v22},~{v23},";
+    if (paired)
+      constraints += "~{t5},~{v3},~{v9},~{v11},~{v24},~{v25},~{v26},"
+                     "~{v27},~{v28},~{v29},~{v30},~{v31},";
+    else
+      constraints += "~{v12},~{v14},";
+    constraints += "~{vl},~{vtype},~{memory}";
     LLVM::InlineAsmOp::create(
-        rewriter, loc, Type{}, operands, assembly,
-        "r,r,r,r,r,~{t0},~{t1},~{t2},~{t3},~{t4},~{t6},"
-        "~{v2},~{v4},~{v5},~{v6},~{v7},~{v8},~{v10},~{v12},~{v14},"
-        "~{v16},~{v17},~{v18},~{v19},~{v20},~{v21},~{v22},~{v23},"
-        "~{vl},~{vtype},~{memory}",
-        true, false, LLVM::TailCallKind::None, false, LLVM::AsmDialectAttr{},
-        ArrayAttr{});
+        rewriter, loc, Type{}, operands, assembly, constraints, true, false,
+        LLVM::TailCallKind::None, false, LLVM::AsmDialectAttr{}, ArrayAttr{});
     rewriter.eraseOp(op);
     return success();
   }
