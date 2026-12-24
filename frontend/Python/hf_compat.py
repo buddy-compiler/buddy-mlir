@@ -32,3 +32,17 @@ def cache_positions_as_1d(cache):
         if isinstance(n, torch.Tensor) and n.dim() == 0:
             layer.cumulative_length = n.reshape(1)
     return cache
+
+
+def cache_args_positions_as_1d(args, kwargs):
+    """cache_positions_as_1d on every cache among the arguments of a traced
+    call: a StaticCache, and the self- and cross-attention caches of an
+    EncoderDecoderCache."""
+    for value in list(args) + list(kwargs.values()):
+        caches = [value] + [
+            getattr(value, name, None)
+            for name in ("self_attention_cache", "cross_attention_cache")
+        ]
+        for cache in caches:
+            if cache is not None and hasattr(cache, "layers"):
+                cache_positions_as_1d(cache)
