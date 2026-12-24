@@ -47,7 +47,7 @@ from .graph.transform import (
     maxpool2d_simplify,
     trace_insertion,
 )
-from .hf_compat import cache_args_positions_as_1d
+from .hf_compat import cache_args_positions_as_1d, explicit_causal_masks
 from .ops.func import ops_registry as func_ops_registry
 from .ops.linalg import ops_registry as linalg_ops_registry
 from .ops.math import ops_registry as math_ops_registry
@@ -1285,7 +1285,8 @@ class DynamoCompiler:
             self._model_config.decode_with_cache = False
         try:
             model_opt = dynamo.optimize(self._compile_fx)(model)
-            model_opt(*args, **kwargs)
+            with explicit_causal_masks():
+                model_opt(*args, **kwargs)
             return self._imported_graphs
         except Exception as e:
             msg = str(e)

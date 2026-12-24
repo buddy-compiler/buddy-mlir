@@ -18,6 +18,8 @@
 #
 # ===---------------------------------------------------------------------------
 
+import contextlib
+
 import torch
 
 
@@ -64,3 +66,28 @@ def cache_args_positions_as_1d(args, kwargs):
         ):
             if isinstance(cache, cache_class):
                 cache_positions_as_1d(cache)
+
+
+@contextlib.contextmanager
+def explicit_causal_masks():
+    """While tracing: transformers builds the causal attention masks instead
+    of relying on SDPA's is_causal (with no mask, also on its enable_gqa
+    instead of repeating the key / value heads), which transformers 5.26
+    does under torch.compile from torch 2.14 on. The traced graphs then have
+    the attention operands of earlier versions, which Buddy's attention
+    lowering and fusions take: an explicit mask and as many key / value
+    heads as query heads. Does nothing without transformers."""
+    try:
+        from transformers import masking_utils
+    except ImportError:
+        yield
+        return
+    skip = getattr(masking_utils, "_ignore_causal_mask_sdpa", None)
+    if skip is None:
+        yield
+        return
+    masking_utils._ignore_causal_mask_sdpa = lambda *args, **kwargs: False
+    try:
+        yield
+    finally:
+        masking_utils._ignore_causal_mask_sdpa = skip
