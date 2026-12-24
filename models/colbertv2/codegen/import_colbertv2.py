@@ -31,6 +31,7 @@ import torch.nn.functional as F
 from buddy.compiler.frontend import DynamoCompiler
 from buddy.compiler.graph import GraphDriver
 from buddy.compiler.graph.transform import (
+    mark_packed_ime_arguments,
     pack_prefill_matmul_weights,
     simply_fuse,
 )
@@ -248,27 +249,85 @@ class MaxSim(nn.Module):
         return (similarity + penalty).amax(dim=2).sum(dim=1)
 
 
-def mark_packed_arguments(subgraph, names):
-    """Bind packed panels by input name, independent of blob order."""
-    module = subgraph._imported_module
-    with module.context:
-        (func,) = module.body.operations
-        try:
-            existing = func.attributes["arg_attrs"]
-        except KeyError:
-            existing = None
-        attrs = []
-        for index, node in enumerate(subgraph.inputs):
-            arg = (
-                {item.name: item.attr for item in existing[index]}
-                if existing is not None
-                else {}
-            )
-            if node.name in names:
-                arg["buddy.ime_n32k8"] = ir.UnitAttr.get()
-            attrs.append(ir.DictAttr.get(arg))
-        func.attributes["arg_attrs"] = ir.ArrayAttr.get(attrs)
-        module.operation.verify()
+def trace(name, module, args):
+    torch._dynamo.reset()
+    compiler = DynamoCompiler(
+        func_name=name,
+        primary_registry=tosa.ops_registry,
+        aot_autograd_decomposition=decompositions,
+    )
+    graphs = compiler.importer(module, *args)
+    if len(graphs) != 1:
+        raise ValueError(f"{name}: expected one graph, got {len(graphs)}")
+    graph = graphs[0]
+    return graph, compiler.imported_params[graph]
+
+
+def prepare_weights(model, spec, query_graph, params, doc_graph, doc_params):
+    """Check the common ABI while both parameter lists still use logical weights."""
+    names = {p.data_ptr(): name for name, p in model.named_parameters()}
+    dtype = next(model.parameters()).dtype
+
+    def layout(weights):
+        if sum(p.numel() for p in weights) != spec["params_size"] or any(
+            not p.is_contiguous() or p.dtype != dtype for p in weights
+        ):
+            raise ValueError("Unexpected parameter count, layout or type")
+        return [
+            [names[p.data_ptr()], list(p.shape), str(p.dtype)] for p in weights
+        ]
+
+    signature = layout(params)
+    if layout(doc_params) != signature:
+        raise ValueError("Query and document weight order differs")
+    prepack = spec.get("prepack_ime_weights", False)
+    if type(prepack) is not bool or (
+        prepack and (not spec["ime"] or spec["variant"] != "f16")
+    ):
+        raise ValueError("Offline packing requires FP16 IME")
+    if not prepack:
+        return signature, []
+
+    indices = pack_prefill_matmul_weights(
+        query_graph,
+        dict.fromkeys(spec["ime_prefill_shapes"], 32),
+        shared_graphs=(doc_graph,),
+    )
+    projections = {
+        name + ".weight"
+        for name, layer in model.named_modules()
+        if isinstance(layer, Projection)
+    }
+    if {signature[i][0] for i in indices} != projections:
+        raise ValueError("Every projection must use an IME panel")
+    return signature, indices
+
+
+def lower(name, graph, packed):
+    # GraphDriver can reorder arguments, so match packed inputs by name.
+    names = {graph.params[i].name for i in packed}
+    graph.fuse_ops([simply_fuse])
+    kernel = name + "_kernel"
+    graph.op_groups[kernel] = graph.op_groups.pop("subgraph0")
+    graph.group_map_device[kernel] = graph.group_map_device.pop("subgraph0")
+    driver = GraphDriver(graph)
+    (subgraph,) = driver.subgraphs
+    subgraph.lower_to_top_level_ir()
+    mark_packed_ime_arguments(subgraph, names)
+    print(f"Imported {name}", flush=True)
+    return driver.construct_main_graph(True), subgraph._imported_module
+
+
+def write_module(path, parts):
+    """Combine complete functions from the separate importer contexts."""
+    with ir.Context() as ctx:
+        combined = ir.Module.parse(str(parts[0]), context=ctx)
+        for part in parts[1:]:
+            source = ir.Module.parse(str(part), context=ctx)
+            for op in list(source.body.operations):
+                combined.body.append(op.operation.detach_from_parent())
+        combined.operation.verify()
+        path.write_text(str(combined))
 
 
 @torch.no_grad()
@@ -277,17 +336,6 @@ def export(spec, root, dest):
     model = load_encoder(root, spec)
     if spec.get("ime"):
         model.row_alignment = 8
-    names = {p.data_ptr(): name for name, p in model.named_parameters()}
-    prepack = spec.get("prepack_ime_weights", False)
-    if type(prepack) is not bool or (
-        prepack and (not spec["ime"] or spec["variant"] != "f16")
-    ):
-        raise ValueError("Offline packing requires FP16 IME")
-    projections = {
-        name + ".weight"
-        for name, layer in model.named_modules()
-        if isinstance(layer, Projection)
-    }
     q, d, dim = spec["query_maxlen"], spec["doc_maxlen"], spec["dim"]
 
     def examples(n):
@@ -297,83 +345,29 @@ def export(spec, root, dest):
             torch.ones(1, n, 1),
         )
 
-    graphs = [
-        ("query", model, examples(q)),
-        ("document", model, examples(d)),
-        (
-            "maxsim",
-            MaxSim(),
-            (
-                torch.zeros(1, q, dim),
-                torch.zeros(1, d, dim),
-                torch.zeros(1, 1, d),
-            ),
-        ),
+    query, weights = trace("query", model, examples(q))
+    document, doc_weights = trace("document", model, examples(d))
+    layout, packed = prepare_weights(
+        model, spec, query, weights, document, doc_weights
+    )
+    maxsim, params = trace(
+        "maxsim",
+        MaxSim(),
+        (torch.zeros(1, q, dim), torch.zeros(1, d, dim), torch.zeros(1, 1, d)),
+    )
+    if params:
+        raise ValueError("MaxSim must not require weights")
+
+    stages = [
+        ("query", query, packed),
+        ("document", document, packed),
+        ("maxsim", maxsim, []),
     ]
-    modules = [[], []]
-    layout = None
-    packed_uses = 0
-    for name, wrapper, args in graphs:
-        torch._dynamo.reset()
-        compiler = DynamoCompiler(
-            func_name=name,
-            primary_registry=tosa.ops_registry,
-            aot_autograd_decomposition=decompositions,
-        )
-        (graph,) = compiler.importer(wrapper, *args)
-        params = compiler.imported_params[graph]
-        packed_names = set()
-        if wrapper is model:
-            if sum(p.numel() for p in params) != spec["params_size"] or not all(
-                p.is_contiguous() and p.dtype == next(model.parameters()).dtype
-                for p in params
-            ):
-                raise ValueError("Unexpected parameter count, layout or type")
-            signature = [
-                [names[p.data_ptr()], list(p.shape), str(p.dtype)]
-                for p in params
-            ]
-            indices = set()
-            if prepack:
-                widths = dict.fromkeys(spec["ime_prefill_shapes"], 32)
-                indices = set(pack_prefill_matmul_weights(graph, widths))
-                if {signature[i][0] for i in indices} != projections:
-                    raise ValueError("Every projection must use an IME panel")
-                packed_names = {graph.params[i].name for i in indices}
-                params = graph._params_ref
-            packed_uses += len(indices)
-            if layout is None:
-                layout = signature
-                weights = params
-                packed = indices
-            elif layout != signature or indices != packed:
-                raise ValueError("Query and document weight order differs")
-        elif params:
-            raise ValueError("MaxSim must not require weights")
-        graph.fuse_ops([simply_fuse])
-        kernel = name + "_kernel"
-        graph.op_groups[kernel] = graph.op_groups.pop("subgraph0")
-        graph.group_map_device[kernel] = graph.group_map_device.pop("subgraph0")
-        driver = GraphDriver(graph)
-        (subgraph,) = driver.subgraphs
-        subgraph.lower_to_top_level_ir()
-        if packed_names:
-            mark_packed_arguments(subgraph, packed_names)
-        modules[0].append(driver.construct_main_graph(True))
-        modules[1].append(subgraph._imported_module)
-        print(f"Imported {name}", flush=True)
-    # Combine complete generated functions in the standard single_forward
-    # modules. All three entry points use the shared compilation pipeline.
-    for filename, parts in zip(("forward.mlir", "subgraph0.mlir"), modules):
-        with ir.Context() as ctx:
-            combined = ir.Module.parse(str(parts[0]), context=ctx)
-            for part in parts[1:]:
-                source = ir.Module.parse(str(part), context=ctx)
-                for op in list(source.body.operations):
-                    combined.body.append(op.operation.detach_from_parent())
-            combined.operation.verify()
-            (dest / filename).write_text(str(combined))
-    write_weights(dest / "arg0.data", layout, weights, packed, packed_uses)
+    forwards, kernels = zip(*(lower(*stage) for stage in stages))
+    write_module(dest / "forward.mlir", forwards)
+    write_module(dest / "subgraph0.mlir", kernels)
+    uses = sum(len(indices) for _, _, indices in stages)
+    write_weights(dest / "arg0.data", layout, weights, packed, uses)
     export_tokenizer(root / "tokenizer.json", dest / "colbert_tokenizer.json")
 
 

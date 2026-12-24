@@ -14,7 +14,7 @@
 #
 # ===---------------------------------------------------------------------------
 #
-# Repack matmul weights into N-panel layout for the decode (m == 1, GEMV) phase.
+# Pack matrix weights for IME prefill (GEMM) and decode (GEMV).
 # See docs/DecodeWeightPacking.md.
 #
 # ===---------------------------------------------------------------------------
@@ -41,12 +41,8 @@ def _pack_ime_panel(weight, width):
     )
 
 
-def pack_prefill_matmul_weights(graph: Graph, ime_widths: dict) -> list[int]:
-    """Pack single-use FP16 projections selected by the GEMM lowering.
-
-    Do not touch M=1 consumers even when their weights match a GEMM shape.
-    Validate all bindings before replacing any parameter.
-    """
+def _prefill_panels(graph: Graph, ime_widths: dict) -> dict[int, int]:
+    """Validate every consumer before rewriting any parameter binding."""
     import torch
 
     from ..type import TensorDType
@@ -83,9 +79,66 @@ def pack_prefill_matmul_weights(graph: Graph, ime_widths: dict) -> list[int]:
         ):
             raise ValueError(f"Invalid or shared IME GEMM weight {weight.name}")
         selected[idx] = width
-    for idx, width in selected.items():
-        params[idx] = _pack_ime_panel(params[idx], width)
-    return list(selected)
+    return selected
+
+
+def pack_prefill_matmul_weights(
+    graph: Graph, ime_widths: dict, *, shared_graphs=()
+) -> list[int]:
+    """Pack each projection once for graphs sharing an ordered weight buffer.
+
+    A parameter may have one compatible GEMM consumer in each graph. Reject
+    mismatched layouts or bindings before replacing any graph's parameters.
+    """
+    panels = _prefill_panels(graph, ime_widths)
+    params = graph._params_ref
+    bindings = [params]
+    for other in shared_graphs:
+        if _prefill_panels(other, ime_widths) != panels:
+            raise ValueError("Incompatible IME projection layouts")
+        other_params = other._params_ref
+        if any(
+            other_params[i].data_ptr() != params[i].data_ptr()
+            or other_params[i].shape != params[i].shape
+            or other_params[i].stride() != params[i].stride()
+            for i in panels
+        ):
+            raise ValueError("Expected shared IME projection weights")
+        bindings.append(other_params)
+    for idx, width in panels.items():
+        packed = _pack_ime_panel(params[idx], width)
+        for binding in bindings:
+            binding[idx] = packed
+    return list(panels)
+
+
+def mark_packed_ime_arguments(subgraph, names):
+    """Bind packed panels by input name, independent of blob order."""
+    if not names:
+        return
+    import buddy_mlir.ir as ir
+
+    if not names.issubset(node.name for node in subgraph.inputs):
+        raise ValueError("Packed IME weight missing from subgraph inputs")
+    module = subgraph._imported_module
+    with module.context:
+        (func,) = module.body.operations
+        try:
+            existing = func.attributes["arg_attrs"]
+        except KeyError:
+            existing = None
+        attrs = []
+        for index, node in enumerate(subgraph.inputs):
+            arg = (
+                {item.name: item.attr for item in existing[index]}
+                if existing is not None
+                else {}
+            )
+            if node.name in names:
+                arg["buddy.ime_n32k8"] = ir.UnitAttr.get()
+            attrs.append(ir.DictAttr.get(arg))
+        func.attributes["arg_attrs"] = ir.ArrayAttr.get(attrs)
+        module.operation.verify()
 
 
 def pack_decode_matmul_weights(

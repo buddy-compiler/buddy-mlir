@@ -33,6 +33,7 @@ from .onednn_replace import (
     replace_matmul_with_onednn_selective,
 )
 from .pack_decode_weights import (
+    mark_packed_ime_arguments,
     pack_decode_matmul_weights,
     pack_prefill_matmul_weights,
 )
@@ -54,6 +55,7 @@ __all__ = [
     "gqa_attention_fusion",
     "maxpool2d_simplify",
     "pack_decode_matmul_weights",
+    "mark_packed_ime_arguments",
     "pack_prefill_matmul_weights",
     "replace_matmul_with_buddy_runtime",
     "replace_matmul_with_onednn",

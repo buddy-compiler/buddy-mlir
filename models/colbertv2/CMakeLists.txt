@@ -29,3 +29,8 @@ buddy_add_model(
   IMPORT_PAYLOADS colbert_tokenizer.json
   MODEL_SO_NAME colbertv2_model.so
 )
+
+# Keep the private tokenizer available alongside the installed runner source.
+install(FILES ColBERTv2Tokenizer.h
+  DESTINATION include/buddy-mlir/buddy/runtime/models/
+  COMPONENT buddy_runtime)

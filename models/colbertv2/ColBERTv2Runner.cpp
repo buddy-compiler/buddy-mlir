@@ -13,12 +13,12 @@
 // limitations under the License.
 //
 //===----------------------------------------------------------------------===//
-//
+
 #include "buddy/runtime/models/ColBERTv2Runner.h"
+#include "ColBERTv2Tokenizer.h"
 #include "buddy/Core/Container.h"
 #include "buddy/runtime/core/ModelManifest.h"
 #include "llvm/Support/JSON.h"
-#include "llvm/Support/MemoryBuffer.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -31,8 +31,6 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace buddy::runtime {
@@ -88,132 +86,6 @@ template <class T> T symbol(void *lib, const char *name) {
   return reinterpret_cast<T>(ptr);
 }
 
-llvm::json::Value parse(llvm::StringRef text) {
-  auto value = llvm::json::parse(text);
-  if (!value)
-    throw std::runtime_error(llvm::toString(value.takeError()));
-  return std::move(*value);
-}
-
-// Normalization and punctuation boundaries come from the snapshot's
-// BertNormalizer and WordPiece vocabulary, packaged by the importer.
-class Tokenizer {
-  std::unordered_map<std::string, int64_t> vocab;
-  std::unordered_map<std::string, std::string> normal;
-  std::vector<std::string> specials;
-  std::unordered_set<int64_t> skip;
-  size_t limit;
-  static size_t next(const std::string &s, size_t i) {
-    do {
-      ++i;
-    } while (i < s.size() && (s[i] & 0xc0) == 0x80);
-    return i;
-  }
-  void wordPiece(const std::string &word, std::vector<int64_t> &ids) const {
-    if (word.empty())
-      return;
-    std::vector<size_t> offsets{0};
-    for (size_t i = 0; i < word.size() && offsets.size() <= limit;) {
-      i = next(word, i);
-      offsets.push_back(i);
-    }
-    size_t saved = ids.size();
-    if (offsets.size() <= limit + 1 && offsets.back() == word.size()) {
-      size_t start = 0;
-      while (start + 1 < offsets.size()) {
-        size_t end = offsets.size() - 1;
-        for (; end > start; --end) {
-          auto token =
-              (start ? "##" : "") +
-              word.substr(offsets[start], offsets[end] - offsets[start]);
-          auto it = vocab.find(token);
-          if (it != vocab.end()) {
-            ids.push_back(it->second);
-            break;
-          }
-        }
-        if (end == start)
-          break;
-        start = end;
-      }
-      if (start + 1 == offsets.size())
-        return;
-    }
-    ids.resize(saved);
-    ids.push_back(vocab.at("[UNK]"));
-  }
-
-public:
-  explicit Tokenizer(const std::string &path) {
-    auto buf = llvm::MemoryBuffer::getFile(path);
-    if (!buf)
-      throw std::runtime_error("Cannot read ColBERTv2 tokenizer");
-    auto value = parse((*buf)->getBuffer());
-    auto *obj = value.getAsObject();
-    if (!obj || !obj->getObject("vocab") || !obj->getObject("normalization") ||
-        !obj->getArray("special") || !obj->getInteger("limit"))
-      throw std::runtime_error("Invalid ColBERTv2 tokenizer");
-    limit = *obj->getInteger("limit");
-    for (auto &kv : *obj->getObject("vocab"))
-      vocab.emplace(kv.first.str(), kv.second.getAsInteger().value());
-    for (auto &kv : *obj->getObject("normalization"))
-      normal.emplace(kv.first.str(), kv.second.getAsString().value().str());
-    for (auto &v : *obj->getArray("special"))
-      specials.push_back(v.getAsString().value().str());
-    skip.insert(vocab.at("[PAD]"));
-    for (char c : std::string("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"))
-      skip.insert(vocab.at(std::string(1, c)));
-  }
-  size_t encode(const std::string &s, bool query, size_t n, Ids &ids,
-                Bias &bias, Tensor &valid) const {
-    std::vector<int64_t> tokens{vocab.at("[CLS]"),
-                                vocab.at(query ? "[unused0]" : "[unused1]")};
-    std::string word;
-    auto flush = [&] {
-      wordPiece(word, tokens);
-      word.clear();
-    };
-    for (size_t i = 0; i < s.size() && tokens.size() < n - 1;) {
-      if (s[i] == '[') {
-        auto match = std::find_if(
-            specials.begin(), specials.end(), [&](const auto &special) {
-              return s.compare(i, special.size(), special) == 0;
-            });
-        if (match != specials.end()) {
-          flush();
-          tokens.push_back(vocab.at(*match));
-          i += match->size();
-          continue;
-        }
-      }
-      size_t end = next(s, i);
-      auto c = s.substr(i, end - i);
-      auto it = normal.find(c);
-      for (char byte : it == normal.end() ? c : it->second) {
-        if (byte == ' ')
-          flush();
-        else
-          word += byte;
-      }
-      i = end;
-    }
-    flush();
-    if (tokens.size() > n - 1)
-      tokens.resize(n - 1);
-    tokens.push_back(vocab.at("[SEP]"));
-    for (size_t i = 0; i < n; ++i) {
-      auto id = i < tokens.size() ? tokens[i] : vocab.at("[PAD]");
-      // Augmented query positions participate in MaxSim, not attention keys.
-      if (query && id == vocab.at("[PAD]"))
-        id = vocab.at("[MASK]");
-      ids.getData()[i] = id;
-      bias.getData()[i] = i < tokens.size() ? 0.0f : -10000.0f;
-      valid.getData()[i] = query || !skip.count(id);
-    }
-    return tokens.size();
-  }
-};
-
 template <class F> void printArray(size_t n, F get) {
   std::cout << '[';
   for (size_t i = 0; i < n; ++i) {
@@ -231,7 +103,9 @@ struct Encoding {
   explicit Encoding(size_t n, size_t dim)
       : ids({1, n}), bias({1, 1, 1, n}), valid({1, n, 1}),
         embedding({1, n, dim}, false, 0) {}
-  void print(size_t n, size_t dim) {
+  void print() {
+    const size_t n = ids.getSize();
+    const size_t dim = embedding.getSizes()[2];
     std::cout << "{\"ids\":";
     printArray(n, [&](size_t i) { return ids.getData()[i]; });
     std::cout << ",\"attention\":";
@@ -260,7 +134,7 @@ void runRetrieval(const RunConfig &cfg, const ModelManifest &manifest) {
   const size_t count = std::stoul(manifest.moduleAttrs.at("params_size"));
   if (q < 3 || d < 3 || dim == 0 || manifest.weightPaths.size() != 1)
     throw std::runtime_error("Invalid ColBERTv2 manifest");
-  Tokenizer tokenizer(manifest.vocabPath);
+  colbertv2::Tokenizer tokenizer(manifest.vocabPath);
   Weights<Weight> weights(manifest.weightPaths.front(), count);
   std::vector<Library> deps;
   for (const auto &path : manifest.dependentSoPaths)
@@ -277,10 +151,12 @@ void runRetrieval(const RunConfig &cfg, const ModelManifest &manifest) {
       std::cerr << stage << "_ms=" << elapsed.count() << '\n';
     }
   };
-  auto encode = [&](Encoding &out, llvm::StringRef text, bool isQuery) {
-    size_t n = isQuery ? q : d;
+  auto encode = [&](llvm::StringRef text, bool isQuery) {
+    const size_t n = isQuery ? q : d;
+    Encoding out(n, dim);
     const size_t used =
-        tokenizer.encode(text.str(), isQuery, n, out.ids, out.bias, out.valid);
+        tokenizer.encode(text.str(), isQuery, {out.ids.getData(), n},
+                         {out.bias.getData(), n}, {out.valid.getData(), n});
     const auto begin = Clock::now();
     if (!isQuery && q < d && used <= q) {
       // Both graphs export the same encoder. Keep the document marker and
@@ -302,38 +178,37 @@ void runRetrieval(const RunConfig &cfg, const ModelManifest &manifest) {
     if (!std::all_of(data, data + n * dim,
                      [](float x) { return std::isfinite(x); }))
       throw std::runtime_error("Non-finite ColBERTv2 embedding");
+    return out;
   };
-  auto prompts = cfg.prompts;
+  llvm::ArrayRef<std::string> prompts = cfg.prompts;
   if (prompts.empty())
-    prompts.push_back(cfg.prompt);
+    prompts = llvm::ArrayRef<std::string>(cfg.prompt);
   std::cout << std::setprecision(9);
   for (const auto &prompt : prompts) {
-    auto request = parse(prompt);
-    auto *obj = request.getAsObject();
+    auto request = llvm::json::parse(prompt);
+    if (!request)
+      throw std::runtime_error(llvm::toString(request.takeError()));
+    auto *obj = request->getAsObject();
     if (!obj)
       throw std::runtime_error("Expected a JSON object");
     auto queryText = obj->getString("query");
     auto docText = obj->getString("document");
     auto *documents = obj->getArray("documents");
     if (obj->size() == 1 && (queryText || docText)) {
-      size_t n = queryText ? q : d;
-      Encoding out(n, dim);
-      encode(out, queryText ? *queryText : *docText, queryText.has_value());
-      out.print(n, dim);
+      encode(queryText ? *queryText : *docText, queryText.has_value()).print();
       continue;
     }
     if (obj->size() != 2 || !queryText || !documents)
       throw std::runtime_error(
           "Expected query, document, or query and documents");
-    Encoding queryOut(q, dim);
-    encode(queryOut, *queryText, true);
+    auto queryOut = encode(*queryText, true);
     std::vector<float> scores;
+    scores.reserve(documents->size());
     for (const auto &item : *documents) {
       auto text = item.getAsString();
       if (!text)
         throw std::runtime_error("Expected a document string");
-      Encoding docOut(d, dim);
-      encode(docOut, *text, false);
+      auto docOut = encode(*text, false);
       Tensor penalty({1, 1, d});
       for (size_t i = 0; i < d; ++i)
         penalty.getData()[i] = docOut.valid.getData()[i] ? 0.0f : -9999.0f;
