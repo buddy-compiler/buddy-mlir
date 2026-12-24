@@ -153,6 +153,8 @@ option(BUDDY_BUILD_BGE_M3_MODEL
 option(BUDDY_BUILD_PROTEINGLM_MODEL
   "Build models/proteinglm (masked-LM single-forward .so/.rax package)"
   OFF)
+option(BUDDY_BUILD_SMOLVLM2_MODEL
+  "Build the SmolVLM2 image and text forward model." OFF)
 option(BUDDY_BUILD_PADDLEOCR_MODEL
   "Build models/paddleocr (PaddleOCR-VL runner and .rax package)"
   OFF)

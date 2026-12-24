@@ -1,0 +1,13 @@
+{
+  "model_family": "smolvlm2",
+  "variant": "f32",
+  "model_id": "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+  "precision": "f32",
+  "max_seq_len": 256,
+  "image_size": 512,
+  "num_image_tokens": 64,
+  "hidden_size": 960,
+  "vocab_size": 49280,
+  "num_threads": 8,
+  "ime": false
+}

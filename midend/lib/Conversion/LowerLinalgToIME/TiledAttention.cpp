@@ -45,6 +45,8 @@ struct AttentionChain {
   linalg::FillOp bmm2Fill;
   linalg::GenericOp scaleOp;
   linalg::SoftmaxOp softmax;
+  linalg::TransposeOp keyTranspose;
+  linalg::GenericOp narrow;
   Value mask;
   int64_t B, M, N, D;
   SmallVector<memref::AllocOp> deadAllocs;
@@ -115,12 +117,52 @@ static bool hasPrivateOutput(Value output, linalg::FillOp fill,
   return true;
 }
 
+// Only absorb an elementwise FP32 -> FP16 conversion. Additional operations
+// (e.g. dropout or a second scale) must stay on the unfused path.
+static bool isProbabilityCast(linalg::GenericOp op, Value input,
+                              MemRefType outputType) {
+  if (!op || op.getNumDpsInputs() != 1 || op.getNumDpsInits() != 1 ||
+      op.getInputs()[0] != input ||
+      op.getOutputs()[0].getType() != outputType || op.getNumLoops() != 3 ||
+      op.getNumParallelLoops() != 3 ||
+      !llvm::all_of(op.getIndexingMapsArray(),
+                    [](AffineMap map) { return map.isIdentity(); }))
+    return false;
+  Block *body = op.getBody();
+  if (!llvm::hasSingleElement(body->without_terminator()))
+    return false;
+  auto trunc = dyn_cast<arith::TruncFOp>(body->front());
+  return trunc && !trunc.getRoundingmode() &&
+         trunc.getIn() == body->getArgument(0) &&
+         body->getTerminator()->getOperand(0) == trunc.getResult();
+}
+
 static bool matchAttentionChain(linalg::BatchMatmulOp bmm1,
                                 AttentionChain &chain) {
-  if (!isa<linalg::BatchMatmulTransposeBOp>(bmm1.getOperation()))
-    return false;
   Value Q = bmm1.getInputs()[0], K = bmm1.getInputs()[1],
         S0 = bmm1.getOutputs()[0];
+  Operation *bmm1Init = bmm1->getPrevNode();
+  if (!isZeroFill(dyn_cast_or_null<linalg::FillOp>(bmm1Init), S0) &&
+      !copiesZero(dyn_cast_or_null<memref::CopyOp>(bmm1Init), S0))
+    return false;
+
+  // A materialized K transpose is equivalent to a transpose indexing map
+  // only when K cannot change before the fused read. Skip allocations, but
+  // never cross an intervening write, call or deallocation.
+  if (!isa<linalg::BatchMatmulTransposeBOp>(bmm1.getOperation())) {
+    if (!linalg::BatchMatmulOp::isDefaultIndexingMaps(
+            bmm1.getIndexingMapsAttr()))
+      return false;
+    Operation *prev = bmm1Init->getPrevNode();
+    while (isa_and_nonnull<memref::AllocOp>(prev))
+      prev = prev->getPrevNode();
+    auto transpose = dyn_cast_or_null<linalg::TransposeOp>(prev);
+    if (!transpose || transpose.getInit() != K || K == S0 ||
+        transpose.getPermutation() != ArrayRef<int64_t>({0, 2, 1}))
+      return false;
+    chain.keyTranspose = transpose;
+    K = transpose.getInput();
+  }
   auto qTy = dyn_cast<MemRefType>(Q.getType()),
        kTy = dyn_cast<MemRefType>(K.getType()),
        s0Ty = dyn_cast<MemRefType>(S0.getType());
@@ -142,11 +184,6 @@ static bool matchAttentionChain(linalg::BatchMatmulOp bmm1,
   // Use the vector softmax path only for supported rows and bound scratch.
   if (B <= 0 || M < 8 || N < 16 || N > 4096 || D > 256)
     return false;
-  Operation *bmm1Init = bmm1->getPrevNode();
-  if (!isZeroFill(dyn_cast_or_null<linalg::FillOp>(bmm1Init), S0) &&
-      !copiesZero(dyn_cast_or_null<memref::CopyOp>(bmm1Init), S0))
-    return false;
-
   // Keep the read of Q/K/mask on the same side of every unknown write,
   // call and deallocation. Intermediate buffers must be private allocations.
   Operation *cursor = bmm1;
@@ -192,9 +229,24 @@ static bool matchAttentionChain(linalg::BatchMatmulOp bmm1,
   // before bufferization. A matching shape alone cannot prove the operation.
   auto softmax = dyn_cast_or_null<linalg::SoftmaxOp>(next());
   if (!softmax || softmax.getDimension() != 2 || softmax.getInput() != S1 ||
-      S1.getType() != s0Ty || softmax.getOutput().getType() != s0Ty)
+      softmax.getOutput().getType() != S1.getType())
     return false;
   Value P = softmax.getOutput();
+  SmallVector<Value> intermediates{S0, S1, P};
+  if (chain.keyTranspose)
+    intermediates.push_back(chain.keyTranspose.getInit());
+  if (S1.getType() != s0Ty) {
+    auto wide = dyn_cast<MemRefType>(S1.getType());
+    if (!wide || !wide.getElementType().isF32() ||
+        wide.getShape() != s0Ty.getShape() || !wide.getLayout().isIdentity() ||
+        wide.getMemorySpace() != s0Ty.getMemorySpace())
+      return false;
+    chain.narrow = dyn_cast_or_null<linalg::GenericOp>(next());
+    if (!isProbabilityCast(chain.narrow, P, s0Ty))
+      return false;
+    P = chain.narrow.getOutputs()[0];
+    intermediates.push_back(P);
+  }
   auto bmm2Fill = dyn_cast_or_null<linalg::FillOp>(next());
   if (!bmm2Fill)
     return false;
@@ -209,7 +261,7 @@ static bool matchAttentionChain(linalg::BatchMatmulOp bmm1,
       O == V || !hasPrivateOutput(O, bmm2Fill, bmm2))
     return false;
 
-  for (Value buf : {S0, S1, P}) {
+  for (Value buf : intermediates) {
     auto alloc = buf.getDefiningOp<memref::AllocOp>();
     if (!alloc || buf == V || buf == mask || buf == O || buf == Q || buf == K)
       return false;
@@ -220,7 +272,8 @@ static bool matchAttentionChain(linalg::BatchMatmulOp bmm1,
       if (auto free = dyn_cast<memref::DeallocOp>(user))
         chain.deadDeallocs.push_back(free);
       else if (user != bmm1Init && user != bmm1 && user != scaleOp &&
-               user != softmax && user != bmm2)
+               user != softmax && user != bmm2 && user != chain.narrow &&
+               user != chain.keyTranspose)
         return false;
     }
   }
@@ -484,6 +537,8 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
                          c.bmm2->getParentOfType<func::FuncOp>());
 
     Value Q = c.bmm1.getInputs()[0], K = c.bmm1.getInputs()[1];
+    if (c.keyTranspose)
+      K = c.keyTranspose.getInput();
     Value V = c.bmm2.getInputs()[1], O = c.bmm2.getOutputs()[0];
     Type f16 = rewriter.getF16Type();
     auto index = [&](int64_t v) -> Value {
@@ -602,6 +657,13 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
       };
       emitProduct(packedQ, packedK, sTile, D);
 
+      // Preserve the original softmax precision, including FP32 arithmetic
+      // in the scale op. Reuse one row per tile instead of a full score tensor.
+      Value wideRow;
+      if (c.narrow)
+        wideRow = memref::AllocaOp::create(
+            rewriter, loc, MemRefType::get({1, N}, rewriter.getF32Type()));
+
       // Apply the original scale and mask before normalizing each valid row.
       {
         auto rLoop = scf::ForOp::create(rewriter, loc, c0, validRows, c1);
@@ -628,17 +690,30 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
           for (Operation &bodyOp : scaleBlock->without_terminator())
             rewriter.clone(bodyOp, mapper);
           auto yieldOp = cast<linalg::YieldOp>(scaleBlock->getTerminator());
-          Value scaledF16 = mapper.lookupOrDefault(yieldOp.getOperand(0));
-          memref::StoreOp::create(rewriter, loc, scaledF16, sTile,
-                                  ValueRange{r, j});
+          Value scaled = mapper.lookupOrDefault(yieldOp.getOperand(0));
+          memref::StoreOp::create(rewriter, loc, scaled,
+                                  wideRow ? wideRow : sTile,
+                                  ValueRange{wideRow ? c0 : r, j});
         }
         // Exclude panel padding. A single row lets lower-vector-softmax-erf
         // reuse its FP32 kernel without introducing nested parallelism.
-        Value row = memref::SubViewOp::create(
-            rewriter, loc, sTile, SmallVector<OpFoldResult>{r, idx0},
-            SmallVector<OpFoldResult>{idx1, rewriter.getIndexAttr(N)},
-            SmallVector<OpFoldResult>{idx1, idx1});
+        Value row = wideRow;
+        if (!row)
+          row = memref::SubViewOp::create(
+              rewriter, loc, sTile, SmallVector<OpFoldResult>{r, idx0},
+              SmallVector<OpFoldResult>{idx1, rewriter.getIndexAttr(N)},
+              SmallVector<OpFoldResult>{idx1, idx1});
         linalg::SoftmaxOp::create(rewriter, loc, TypeRange{}, row, row, 1);
+        if (wideRow) {
+          auto loop = scf::ForOp::create(rewriter, loc, c0, vN, c1);
+          OpBuilder::InsertionGuard guard(rewriter);
+          rewriter.setInsertionPointToStart(loop.getBody());
+          Value j = loop.getInductionVar();
+          Value prob =
+              memref::LoadOp::create(rewriter, loc, row, ValueRange{c0, j});
+          Value half = arith::TruncFOp::create(rewriter, loc, f16, prob);
+          memref::StoreOp::create(rewriter, loc, half, sTile, ValueRange{r, j});
+        }
         if (N < paddedN8) {
           auto zeroColTail =
               scf::ForOp::create(rewriter, loc, vN, vPaddedN8, c1);
@@ -704,6 +779,10 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
     for (Operation *op : SmallVector<Operation *>{
              c.bmm2, c.bmm2Fill, c.softmax, c.scaleOp, c.bmm1, c.bmm1Init})
       rewriter.eraseOp(op);
+    if (c.narrow)
+      rewriter.eraseOp(c.narrow);
+    if (c.keyTranspose)
+      rewriter.eraseOp(c.keyTranspose);
     for (auto dealloc : c.deadDeallocs)
       rewriter.eraseOp(dealloc);
     for (auto alloc : c.deadAllocs)

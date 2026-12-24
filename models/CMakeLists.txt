@@ -37,3 +37,7 @@ endif()
 if(BUDDY_BUILD_YOLOV8_MODEL)
   add_subdirectory(yolov8)
 endif()
+
+if(BUDDY_BUILD_SMOLVLM2_MODEL)
+  add_subdirectory(smolvlm2)
+endif()

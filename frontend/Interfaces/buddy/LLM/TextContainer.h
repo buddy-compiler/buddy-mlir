@@ -24,6 +24,7 @@
 #define FRONTEND_INTERFACES_BUDDY_LLM_TEXTCONTAINER
 
 #include "buddy/Core/Container.h"
+#include "buddy/LLM/ByteLevelBPE.h"
 #include <cctype>
 #include <fstream>
 #include <iostream>
@@ -722,49 +723,10 @@ void Text<T, N>::tokenizeQwen3VL(const std::string &vocab, size_t length,
 
 template <typename T, size_t N>
 std::string Text<T, N>::bytes_to_bpe_string(const std::string &input) {
-  // Byte-to-BPE character mapping logic (strictly corresponds to Python's
-  // bytes_to_unicode)
-  auto get_byte_to_unicode = [](unsigned char b) -> std::string {
-    static const std::unordered_map<unsigned char, std::string> b2u = []() {
-      std::unordered_map<unsigned char, std::string> m;
-      auto bytes_to_unicode_map = [](unsigned char b) -> unsigned int {
-        if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174))
-          return b;
-        static const std::vector<unsigned char> bs = []() {
-          std::vector<unsigned char> res;
-          for (int b = 0; b < 256; b++)
-            if (!((b >= 33 && b <= 126) || (b >= 161 && b <= 172) ||
-                  (b >= 174 && b <= 255)))
-              res.push_back(b);
-          return res;
-        }();
-        for (size_t i = 0; i < bs.size(); i++)
-          if (bs[i] == b)
-            return 256 + i;
-        return b;
-      };
-
-      for (int i = 0; i < 256; i++) {
-        unsigned int code = bytes_to_unicode_map(i);
-        // Convert the code point to a UTF-8 string
-        std::string utf8_char;
-        if (code < 0x80)
-          utf8_char += (char)code;
-        else {
-          utf8_char += (char)(0xC0 | (code >> 6));
-          utf8_char += (char)(0x80 | (code & 0x3F));
-        }
-        m[i] = utf8_char;
-      }
-      return m;
-    }();
-    return b2u.at(b);
-  };
-
+  const auto &alphabet = byteLevelBPEAlphabet();
   std::string result;
-  for (unsigned char b : input) {
-    result += get_byte_to_unicode(b);
-  }
+  for (unsigned char b : input)
+    result += alphabet[b];
   return result;
 }
 

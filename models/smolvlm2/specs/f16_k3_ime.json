@@ -1,0 +1,16 @@
+{
+  "model_family": "smolvlm2",
+  "variant": "f16_k3_ime",
+  "model_id": "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+  "precision": "f16",
+  "max_seq_len": 256,
+  "short_seq_len": 128,
+  "image_size": 512,
+  "num_image_tokens": 64,
+  "hidden_size": 960,
+  "vocab_size": 49280,
+  "num_threads": 8,
+  "decode_num_threads": 4,
+  "ime_decode_shapes": ["960x960", "960x320", "960x2560", "2560x960", "960x49280"],
+  "ime": true
+}

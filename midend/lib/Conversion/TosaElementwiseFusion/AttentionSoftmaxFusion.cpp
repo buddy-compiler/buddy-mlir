@@ -22,6 +22,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Tosa/IR/TosaOps.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
@@ -282,6 +283,52 @@ struct FoldLogSoftmaxExpPattern : public OpRewritePattern<math::ExpOp> {
   }
 };
 
+// Match the stabilized softmax emitted by torch.softmax before TOSA
+// broadcasts become indexing maps. Keep surrounding casts so the reduction
+// still uses the original FP32 values.
+struct FoldTosaSoftmaxPattern : public OpRewritePattern<tosa::MulOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tosa::MulOp mul,
+                                PatternRewriter &rewriter) const override {
+    auto ty = dyn_cast<RankedTensorType>(mul.getType());
+    if (!ty || !ty.hasStaticShape() || ty.getRank() < 2 ||
+        !ty.getElementType().isF32() || ty.getDimSize(ty.getRank() - 1) < 16 ||
+        ty.getDimSize(ty.getRank() - 1) > 8192 || !ty.getNumElements())
+      return failure();
+
+    auto exp = mul.getInput1().getDefiningOp<tosa::ExpOp>();
+    auto inv = mul.getInput2().getDefiningOp<tosa::ReciprocalOp>();
+    if (!exp || !inv || !inv->hasOneUse() || !exp.getResult().hasNUses(2) ||
+        exp.getType() != ty)
+      return failure();
+    auto sum = inv->getOperand(0).getDefiningOp<tosa::ReduceSumOp>();
+    auto sub = exp->getOperand(0).getDefiningOp<tosa::SubOp>();
+    if (!sum || !sub || !sum->hasOneUse() || !sub->hasOneUse() ||
+        sum.getInput() != exp.getResult() || sub.getType() != ty)
+      return failure();
+    auto max = sub.getInput2().getDefiningOp<tosa::ReduceMaxOp>();
+    Value input = sub.getInput1();
+    auto axis = static_cast<unsigned>(ty.getRank() - 1);
+    if (!max || !max->hasOneUse() || max.getInput() != input ||
+        input.getType() != ty || max.getAxis() != axis ||
+        sum.getAxis() != axis ||
+        max.getNanMode() != tosa::NanPropagationMode::PROPAGATE)
+      return failure();
+    SmallVector<int64_t> reduced(ty.getShape());
+    reduced.back() = 1;
+    auto rowTy = RankedTensorType::get(reduced, ty.getElementType());
+    if (max.getType() != rowTy || sum.getType() != rowTy ||
+        inv.getType() != rowTy)
+      return failure();
+    auto init = tensor::EmptyOp::create(rewriter, mul.getLoc(), ty.getShape(),
+                                        ty.getElementType());
+    rewriter.replaceOpWithNewOp<linalg::SoftmaxOp>(mul, TypeRange{ty}, input,
+                                                   init.getResult(), axis);
+    return success();
+  }
+};
+
 class FuseAttentionSoftmaxPass
     : public PassWrapper<FuseAttentionSoftmaxPass,
                          OperationPass<func::FuncOp>> {
@@ -290,7 +337,7 @@ public:
   StringRef getArgument() const final { return "fuse-attention-softmax"; }
   StringRef getDescription() const final {
     return "Fold broadcast-zero mask adds and fuse decomposed "
-           "log_softmax+exp into linalg.softmax";
+           "TOSA softmax or log_softmax+exp into linalg.softmax";
   }
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<arith::ArithDialect, linalg::LinalgDialect,
@@ -298,8 +345,8 @@ public:
   }
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    patterns.add<FoldAddZeroTensorPattern, FoldLogSoftmaxExpPattern>(
-        &getContext());
+    patterns.add<FoldAddZeroTensorPattern, FoldLogSoftmaxExpPattern,
+                 FoldTosaSoftmaxPattern>(&getContext());
     GreedyRewriteConfig config;
     config.setUseTopDownTraversal(true);
     if (failed(
@@ -312,14 +359,13 @@ public:
 // Shared row layout for bufferized vector kernels
 //===----------------------------------------------------------------------===//
 
-static bool hasVectorizableRows(MemRefType input, MemRefType output) {
+static bool hasMatchingRows(MemRefType input, MemRefType output) {
   if (!input || !output || !input.hasStaticShape() || input.getRank() < 2 ||
       input.getShape() != output.getShape() ||
       input.getElementType() != output.getElementType())
     return false;
   Type elem = input.getElementType();
-  return (elem.isF16() || elem.isF32()) && input.isLastDimUnitStride() &&
-         output.isLastDimUnitStride();
+  return elem.isF16() || elem.isF32();
 }
 
 // Decompose a flat row index into the outer (all but last) indices.
@@ -364,7 +410,8 @@ struct LowerSoftmaxToVectorPattern
     Value output = op.getOutput();
     auto inTy = dyn_cast<MemRefType>(input.getType());
     auto outTy = dyn_cast<MemRefType>(output.getType());
-    if (!hasVectorizableRows(inTy, outTy))
+    if (!hasMatchingRows(inTy, outTy) || !inTy.isStrided() ||
+        !outTy.isStrided())
       return failure();
     int64_t rank = inTy.getRank();
     if (static_cast<int64_t>(op.getDimension()) != rank - 1)
@@ -415,6 +462,29 @@ struct LowerSoftmaxToVectorPattern
     Value vZeroElem =
         vector::BroadcastOp::create(rewriter, loc, loadVecTy, elemZero);
 
+    // Bufferized function arguments can have unknown inner strides.
+    // Transfers respect those strides and pad/drop out-of-bounds tail lanes.
+    // Keep direct loads and stores on the contiguous fast path.
+    auto read = [&](OpBuilder &b, Location l, ValueRange idxs,
+                    Value mask = {}) -> Value {
+      if (!inTy.isLastDimUnitStride())
+        return vector::TransferReadOp::create(b, l, loadVecTy, input, idxs,
+                                              elemZero);
+      if (mask)
+        return vector::MaskedLoadOp::create(b, l, loadVecTy, input, idxs, mask,
+                                            vZeroElem);
+      return vector::LoadOp::create(b, l, loadVecTy, input, idxs);
+    };
+    auto write = [&](OpBuilder &b, Location l, Value v, ValueRange idxs,
+                     Value mask = {}) {
+      if (!outTy.isLastDimUnitStride())
+        vector::TransferWriteOp::create(b, l, v, output, idxs);
+      else if (mask)
+        vector::MaskedStoreOp::create(b, l, output, idxs, mask, v);
+      else
+        vector::StoreOp::create(b, l, v, output, idxs);
+    };
+
     auto emitRow = [&](OpBuilder &b, Location l, Value rowIdx) {
       SmallVector<Value> outer = outerIndices(b, l, shape, rowIdx);
       Value buf =
@@ -427,8 +497,7 @@ struct LowerSoftmaxToVectorPattern
             b, l, c0, cMainN, cVF, ValueRange{vNegInf},
             [&](OpBuilder &fb, Location fl, Value k, ValueRange it) {
               auto idxs = withCol(outer, k);
-              Value raw =
-                  vector::LoadOp::create(fb, fl, loadVecTy, input, idxs);
+              Value raw = read(fb, fl, idxs);
               Value vf =
                   isF16 ? Value(arith::ExtFOp::create(fb, fl, f32VecTy, raw))
                         : raw;
@@ -448,8 +517,7 @@ struct LowerSoftmaxToVectorPattern
             b, l, maskTy,
             ValueRange{arith::ConstantIndexOp::create(b, l, tailN)});
         auto idxs = withCol(outer, cMainN);
-        Value raw = vector::MaskedLoadOp::create(b, l, loadVecTy, input, idxs,
-                                                 tailMask, vZeroElem);
+        Value raw = read(b, l, idxs, tailMask);
         Value vf =
             isF16 ? Value(arith::ExtFOp::create(b, l, f32VecTy, raw)) : raw;
         Value maskedForMax =
@@ -508,7 +576,7 @@ struct LowerSoftmaxToVectorPattern
                       ? Value(arith::TruncFOp::create(fb, fl, loadVecTy, prob))
                       : prob;
               auto idxs = withCol(outer, k);
-              vector::StoreOp::create(fb, fl, outV, output, idxs);
+              write(fb, fl, outV, idxs);
               scf::YieldOp::create(fb, fl);
             });
       }
@@ -520,7 +588,7 @@ struct LowerSoftmaxToVectorPattern
                          ? Value(arith::TruncFOp::create(b, l, loadVecTy, prob))
                          : prob;
         auto idxs = withCol(outer, cMainN);
-        vector::MaskedStoreOp::create(b, l, output, idxs, tailMask, outV);
+        write(b, l, outV, idxs, tailMask);
       }
     };
 
@@ -578,7 +646,8 @@ struct LowerUnaryToVectorPattern : public OpRewritePattern<linalg::GenericOp> {
     Value output = op.getDpsInits()[0];
     auto inTy = dyn_cast<MemRefType>(input.getType());
     auto outTy = dyn_cast<MemRefType>(output.getType());
-    if (!hasVectorizableRows(inTy, outTy))
+    if (!hasMatchingRows(inTy, outTy) || !inTy.isLastDimUnitStride() ||
+        !outTy.isLastDimUnitStride())
       return failure();
     Type elemTy = inTy.getElementType();
 
