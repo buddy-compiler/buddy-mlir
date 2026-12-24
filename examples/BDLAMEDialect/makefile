@@ -23,10 +23,10 @@ BUDDY_LLC ?= ../../build/bin/buddy-llc
 
 all: bdlame-matmul-asm
 
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 # bdlame-matmul (Ztt v0.7: configure + load + compute + store)
 # Copy this four-target block when adding another example.
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 
 bdlame-matmul-lower:
 	@echo "=== Lowering BDLAME matrix multiplication ==="
@@ -96,9 +96,9 @@ bdlame-matmul-obj:
 		-o bdlame-matmul.o
 	@echo "Output saved to bdlame-matmul.o"
 
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 # linalg-to-bdlame-matmul-i8 (linalg.matmul, INT8 to INT32)
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 
 linalg-to-bdlame-matmul-i8-lower:
 	${BUDDY_OPT} linalg-to-bdlame-matmul-i8.mlir \
@@ -162,9 +162,9 @@ linalg-to-bdlame-matmul-i8-obj:
 		-mattr=+m,+xbdlame -verify-machineinstrs \
 		-o linalg-to-bdlame-matmul-i8.o
 
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 # linalg-to-bdlame-matmul-f16 (linalg.matmul, FP16 to FP32)
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 
 linalg-to-bdlame-matmul-f16-lower:
 	${BUDDY_OPT} linalg-to-bdlame-matmul-f16.mlir \
@@ -228,9 +228,9 @@ linalg-to-bdlame-matmul-f16-obj:
 		-mattr=+m,+f,+xbdlame -target-abi=lp64 -verify-machineinstrs \
 		-o linalg-to-bdlame-matmul-f16.o
 
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 # linalg-to-bdlame-generic-i8 (linalg.generic, INT8 to INT32)
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 
 linalg-to-bdlame-generic-i8-lower:
 	${BUDDY_OPT} linalg-to-bdlame-generic-i8.mlir \
@@ -294,9 +294,9 @@ linalg-to-bdlame-generic-i8-obj:
 		-mattr=+m,+xbdlame -verify-machineinstrs \
 		-o linalg-to-bdlame-generic-i8.o
 
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 # linalg-to-bdlame-generic-f16 (linalg.generic, FP16 to FP32)
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 
 linalg-to-bdlame-generic-f16-lower:
 	${BUDDY_OPT} linalg-to-bdlame-generic-f16.mlir \
