@@ -20,8 +20,7 @@ buddy_add_model(
   IMPORT_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/codegen/import_colbertv2.py"
   MANIFEST_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/codegen/gen_colbertv2_manifest.py"
   LOWER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/codegen/lower_to_obj.sh"
-  LOWER_ENV "BUDDY_COLBERTV2_SPEC=${BUDDY_COLBERTV2_SPEC}"
-  IMPORT_ABI arg0.layout.json
+  IMPORT_ABI import.json
   IMPORT_DEPS "${BUDDY_CODEGEN_DIR}/gen_config.py"
               "${CMAKE_SOURCE_DIR}/frontend/Python/graph/transform/pack_decode_weights.py"
               "${snapshot}/config.json" "${snapshot}/artifact.metadata"

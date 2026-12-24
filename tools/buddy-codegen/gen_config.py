@@ -895,19 +895,19 @@ def derive_encoder_config(spec: dict, layout: dict) -> dict:
         raise ValueError(
             "IME selection must match the configured matrix shapes"
         )
-    packed = layout.get("ime_n32k8", [])
     uses = layout.get("prepacked_gemm_count", 0)
     if (
-        not isinstance(packed, list)
-        or type(uses) is not int
-        or uses < len(packed)
-        or bool(uses) != bool(packed)
-        or spec.get("prepack_ime_weights", False) is not bool(packed)
-        or (packed and not spec["ime"])
+        type(uses) is not int
+        or uses < 0
+        or spec.get("prepack_ime_weights", False) is not bool(uses)
+        or (uses and not spec["ime"])
     ):
         raise ValueError("Weight layout differs from spec, re-import the model")
-    if packed:
+    if uses:
         prefill["prepacked_gemm_count"] = uses
+        prefill.setdefault(
+            "ime_widths", dict.fromkeys(prefill["ime_shapes"], 32)
+        )
     return {
         "variant": variant,
         "compilation": {"num_threads": threads, "prefill": prefill},
@@ -929,6 +929,12 @@ def derive_fp16_optimizations(spec: dict, variant: str) -> dict:
             for shape in value
         ):
             raise ValueError(f"{key} must contain positive KxN strings")
+        return value
+
+    def flag(key):
+        value = spec.get(key, False)
+        if type(value) is not bool:
+            raise ValueError(f"{key} must be a boolean")
         return value
 
     decode_shapes = shapes("ime_decode_shapes")
@@ -959,25 +965,21 @@ def derive_fp16_optimizations(spec: dict, variant: str) -> dict:
                 "A100 Prefill packing only supports 32-column panels"
             )
         prefill_shapes = list(prefill_widths)
-    fold_zero_init = spec.get("ime_prefill_fold_zero_init", False)
-    if type(fold_zero_init) is not bool or (
-        fold_zero_init and not prefill_shapes
-    ):
+    fold_zero_init = flag("ime_prefill_fold_zero_init")
+    if fold_zero_init and not prefill_shapes:
         raise ValueError(
-            "ime_prefill_fold_zero_init must be a boolean and requires IME prefill shapes"
+            "ime_prefill_fold_zero_init requires IME prefill shapes"
         )
-    pair_rows = spec.get("ime_prefill_pair_rows", False)
-    if type(pair_rows) is not bool or (pair_rows and not fold_zero_init):
+    pair_rows = flag("ime_prefill_pair_rows")
+    if pair_rows and not fold_zero_init:
         raise ValueError(
-            "ime_prefill_pair_rows must be a boolean and requires ime_prefill_fold_zero_init"
+            "ime_prefill_pair_rows requires ime_prefill_fold_zero_init"
         )
     kernel = spec.get("ime_decode_kernel", "gemv" if has_packing else "generic")
     vlen = spec.get("prefill_rvv_vlen_bits", 0)
     width = spec.get("prefill_rvv_vector_size", 0)
-    silu = spec.get("prefill_optimize_silu", False)
-    balance = spec.get("prefill_balance_parallel_loops", False)
-    if type(balance) is not bool:
-        raise ValueError("prefill_balance_parallel_loops must be a boolean")
+    silu = flag("prefill_optimize_silu")
+    balance = flag("prefill_balance_parallel_loops")
     serial_limit = spec.get("prefill_max_serial_trip_count", 0)
     if (
         type(serial_limit) is not int
@@ -987,16 +989,12 @@ def derive_fp16_optimizations(spec: dict, variant: str) -> dict:
         raise ValueError(
             "prefill_max_serial_trip_count requires loop balancing and a nonnegative integer"
         )
-    elide_barrier = spec.get("prefill_elide_omp_barrier", False)
-    if type(elide_barrier) is not bool:
-        raise ValueError("prefill_elide_omp_barrier must be a boolean")
-    vector_math = spec.get("prefill_vectorize_exp_erf", False)
-    if type(vector_math) is not bool:
-        raise ValueError("prefill_vectorize_exp_erf must be a boolean")
-    div_rsqrt = spec.get("prefill_vectorize_div_rsqrt", False)
-    if type(div_rsqrt) is not bool or (div_rsqrt and not vector_math):
+    elide_barrier = flag("prefill_elide_omp_barrier")
+    vector_math = flag("prefill_vectorize_exp_erf")
+    div_rsqrt = flag("prefill_vectorize_div_rsqrt")
+    if div_rsqrt and not vector_math:
         raise ValueError(
-            "prefill_vectorize_div_rsqrt must be a boolean and requires prefill_vectorize_exp_erf"
+            "prefill_vectorize_div_rsqrt requires prefill_vectorize_exp_erf"
         )
     if vector_math and (not vlen or silu):
         raise ValueError(
@@ -1004,8 +1002,6 @@ def derive_fp16_optimizations(spec: dict, variant: str) -> dict:
         )
     if kernel not in ("generic", "gemv"):
         raise ValueError("ime_decode_kernel must be generic or gemv")
-    if type(silu) is not bool:
-        raise ValueError("prefill_optimize_silu must be a boolean")
     if type(vlen) is not int or (
         vlen and (vlen < 128 or vlen > 65536 or vlen & (vlen - 1))
     ):

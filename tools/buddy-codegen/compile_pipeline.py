@@ -1240,10 +1240,6 @@ def main():
 
     parser.add_argument("--output", help="Output .o file (single-file mode)")
     parser.add_argument(
-        "--encoder-layout",
-        help="Compile one encoder subgraph from a raw model spec and its imported weight layout",
-    )
-    parser.add_argument(
         "--pipeline",
         choices=["standard", "forward", "subgraph", "subgraph_decode"],
         help="Pipeline type (single-file mode)",
@@ -1314,17 +1310,6 @@ def main():
 
     with open(args.config) as f:
         config = json.load(f)
-
-    if args.encoder_layout:
-        from gen_config import derive_encoder_config
-
-        if not args.input or args.pipeline != "subgraph":
-            parser.error("--encoder-layout requires a single subgraph")
-        with open(args.encoder_layout) as f:
-            config = derive_encoder_config(config, json.load(f))
-        attrs = args.llc_attrs.split()
-        if rvv_enabled(attrs):
-            args.llc_attrs = " ".join(attrs + a100_llc_args(attrs))
 
     if args.compile_all:
         if not args.mlir_dir or not args.output_dir:

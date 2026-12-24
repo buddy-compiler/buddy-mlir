@@ -16,11 +16,11 @@
 # ===----------------------------------------------------------------------===//
 
 import argparse
-import hashlib
 import json
 import math
 import os
 import string
+import sys
 import tempfile
 import unicodedata
 from pathlib import Path
@@ -41,6 +41,11 @@ from tokenizers import Tokenizer
 from torch import nn
 from torch._inductor.decomposition import decompositions
 from transformers import BertConfig, BertModel
+
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[3] / "tools/buddy-codegen")
+)
+from gen_config import derive_encoder_config  # noqa: E402
 
 
 def export_tokenizer(source, dest):
@@ -128,41 +133,14 @@ def load_encoder(root, spec):
     )
 
 
-def write_weights(path, layout, params, packed, packed_uses):
-    # Hash the ordered, typed parameter layout and the exact exported bytes.
-    metadata = path.with_suffix(".layout.json")
-
-    def digest(data):
-        return hashlib.sha256(data).hexdigest()
-
-    signature = {
-        "layout": layout,
-        "sha256": [digest(memoryview(p.detach().numpy())) for p in params],
-    }
-    if packed:
-        signature["ime_n32k8"] = sorted(packed)
-        signature["prepacked_gemm_count"] = packed_uses
-    if (
-        path.exists()
-        and metadata.exists()
-        and json.loads(metadata.read_text()) == signature
-    ):
-        with path.open("rb") as f:
-            if all(
-                digest(f.read(p.nbytes)) == sha
-                for p, sha in zip(params, signature["sha256"])
-            ) and not f.read(1):
-                return
-        raise ValueError(
-            "Cached weights are corrupt. Remove arg0.data and rebuild."
-        )
+def write_weights(path, params):
+    # The build tracks the checkpoint and spec. Publish only a complete blob.
     with tempfile.TemporaryDirectory(dir=path.parent) as staging:
         tmp = Path(staging) / path.name
         with tmp.open("wb") as f:
             for p in params:
                 p.detach().numpy().tofile(f)
-        os.replace(tmp, path)
-        metadata.write_text(json.dumps(signature))
+        tmp.replace(path)
 
 
 class Projection(nn.Module):
@@ -265,42 +243,44 @@ def trace(name, module, args):
 
 def prepare_weights(model, spec, query_graph, params, doc_graph, doc_params):
     """Check the common ABI while both parameter lists still use logical weights."""
-    names = {p.data_ptr(): name for name, p in model.named_parameters()}
     dtype = next(model.parameters()).dtype
+    size = sum(p.numel() for p in params)
+    if size != spec["params_size"]:
+        raise ValueError("Unexpected parameter count")
 
     def layout(weights):
-        if sum(p.numel() for p in weights) != spec["params_size"] or any(
-            not p.is_contiguous() or p.dtype != dtype for p in weights
-        ):
-            raise ValueError("Unexpected parameter count, layout or type")
-        return [
-            [names[p.data_ptr()], list(p.shape), str(p.dtype)] for p in weights
-        ]
+        if any(not p.is_contiguous() or p.dtype != dtype for p in weights):
+            raise ValueError("Unexpected parameter layout or type")
+        return [(p.data_ptr(), p.shape) for p in weights]
 
     signature = layout(params)
     if layout(doc_params) != signature:
         raise ValueError("Query and document weight order differs")
-    prepack = spec.get("prepack_ime_weights", False)
-    if type(prepack) is not bool or (
-        prepack and (not spec["ime"] or spec["variant"] != "f16")
-    ):
-        raise ValueError("Offline packing requires FP16 IME")
-    if not prepack:
-        return signature, []
 
-    indices = pack_prefill_matmul_weights(
-        query_graph,
-        dict.fromkeys(spec["ime_prefill_shapes"], 32),
-        shared_graphs=(doc_graph,),
+    projections = (
+        {
+            layer.weight.data_ptr()
+            for layer in model.modules()
+            if isinstance(layer, Projection)
+        }
+        if spec.get("prepack_ime_weights")
+        else set()
     )
-    projections = {
-        name + ".weight"
-        for name, layer in model.named_modules()
-        if isinstance(layer, Projection)
-    }
+    # Both encoders consume every projection once from the same weight blob.
+    config = derive_encoder_config(
+        spec, {"prepacked_gemm_count": 2 * len(projections)}
+    )
+    config["params_size"] = size
+    if not projections:
+        return config, []
+
+    widths = config["compilation"]["prefill"]["ime_widths"]
+    indices = pack_prefill_matmul_weights(
+        query_graph, widths, shared_graphs=(doc_graph,)
+    )
     if {signature[i][0] for i in indices} != projections:
         raise ValueError("Every projection must use an IME panel")
-    return signature, indices
+    return config, indices
 
 
 def lower(name, graph, packed):
@@ -347,7 +327,7 @@ def export(spec, root, dest):
 
     query, weights = trace("query", model, examples(q))
     document, doc_weights = trace("document", model, examples(d))
-    layout, packed = prepare_weights(
+    config, packed = prepare_weights(
         model, spec, query, weights, document, doc_weights
     )
     maxsim, params = trace(
@@ -366,8 +346,8 @@ def export(spec, root, dest):
     forwards, kernels = zip(*(lower(*stage) for stage in stages))
     write_module(dest / "forward.mlir", forwards)
     write_module(dest / "subgraph0.mlir", kernels)
-    uses = sum(len(indices) for _, _, indices in stages)
-    write_weights(dest / "arg0.data", layout, weights, packed, uses)
+    write_weights(dest / "arg0.data", weights)
+    (dest / "import.json").write_text(json.dumps(config))
     export_tokenizer(root / "tokenizer.json", dest / "colbert_tokenizer.json")
 
 

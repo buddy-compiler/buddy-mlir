@@ -16,7 +16,6 @@
 # ===----------------------------------------------------------------------===//
 import argparse
 import json
-import math
 from pathlib import Path
 
 
@@ -24,14 +23,9 @@ def manifest(spec, args):
     size = spec["params_size"]
     q, d, dim = spec["query_maxlen"], spec["doc_maxlen"], spec["dim"]
     dtype = spec["variant"]
-    layout = json.loads(args.import_abi.read_text())["layout"]
-    expected = {"f16": "torch.float16", "f32": "torch.float32"}[dtype]
-    if sum(math.prod(shape) for _, shape, _ in layout) != size or any(
-        ty != expected for _, _, ty in layout
-    ):
-        raise ValueError(
-            "Imported parameter layout does not match the manifest"
-        )
+    config = json.loads(args.import_abi.read_text())
+    if config["params_size"] != size or config["variant"] != dtype:
+        raise ValueError("Imported parameters do not match the manifest")
     attrs = {
         "version": args.version,
         "model_name": spec["model_id"],

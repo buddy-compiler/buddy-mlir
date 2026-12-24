@@ -19,18 +19,15 @@
 #include "buddy/Core/Container.h"
 #include "buddy/runtime/core/ModelManifest.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <iomanip>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <vector>
 
 namespace buddy::runtime {
@@ -40,39 +37,22 @@ template <typename Weight> class Weights : public MemRef<Weight, 1> {
 public:
   Weights(const std::string &path, size_t count)
       : MemRef<Weight, 1>(std::vector<size_t>{count}, false, 0) {
-    int fd = open(path.c_str(), O_RDONLY);
-    if (fd < 0)
-      throw std::runtime_error("Cannot open weights: " + path);
-    struct stat info{};
-    bytes = count * sizeof(Weight);
-    if (fstat(fd, &info) || info.st_size != static_cast<off_t>(bytes)) {
-      close(fd);
+    auto file = llvm::MemoryBuffer::getFile(path, /*IsText=*/false,
+                                            /*RequiresNullTerminator=*/false);
+    if (!file)
+      throw std::runtime_error("Cannot read weights: " + path);
+    buffer = std::move(*file);
+    const size_t bytes = buffer->getBufferSize();
+    if (bytes % sizeof(Weight) || bytes / sizeof(Weight) != count)
       throw std::runtime_error("Weight size does not match the manifest");
-    }
-    void *mapping = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
-    close(fd);
-    if (mapping == MAP_FAILED)
-      throw std::runtime_error("Cannot map weights: " + path);
-    this->aligned = static_cast<Weight *>(mapping);
+    // The MemRef ABI takes a mutable pointer, but both encoders only read it.
+    this->aligned = reinterpret_cast<Weight *>(
+        const_cast<char *>(buffer->getBufferStart()));
   }
-  ~Weights() { munmap(this->aligned, bytes); }
-  Weights(const Weights &) = delete;
-  Weights &operator=(const Weights &) = delete;
 
 private:
-  size_t bytes;
+  std::unique_ptr<llvm::MemoryBuffer> buffer;
 };
-
-struct CloseLibrary {
-  void operator()(void *handle) const { dlclose(handle); }
-};
-using Library = std::unique_ptr<void, CloseLibrary>;
-Library loadLibrary(const std::string &path, int flags) {
-  Library lib(dlopen(path.c_str(), flags));
-  if (!lib)
-    throw std::runtime_error(dlerror());
-  return lib;
-}
 
 using Ids = MemRef<int64_t, 2>;
 using Bias = MemRef<float, 4>;
@@ -95,6 +75,17 @@ template <class F> void printArray(size_t n, F get) {
   }
   std::cout << ']';
 }
+
+// A shorter encoder can borrow the contiguous prefix of a token buffer.
+// Only the original MemRef owns the allocation.
+template <typename Buffer> struct TokenPrefix : Buffer {
+  TokenPrefix(Buffer &input, size_t axis, size_t length) {
+    this->aligned = input.getData();
+    std::copy_n(input.getSizes(), input.getRank(), this->sizes);
+    this->sizes[axis] = length;
+    this->setStrides();
+  }
+};
 
 struct Encoding {
   Ids ids;
@@ -136,10 +127,10 @@ void runRetrieval(const RunConfig &cfg, const ModelManifest &manifest) {
     throw std::runtime_error("Invalid ColBERTv2 manifest");
   colbertv2::Tokenizer tokenizer(manifest.vocabPath);
   Weights<Weight> weights(manifest.weightPaths.front(), count);
-  std::vector<Library> deps;
-  for (const auto &path : manifest.dependentSoPaths)
-    deps.emplace_back(loadLibrary(path, RTLD_NOW | RTLD_GLOBAL));
-  auto lib = loadLibrary(manifest.soPath, RTLD_NOW | RTLD_LOCAL);
+  std::unique_ptr<void, int (*)(void *)> lib(
+      dlopen(manifest.soPath.c_str(), RTLD_NOW | RTLD_LOCAL), dlclose);
+  if (!lib)
+    throw std::runtime_error(dlerror());
   auto query = symbol<Encode>(lib.get(), "_mlir_ciface_query");
   auto document = symbol<Encode>(lib.get(), "_mlir_ciface_document");
   auto maxsim = symbol<MaxSim>(lib.get(), "_mlir_ciface_maxsim");
@@ -151,25 +142,31 @@ void runRetrieval(const RunConfig &cfg, const ModelManifest &manifest) {
       std::cerr << stage << "_ms=" << elapsed.count() << '\n';
     }
   };
-  auto encode = [&](llvm::StringRef text, bool isQuery) {
-    const size_t n = isQuery ? q : d;
-    Encoding out(n, dim);
+  Encoding queryOut(q, dim), docOut(d, dim);
+  Tensor penalty({1, 1, d});
+  auto encode = [&](llvm::StringRef text, bool isQuery) -> Encoding & {
+    auto &out = isQuery ? queryOut : docOut;
+    const size_t n = out.ids.getSize();
     const size_t used =
         tokenizer.encode(text.str(), isQuery, {out.ids.getData(), n},
                          {out.bias.getData(), n}, {out.valid.getData(), n});
     const auto begin = Clock::now();
     if (!isQuery && q < d && used <= q) {
-      // Both graphs export the same encoder. Keep the document marker and
-      // masks, dropping only trailing padding beyond the shorter graph.
-      Ids ids(out.ids.getData(), {1, q});
-      Bias bias(out.bias.getData(), {1, 1, 1, q});
-      Tensor valid(out.valid.getData(), {1, q, 1});
+      // Keep the document marker and masks when running the shorter graph.
+      TokenPrefix<Ids> ids(out.ids, 1, q);
+      TokenPrefix<Bias> bias(out.bias, 3, q);
+      TokenPrefix<Tensor> valid(out.valid, 1, q);
       Tensor prefix({1, q, dim}, false, 0);
       query(&prefix, &weights, &ids, &bias, &valid);
       // MaxSim and the document API still consume the full document shape.
-      out.embedding = Tensor({1, d, dim}, 0.0f);
-      std::copy_n(prefix.getData(), q * dim, out.embedding.getData());
+      if (!out.embedding.getData())
+        out.embedding = Tensor({1, d, dim});
+      auto *data = out.embedding.getData();
+      std::copy_n(prefix.getData(), q * dim, data);
+      std::fill(data + q * dim, data + d * dim, 0.0f);
     } else {
+      // The generated encoder returns a new allocation on each call.
+      out.embedding = Tensor({1, n, dim}, false, 0);
       (isQuery ? query : document)(&out.embedding, &weights, &out.ids,
                                    &out.bias, &out.valid);
     }
@@ -201,15 +198,14 @@ void runRetrieval(const RunConfig &cfg, const ModelManifest &manifest) {
     if (obj->size() != 2 || !queryText || !documents)
       throw std::runtime_error(
           "Expected query, document, or query and documents");
-    auto queryOut = encode(*queryText, true);
+    encode(*queryText, true);
     std::vector<float> scores;
     scores.reserve(documents->size());
     for (const auto &item : *documents) {
       auto text = item.getAsString();
       if (!text)
         throw std::runtime_error("Expected a document string");
-      auto docOut = encode(*text, false);
-      Tensor penalty({1, 1, d});
+      encode(*text, false);
       for (size_t i = 0; i < d; ++i)
         penalty.getData()[i] = docOut.valid.getData()[i] ? 0.0f : -9999.0f;
       Score score({1}, false, 0);

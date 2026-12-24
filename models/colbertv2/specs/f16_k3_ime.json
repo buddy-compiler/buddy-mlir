@@ -22,10 +22,10 @@
   "prefill_vectorize_exp_erf": true,
   "prefill_vectorize_div_rsqrt": true,
   "prefill_rvv_vlen_bits": 1024,
-  "ime_prefill_shapes": [
-    "768x768",
-    "768x3072",
-    "3072x768",
-    "768x128"
+  "ime_prefill_packing": [
+    {"weight_shape": [768, 768], "packed_shape": [24, 96, 4, 8, 8]},
+    {"weight_shape": [768, 3072], "packed_shape": [96, 96, 4, 8, 8]},
+    {"weight_shape": [3072, 768], "packed_shape": [24, 384, 4, 8, 8]},
+    {"weight_shape": [768, 128], "packed_shape": [4, 96, 4, 8, 8]}
   ]
 }
