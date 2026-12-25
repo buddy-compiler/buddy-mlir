@@ -117,7 +117,7 @@ jobs:
   run:
     name: Run the cross-compiled packages
     needs: cross
-    runs-on: [ubuntu-24.04-riscv, rva23, xlarge]
+    runs-on: [rva23, xlarge]
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v6

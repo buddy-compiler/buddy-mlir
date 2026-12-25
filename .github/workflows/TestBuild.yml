@@ -23,7 +23,7 @@ jobs:
         arch: [x64, arm64, riscv64]
         python: ["3.12"]
 
-    runs-on: ${{ matrix.arch == 'riscv64' && fromJSON('["ubuntu-24.04-riscv", "rva23", "xlarge"]') || fromJSON(format('["self-hosted", "{0}"]', matrix.arch)) }}
+    runs-on: ${{ matrix.arch == 'riscv64' && fromJSON('["rva23", "xlarge"]') || fromJSON(format('["self-hosted", "{0}"]', matrix.arch)) }}
 
     steps:
       - name: Print target

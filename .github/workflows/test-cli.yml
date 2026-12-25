@@ -36,7 +36,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x64, riscv64]
-    runs-on: ${{ matrix.arch == 'riscv64' && fromJSON('["ubuntu-24.04-riscv", "rva23", "xlarge"]') || fromJSON(format('["self-hosted", "{0}"]', matrix.arch)) }}
+    runs-on: ${{ matrix.arch == 'riscv64' && fromJSON('["rva23", "xlarge"]') || fromJSON(format('["self-hosted", "{0}"]', matrix.arch)) }}
     steps:
       - uses: actions/checkout@v6
         with:
