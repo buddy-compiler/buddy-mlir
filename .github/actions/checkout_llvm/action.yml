@@ -3,7 +3,7 @@ description: Prepare the LLVM submodule
 
 inputs:
   llvm-src:
-    description: Path to the llvm-project checkout. Defaults to a runner-local cache.
+    description: Path to the llvm-project checkout. Defaults to $HOME/src/llvm-project.
     required: false
     default: ''
 
@@ -19,10 +19,7 @@ runs:
         set -euo pipefail
         LLVM_SRC="${{ inputs.llvm-src }}"
         if [ -z "$LLVM_SRC" ]; then
-          case "$(uname -m)" in
-            riscv64) LLVM_SRC="$HOME/src/llvm-project" ;;
-            *) LLVM_SRC="$HOME/actions-runner/workspace/llvm-project" ;;
-          esac
+          LLVM_SRC="$HOME/src/llvm-project"
         fi
         GIT_AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')"
 

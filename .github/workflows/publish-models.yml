@@ -105,7 +105,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "CACHE_ROOT=$HOME/buddy-rax-cache" >> "$GITHUB_ENV"
-          echo "LLVM_SRC=$HOME/actions-runner/workspace/llvm-project" >> "$GITHUB_ENV"
+          echo "LLVM_SRC=$HOME/src/llvm-project" >> "$GITHUB_ENV"
           mkdir -p "$HOME/buddy-rax-cache" "$HOME/actions-runner/workspace"
 
       - name: Checkout revision
@@ -117,8 +117,6 @@ jobs:
 
       - name: Checkout LLVM submodule
         uses: ./.github/actions/checkout_llvm
-        with:
-          llvm-src: ${{ env.LLVM_SRC }}
 
       - name: Link cached LLVM source
         # `make host` reads llvm/llvm; a symlink keeps source mtimes stable so
