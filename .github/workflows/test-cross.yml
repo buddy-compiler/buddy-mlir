@@ -63,9 +63,10 @@ jobs:
           rm -rf llvm
           ln -s "$LLVM_SRC" llvm
 
-      - uses: astral-sh/setup-uv@f98e06938123ccabd21905ea5d0069192241f9f1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.14.0"
+          version: latest-known
+          require-checksums: "true"
           python-version: "3.12"
           activate-environment: "true"
           no-project: "true"
@@ -130,9 +131,10 @@ jobs:
 
       - uses: ./.github/actions/checkout_llvm
 
-      - uses: astral-sh/setup-uv@f98e06938123ccabd21905ea5d0069192241f9f1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.14.0"
+          version: latest-known
+          require-checksums: "true"
           python-version: "3.12"
           activate-environment: "true"
           no-project: "true"
