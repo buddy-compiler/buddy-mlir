@@ -203,6 +203,42 @@ h = rng.standard_normal((1, HID)).astype(numpy.float32)
 print("moe residual: bit-identical", numpy.array_equal(yr, h + y))
 # CHECK-NEXT: moe residual: bit-identical True
 
+# with a gated shared expert (buddy::moe_experts_shared, Qwen4-MoE): packed
+# as expert EXPERTS, weighted by sigmoid(x . shared gate) in one more slot
+# of each row; with the fused RMSNorm, whose weight comes after the shared
+# gate's
+s_gate_up = (rng.standard_normal((1, 2 * INTER, HID)) * 0.1).astype(
+    numpy.float32
+)
+s_down = (rng.standard_normal((1, HID, INTER)) * 0.1).astype(numpy.float32)
+s_gate = rng.standard_normal(HID).astype(numpy.float32) * 0.2
+all_gu = numpy.concatenate((gate_up, s_gate_up))
+all_dn = numpy.concatenate((down, s_down))
+sgu_tiles, sdn_tiles = k3_w4.pack_moe(all_gu, all_dn)
+for m, fused in ((1, False), (8, False), (32, False), (1, True), (32, True)):
+    spec = k3_w4.moe_spec(m, HID, INTER, EXPERTS, TOPK, THREADS, shared=True)
+    extra = []
+    if fused:
+        spec = dict(spec, name=spec["name"] + "_rms", norm_eps=EPS)
+        extra = [nw]
+    ee = jit([spec])
+    x = (3 * rng.standard_normal((m, HID))).astype(numpy.float32)
+    (y,) = call(
+        ee, spec["name"], 1, [2], x, wr, sgu_tiles, sdn_tiles, s_gate, *extra
+    )
+    xr = rmsnorm(x, nw, EPS) if fused else x
+    idx, w = route(xr, wr, TOPK)
+    sw = 1 / (1 + numpy.exp(-(xr.astype(numpy.float64) @ s_gate)))
+    idx = numpy.concatenate((idx, numpy.full((m, 1), EXPERTS)), axis=1)
+    w = numpy.concatenate((w, sw[:, None]), axis=1)
+    want = ref_moe(xr, idx, w, all_gu, all_dn)
+    report(f"moe shared m{m}{' rms' if fused else ''}", y, want, 1e-5)
+# CHECK-NEXT: moe shared m1: (1, 256) error ok
+# CHECK-NEXT: moe shared m8: (8, 256) error ok
+# CHECK-NEXT: moe shared m32: (32, 256) error ok
+# CHECK-NEXT: moe shared m1 rms: (1, 256) error ok
+# CHECK-NEXT: moe shared m32 rms: (32, 256) error ok
+
 
 # ── attention with q_norm / k_norm ──────────────────────────────────────────
 
@@ -326,3 +362,22 @@ for m, start, ctx, ime in (
 # CHECK-NEXT: k cache: True
 # CHECK-NEXT: attention qk_norm m64 start 41 ime: (64, 512) error ok
 # CHECK-NEXT: k cache: True
+
+
+# ── a bf16 router (moe_spec "router_bf16", k3_w4_rewrite router_bf16) ──────
+# The router of bf16 values stored as their bf16 bytes: the same results as
+# the f32 router, bit for bit.
+wr16 = (wr.view(numpy.uint32) & 0xFFFF0000).view(numpy.float32)
+rb_bytes = (
+    (wr16.view(numpy.uint32) >> 16).astype("<u2").reshape(-1).view(numpy.int8)
+)
+for m in (1, 32):
+    spec = k3_w4.moe_spec(m, HID, INTER, EXPERTS, TOPK, THREADS)
+    rb = dict(spec, name=spec["name"] + "_rb", router_bf16=True)
+    ee = jit([spec, rb])
+    x = rng.standard_normal((m, HID)).astype(numpy.float32)
+    (y,) = call(ee, spec["name"], 1, [2], x, wr16, gu_tiles, dn_tiles)
+    (y16,) = call(ee, rb["name"], 1, [2], x, rb_bytes, gu_tiles, dn_tiles)
+    print(f"moe bf16 router m{m}: bit-identical", numpy.array_equal(y, y16))
+# CHECK: moe bf16 router m1: bit-identical True
+# CHECK-NEXT: moe bf16 router m32: bit-identical True

@@ -292,9 +292,11 @@ class _Rewriter:
         ime_weights=None,
         cache=None,
         merge_pairs=False,
+        router_bf16=False,
     ):
         self.g = graph
         self.merge_pairs = merge_pairs
+        self.router_bf16 = router_bf16
         self.m = m
         self.threads = threads
         self.refs = graph._params_ref
@@ -495,6 +497,8 @@ class _Rewriter:
         input, which rewrite_glu fuses)."""
         groups = {}
         for node in list(self.g.body):
+            if node.name in self.keep_f32:
+                continue
             if isinstance(node, (AddMMOp, MatmulOp)) and self.is_linear(node):
                 lhs_pos = self._weight_arg(node)[0]
                 lhs = self.g.node_table[str(node.args[lhs_pos])]
@@ -686,6 +690,19 @@ class _Rewriter:
             return None
         return router
 
+    def mark_moe_routers(self):
+        """Keep the routers of the MoE blocks f32 (rewrite_moe), before the
+        other rewrites: a router with N % NB == 0 that shares its input with
+        two other Linears (Qwen4's shared expert) is not a q / k / v group."""
+        for node in self.g.body:
+            if not isinstance(node, MoEExpertsOp):
+                continue
+            x, idx, wts = (str(a) for a in node.args[:3])
+            experts = self._shape(str(node.args[4]))[0]
+            router = self._router_of(x, idx, wts, experts)
+            if router is not None:
+                self.keep_f32.add(router.name)
+
     def rewrite_moe(self):
         """Each MoE block -> one "moe" kernel that also routes: from the
         experts' input x and the f32 router weight, it computes the logits,
@@ -693,13 +710,18 @@ class _Rewriter:
         sum 1, Qwen3-MoE's norm_topk_prob), then the experts on all the
         experts' int4 tiles (pack_moe). The router stays f32: an int4 router
         can select other experts (llama.cpp does not quantize it either).
-        The routing nodes (matmul, softmax, top-k) become dead."""
+        The routing nodes (matmul, softmax, top-k) become dead.
+
+        buddy::moe_experts_shared: the shared expert is packed as one more
+        expert (its intermediate size must be the experts'), its f32 gate
+        weight becomes an argument [k] of the kernel."""
         for node in list(self.g.body):
             if not isinstance(node, MoEExpertsOp):
                 continue
             if self.PREFIX != "k3":
                 raise RuntimeError(f"{self.PREFIX}_w4: no MoE kernels")
             x, idx, wts, gu, dn = (str(a) for a in node.args[:5])
+            shared = [str(a) for a in node.args[5:8]]
             experts, hidden, inter = self._shape(dn)
             rows, topk = self._shape(idx)
             router = self._router_of(x, idx, wts, experts)
@@ -711,16 +733,56 @@ class _Rewriter:
             self.keep_f32.add(router.name)
             rw = str(router.args[1])
             key = tuple(
-                self.refs[self.param_index(p)].data_ptr() for p in (gu, dn)
+                self.refs[self.param_index(p)].data_ptr()
+                for p in [gu, dn] + shared[:2]
             )
             if key not in self.cache:
-                self.cache[key] = pack_moe(self.weight(gu), self.weight(dn))
+                wgu, wdn = self.weight(gu), self.weight(dn)
+                if shared:
+                    sgu, sdn = self.weight(shared[0]), self.weight(shared[1])
+                    if sdn.shape != (hidden, inter):
+                        raise RuntimeError(
+                            f"k3_w4: {node.name}: the shared expert's "
+                            f"intermediate size {sdn.shape[1]} is not the "
+                            f"experts' {inter}"
+                        )
+                    wgu = numpy.concatenate((wgu, sgu[None]))
+                    wdn = numpy.concatenate((wdn, sdn[None]))
+                self.cache[key] = pack_moe(wgu, wdn)
             gu_tiles, dn_tiles = self.cache[key]
             self.set_param(gu, gu_tiles, TensorDType.Int8)
             self.set_param(dn, dn_tiles, TensorDType.Int8)
-            spec = moe_spec(rows, hidden, inter, experts, topk, self.threads)
+            spec = moe_spec(
+                rows,
+                hidden,
+                inter,
+                experts,
+                topk,
+                self.threads,
+                bool(shared),
+            )
+            # router_bf16: the router as bf16 (rounded to nearest even;
+            # exact for a bf16 checkpoint), half the bytes each row reads
+            if self.router_bf16:
+                wr32 = numpy.ascontiguousarray(self.weight(rw), numpy.float32)
+                bits = wr32.view(numpy.uint32).astype(numpy.uint64)
+                bits = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
+                self.set_param(
+                    rw,
+                    bits.astype("<u2").reshape(-1).view(numpy.int8),
+                    TensorDType.Int8,
+                )
+                spec = dict(spec, name=spec["name"] + "_rb", router_bf16=True)
             self.kernels[spec["name"]] = spec
             args = [x, rw, gu, dn]
+            if shared:
+                sg = shared[2]
+                self.set_param(
+                    sg,
+                    self.weight(sg).reshape(-1).astype(numpy.float32),
+                    TensorDType.Float32,
+                )
+                args.append(sg)
             call = CallExternalOp(
                 call_func_name=spec["name"],
                 args=args,
@@ -734,6 +796,9 @@ class _Rewriter:
             )
             self.replace(node, call)
             self.link(call, args)
+            for p in shared[:2]:
+                if not self.g.node_table[p]._children:
+                    self.drop_param(p)
 
     def rewrite_plain(self):
         """Every other Linear -> one "plain" kernel, with the rows of its
@@ -1527,6 +1592,7 @@ def k3_w4_rewrite(
     cache: dict = None,
     rewriter=_Rewriter,
     merge_pairs: bool = False,
+    router_bf16: bool = False,
 ) -> list:
     """Rewrite the Linear layers and attention of `graph` (m rows per call,
     start position in the graph input `pos_input`) to kernel calls; the
@@ -1542,7 +1608,8 @@ def k3_w4_rewrite(
     of another graph traced from the same model.
 
     `merge_pairs`: two Linears of one input as one "multi" kernel too
-    (rewrite_qkv; Qwen4's linear-attention qkv and z).
+    (rewrite_qkv; Qwen4's linear-attention qkv and z). `router_bf16`: the
+    MoE routers stored as bf16 (exact for a bf16 checkpoint), read as f32.
 
     `rewriter`: the _Rewriter subclass of another kernel collection.
 
@@ -1558,7 +1625,9 @@ def k3_w4_rewrite(
         ime_weights,
         cache=cache,
         merge_pairs=merge_pairs,
+        router_bf16=router_bf16,
     )
+    rw.mark_moe_routers()
     rw.rewrite_qkv()
     rw.rewrite_glu()
     rw.rewrite_moe()
@@ -2308,21 +2377,36 @@ def _tiles(fn, ty, spec, a, xq, xs, ys, tw, tiles, threads, g0):
         scf.ReduceOp([], 0)
 
 
-def moe_spec(m, k, inter, experts, topk, threads) -> dict:
+def moe_spec(m, k, inter, experts, topk, threads, shared=False) -> dict:
     """A MoE block (buddy::moe_experts, frontend moe.py, with its routing):
     m rows of k, `topk` of `experts` experts each, of intermediate size
-    `inter`."""
+    `inter`. With `shared` (buddy::moe_experts_shared), also a gated shared
+    expert of the same intermediate size: expert number `experts` of the
+    packed weights, in one more slot of every row (_moe_slots)."""
     return {
-        "name": f"k3_moe_m{m}_k{k}_i{inter}_e{experts}_t{topk}",
+        "name": f"k3_moe_m{m}_k{k}_i{inter}_e{experts}_t{topk}"
+        + ("_s" if shared else ""),
         "kind": "moe",
         "m": m,
         "k": k,
         "inter": inter,
         "experts": experts,
         "topk": topk,
+        "shared": shared,
         "threads": threads,
         "bias": False,
     }
+
+
+def _moe_slots(spec) -> int:
+    """The experts each row runs: its topk, and the shared expert."""
+    return spec["topk"] + int(bool(spec.get("shared")))
+
+
+def _moe_packed_experts(spec) -> int:
+    """The experts of the packed weights: the routed ones, and the shared
+    one after them."""
+    return spec["experts"] + int(bool(spec.get("shared")))
 
 
 def pack_moe(gate_up: numpy.ndarray, down: numpy.ndarray):
@@ -2352,7 +2436,7 @@ def _moe_fn(ty, spec):
     selected expert's weights once per call instead of once per row. The
     down tiles write z [m * topk, k] per (row, slot); the last loop sums
     the topk rows of z of each row, scaled by their weights."""
-    m, k, inter, kk = spec["m"], spec["k"], spec["inter"], spec["topk"]
+    m, k, inter, kk = spec["m"], spec["k"], spec["inter"], _moe_slots(spec)
     assert k % G == 0 and k % NB == 0 and inter % NB == 0, spec
     threads = spec["threads"]
     ti, th = inter // NB, k // NB  # tiles of gate (and up) / of down
@@ -2425,24 +2509,29 @@ def _moe_fn(ty, spec):
 
 
 def _moe_arg_types(ty, spec):
-    """x, the f32 router, the gate / up and the down weights; with
+    """x, the f32 router (with spec["router_bf16"]: its bf16 values, the
+    bytes of [k, experts] u16), the gate / up and the down weights; with
+    spec["shared"], the f32 gate weight [k] of the shared expert; with
     spec["norm_eps"] (k3_w4_rewrite fuse_rmsnorm), the RMSNorm weight of x
     too; with spec["residual"] (fuse_residual), the rows added to y."""
+    shared = [ty.row] if spec.get("shared") else []
     norm = [ty.row] if spec.get("norm_eps") is not None else []
     res = [ty.mat] if spec.get("residual") else []
-    return [ty.mat, ty.mat, ty.bytes, ty.bytes] + norm + res
+    router = ty.bytes if spec.get("router_bf16") else ty.mat
+    return [ty.mat, router, ty.bytes, ty.bytes] + shared + norm + res
 
 
 def _moe_norm(fn, ty, spec):
     """With spec["norm_eps"]: x (argument 0) normalized by the RMSNorm of
-    weight argument 4 into a new [m, k] buffer, computed as the matmul
+    the weight after the expert weights (_moe_arg_types) into a new [m, k]
+    buffer, computed as the matmul
     kernels' fused RMSNorm (_matmul_rows); one row serially, several rows
     one per work item. Else None."""
     eps = spec.get("norm_eps")
     if eps is None:
         return None
     m, k = spec["m"], spec["k"]
-    x, nw = fn.args[0], fn.args[4]
+    x, nw = fn.args[0], fn.args[4 + int(bool(spec.get("shared")))]
     vg = _vec(G, ty.f32)
     f0 = fn.const(ty.f32, 0.0)
     xn = _alloc(_memref([m, k], ty.f32))
@@ -2484,22 +2573,48 @@ def _moe_route(fn, ty, spec, x, wr, idx, wts):
     rows: one row per work item. One row (decode): the logits in slices of
     k over the threads (reading the f32 router, 1 MiB for
     Qwen3-VL-30B-A3B, on one core took a quarter of the decode MoE block),
-    summed serially."""
+    summed serially.
+
+    With spec["shared"], also the slot topk of each row: the shared expert
+    (number `experts`), weighted by sigmoid(x[r] . shared gate weight),
+    the dot product computed with the logits."""
     m, k, ne, kk = spec["m"], spec["k"], spec["experts"], spec["topk"]
     threads = spec["threads"]
+    shared = bool(spec.get("shared"))
+    wsg = fn.args[4] if shared else None
     ve = _vec(ne, ty.f32)
     f0 = fn.const(ty.f32, 0.0)
 
     def dot(r, k0, k1):
-        dl = scf.ForOp(k0, k1, fn.idx(1), [fn.const(ve, 0.0)])
+        """(the logits of x[r, k0:k1], its shared gate dot product or
+        None)."""
+        init = [fn.const(ve, 0.0)] + ([f0] if shared else [])
+        dl = scf.ForOp(k0, k1, fn.idx(1), init)
         with ir.InsertionPoint(dl.body):
             c = dl.induction_variable
-            xv = _bcast(ve, memref.LoadOp(x, [r, c]).result)
-            wv = _read(ve, wr, [c, fn.idx(0)], f0)
-            scf.YieldOp([_fma(xv, wv, dl.inner_iter_args[0])])
-        return dl.results[0]
+            xs = memref.LoadOp(x, [r, c]).result
+            if spec.get("router_bf16"):
+                raw = vector.LoadOp(
+                    _vec(2 * ne, ty.i8), wr, [_muli(c, fn.idx(2 * ne))]
+                ).result
+                bits = arith.ExtUIOp(
+                    _vec(ne, ty.i32),
+                    vector.BitCastOp(_vec(ne, ty.i16), raw).result,
+                ).result
+                wv = vector.BitCastOp(
+                    ve,
+                    arith.ShLIOp(bits, fn.const(_vec(ne, ty.i32), 16)).result,
+                ).result
+            else:
+                wv = _read(ve, wr, [c, fn.idx(0)], f0)
+            acc = [_fma(_bcast(ve, xs), wv, dl.inner_iter_args[0])]
+            if shared:
+                ws = memref.LoadOp(wsg, [c]).result
+                acc.append(_fma(xs, ws, dl.inner_iter_args[1]))
+            scf.YieldOp(acc)
+        return dl.results[0], (dl.results[1] if shared else None)
 
-    def select(r, logits):
+    def select(r, logits, sg):
         iota = _const_vec(ve, [float(i) for i in range(ne)])
         mx = _reduce(ty.f32, "maximumf", logits)
         e = _exp(fn, ty, _subf(logits, _bcast(ve, mx)), ne)
@@ -2527,34 +2642,48 @@ def _moe_route(fn, ty, spec, x, wr, idx, wts):
             total = _addf(total, v)
         for j, v in enumerate(vals):
             memref.StoreOp(_divf(v, total), wts, [r, fn.idx(j)])
+        if shared:
+            one = fn.const(ty.f32, 1.0)
+            e = math.ExpOp(arith.NegFOp(sg).result).result
+            memref.StoreOp(fn.idx(ne), idx, [r, fn.idx(kk)])
+            memref.StoreOp(_divf(one, _addf(one, e)), wts, [r, fn.idx(kk)])
 
     if m > 1:
         body, (r,) = _parallel(fn, [fn.idx(m)])
         with ir.InsertionPoint(body):
-            select(r, dot(r, fn.idx(0), fn.idx(k)))
+            select(r, *dot(r, fn.idx(0), fn.idx(k)))
             scf.ReduceOp([], 0)
         return
     r0 = fn.idx(0)
     part = _alloc(_memref([threads, ne], ty.f32))
+    psg = _alloc(_memref([threads], ty.f32)) if shared else None
     body, (t,) = _parallel(fn, [fn.idx(threads)])
     with ir.InsertionPoint(body):
         nt = fn.idx(threads)
         k0 = _divui(_muli(t, fn.idx(k)), nt)
         k1 = _divui(_muli(_addi(t, fn.idx(1)), fn.idx(k)), nt)
-        vector.StoreOp(dot(r0, k0, k1), part, [t, fn.idx(0)])
+        lv, sv = dot(r0, k0, k1)
+        vector.StoreOp(lv, part, [t, fn.idx(0)])
+        if shared:
+            memref.StoreOp(sv, psg, [t])
         scf.ReduceOp([], 0)
     logits = fn.const(ve, 0.0)
+    sg = f0 if shared else None
     for i in range(threads):
         logits = _addf(
             logits, vector.LoadOp(ve, part, [fn.idx(i), fn.idx(0)]).result
         )
-    select(r0, logits)
+        if shared:
+            sg = _addf(sg, memref.LoadOp(psg, [fn.idx(i)]).result)
+    select(r0, logits, sg)
     memref.DeallocOp(part)
+    if shared:
+        memref.DeallocOp(psg)
 
 
 def _moe_decode(fn, ty, spec, items, quantize, expert, wgu, wd, bufs, y):
     """_moe_fn for one row."""
-    k, inter, kk = spec["k"], spec["inter"], spec["topk"]
+    k, inter, kk = spec["k"], spec["inter"], _moe_slots(spec)
     ti, th = inter // NB, k // NB
     vf = _vec(NB, ty.f32)
     _, wts, xq, xs, h, hq, hs = bufs
@@ -2602,7 +2731,7 @@ def _moe_groups(fn, ty, spec, idx, mb=MOE_MB):
     expert e, cnt[e] pairs at lst[off[e] ...], each as row * topk + slot;
     and the blocks of mb pairs: nb[e] blocks from block fb[e] on, the
     expert of each block in be[], nblk blocks in all."""
-    m, kk, ne = spec["m"], spec["topk"], spec["experts"]
+    m, kk, ne = spec["m"], _moe_slots(spec), _moe_packed_experts(spec)
     cnt, off, nb, fb = (_alloc(_memref([ne], ty.index)) for _ in range(4))
     lst = _alloc(_memref([m * kk], ty.index))
     be = _alloc(_memref([_moe_max_blocks(spec, mb)], ty.index))
@@ -2666,8 +2795,8 @@ def _moe_groups(fn, ty, spec, idx, mb=MOE_MB):
 def _moe_max_blocks(spec, mb):
     """The most blocks of mb pairs the pairs of a call can make: every
     expert but the full blocks' one partial block."""
-    pairs = spec["m"] * spec["topk"]
-    return min(pairs, pairs // mb + spec["experts"])
+    pairs = spec["m"] * _moe_slots(spec)
+    return min(pairs, pairs // mb + _moe_packed_experts(spec))
 
 
 def _moe_unit(fn, ty, grp, tiles, u, body):
@@ -2715,7 +2844,7 @@ def _moe_unit(fn, ty, grp, tiles, u, body):
 
 def _moe_prefill(fn, ty, spec, items, quantize, wgu, wd, bufs, y):
     """_moe_fn for several rows, grouped by expert."""
-    m, k, inter, kk = spec["m"], spec["k"], spec["inter"], spec["topk"]
+    m, k, inter, kk = spec["m"], spec["k"], spec["inter"], _moe_slots(spec)
     ti, th = inter // NB, k // NB
     vf = _vec(NB, ty.f32)
     idx, wts, xq, xs, h, hq, hs = bufs
