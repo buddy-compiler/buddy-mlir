@@ -3,8 +3,46 @@ name: test-examples
 on:
   push:
     branches: [ main ]
+    paths:
+      - "examples/**"
+      - "frontend/**"
+      - "midend/**"
+      - "models/**"
+      - "runtime/**"
+      - "thirdparty/**"
+      - "tools/**"
+      - "cmake/**"
+      - "patches/**"
+      - "scripts/**"
+      - ".github/actions/**"
+      - ".github/scripts/test_examples.sh"
+      - ".github/workflows/test-example.yml"
+      - "CMakeLists.txt"
+      - "pyproject.toml"
+      - "requirements.txt"
+      - "setup.py"
+      - "llvm"
   pull_request:
     branches: [ main ]
+    paths:
+      - "examples/**"
+      - "frontend/**"
+      - "midend/**"
+      - "models/**"
+      - "runtime/**"
+      - "thirdparty/**"
+      - "tools/**"
+      - "cmake/**"
+      - "patches/**"
+      - "scripts/**"
+      - ".github/actions/**"
+      - ".github/scripts/test_examples.sh"
+      - ".github/workflows/test-example.yml"
+      - "CMakeLists.txt"
+      - "pyproject.toml"
+      - "requirements.txt"
+      - "setup.py"
+      - "llvm"
   workflow_dispatch:
 
 permissions:
