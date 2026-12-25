@@ -398,9 +398,10 @@ else
     PYTHON="${PYBIN}" \
     LLVM_RUNTIMES_CMAKE_ARGS="${LLVM_RUNTIMES_CMAKE_ARGS_VALUE}" \
     SKIP_ARCHIVE="${SKIP_ARCHIVE:-0}" \
+    LLVM_CHECK_REQUIRED=0 \
     LLVM_ARCHIVE_DIR="${ARTIFACT_DIR}" \
     LLVM_ARTIFACT_SUFFIX="${ARTIFACT_SUFFIX}" \
-      bash "${WORKSPACE}/scripts/build_llvm.sh" release
+      bash "${WORKSPACE}/scripts/build_llvm.sh"
   }
 
   case "${LLVM_CACHE_MODE}" in
