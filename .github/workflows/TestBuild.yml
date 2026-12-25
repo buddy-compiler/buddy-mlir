@@ -82,18 +82,13 @@ jobs:
       - name: Run check-buddy
         continue-on-error: ${{ matrix.arch == 'arm64' }}
         run: |
-          # Newest first: the latest torch releases break most often, so fail
-          # fast before spending time on the older, stable ones.
-          if [ "${{ matrix.arch }}" = "riscv64" ]; then
-            # PyPI has no riscv64 torch wheels; the Ruyi index has them.
-            # https://ruyirepo.ruyicommunity.cn/pypi/simple/torch/
-            # Its newest riscv64 build is 2.15.0, which ships the top-level
-            # functorch compatibility package imported by torch._dynamo.
-            torch_versions=(2.15 2.14 2.13 2.12 2.11)
-          else
-            # torch 2.15.0 is on the CPU index and on PyPI, including cp312.
-            torch_versions=(2.15 2.14 2.13 2.12 2.11)
-          fi
+          # Test the installed torch and the four preceding minor releases,
+          # newest first so regressions fail fast.
+          IFS=. read -r major minor _ <<< "$(python -c 'import torch; print(torch.__version__)')"
+          torch_versions=()
+          for offset in {0..4}; do
+            torch_versions+=("${major}.$((minor - offset))")
+          done
 
           for torch_version in "${torch_versions[@]}"; do
             echo "============================================================"
