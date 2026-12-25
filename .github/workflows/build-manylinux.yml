@@ -1,6 +1,24 @@
 name: build-manylinux
 
 on:
+  # A pull request builds the wheels to prove the release packaging still
+  # works, and publishes nothing (like triton-riscv's Release Wheels job).
+  pull_request:
+    paths:
+      - "scripts/**"
+      - ".github/workflows/build-manylinux.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "frontend/**"
+      - "midend/**"
+      - "runtime/**"
+      - "models/**"
+      - "tools/**"
+      - "requirements.txt"
+      - "pyproject.toml"
+      - "setup.py"
+      - ".gitmodules"
+      - "llvm"
   workflow_dispatch:
     inputs:
       bump:
@@ -30,7 +48,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: buddy-mlir-release
+  group: buddy-mlir-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -60,6 +78,9 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             CACHE_MODE="${{ inputs.llvm_cache_mode }}"
             BUMP="${{ inputs.bump }}"
+          elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            CACHE_MODE="incremental"
+            BUMP="dev"
           else
             CACHE_MODE="incremental"
             if [ "$(TZ=Asia/Shanghai date +%u)" = "7" ]; then
@@ -69,7 +90,7 @@ jobs:
             fi
           fi
 
-          if [ "${BUMP}" = "dev" ] && [ -n "$(git tag --points-at HEAD --list 'release/v*' 'nightly/v*')" ]; then
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ] && [ "${BUMP}" = "dev" ] && [ -n "$(git tag --points-at HEAD --list 'release/v*' 'nightly/v*')" ]; then
             echo "should_release=false" >> "$GITHUB_OUTPUT"
             echo "No commits since the latest release; skipping nightly release."
             exit 0
@@ -110,7 +131,7 @@ jobs:
       - name: Create or refresh draft release
         id: create_release
         uses: softprops/action-gh-release@v2
-        if: ${{ steps.vars.outputs.should_release == 'true' }}
+        if: ${{ github.event_name != 'pull_request' && steps.vars.outputs.should_release == 'true' }}
         with:
           tag_name: ${{ steps.vars.outputs.tag_name }}
           name: ${{ steps.vars.outputs.name }}
@@ -180,6 +201,7 @@ jobs:
       - name: Build manylinux wheel in container
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SKIP_ARCHIVE: ${{ github.event_name == 'pull_request' && '1' || '0' }}
         run: |
           set -euo pipefail
           export LLVM_CACHE_MODE="${{ needs.prepare_release.outputs.llvm_cache_mode }}"
@@ -188,7 +210,17 @@ jobs:
           mkdir -p "$HOST_BUILD_DIR"
           ./scripts/release.sh "${{ steps.vars.outputs.py_tag }}" "${{ needs.prepare_release.outputs.version }}" "${{ matrix.target_arch }}"
 
+      - name: Upload wheel artifact
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: buddy-mlir-wheel-${{ matrix.arch }}-py${{ matrix.python }}
+          path: "${{ steps.vars.outputs.host_build_dir }}/${{ matrix.target_arch }}/buddy/${{ steps.vars.outputs.py_wheel_tag }}/${{ steps.vars.outputs.buddy_hash }}/target/buddy-*.whl"
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Upload release assets
+        if: ${{ github.event_name != 'pull_request' }}
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -204,6 +236,7 @@ jobs:
 
   publish_release:
     needs: [prepare_release, wheel]
+    if: ${{ github.event_name != 'pull_request' && needs.prepare_release.outputs.should_release == 'true' }}
     runs-on: ubuntu-22.04
     steps:
       - name: Publish complete release

@@ -17,6 +17,7 @@
 #   LLVM_CHECK_REQUIRED     default 1; release.sh passes 0 to ignore LLVM test
 #                           failures
 #   LLVM_CLEAN              default 0; pass 1 to remove build/install dirs first
+#   SKIP_ARCHIVE            default 0; pass 1 to install without packaging the tar
 set -euo pipefail
 
 llvm_src="${LLVM_SRC:?LLVM_SRC is required}"
@@ -26,6 +27,7 @@ python="${PYTHON:?PYTHON is required}"
 archive_dir="${LLVM_ARCHIVE_DIR:?LLVM_ARCHIVE_DIR is required}"
 checks_required="${LLVM_CHECK_REQUIRED:-1}"
 clean="${LLVM_CLEAN:-0}"
+skip_archive="${SKIP_ARCHIVE:-0}"
 archive_name="${LLVM_ARCHIVE_NAME:-}"
 artifact_suffix="${LLVM_ARTIFACT_SUFFIX:-}"
 runtimes_cmake_args_value="${LLVM_RUNTIMES_CMAKE_ARGS:-}"
@@ -151,6 +153,10 @@ package_llvm_install() {
   echo "LLVM archive: ${archive_dir}/${out_name}"
 }
 
-package_llvm_install
+if [ "${skip_archive}" = "1" ]; then
+  echo "Skipping LLVM archive packaging (SKIP_ARCHIVE=1)"
+else
+  package_llvm_install
+fi
 
 printf 'ready\n' > "${build_tree}/.manylinux-llvm-ready"
