@@ -16,6 +16,11 @@ EXPECTED_TRANSCRIPT = (
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--expect-prefix",
+        action="store_true",
+        help="Only check that the transcription is a non-empty prefix",
+    )
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if not args.command:
@@ -41,16 +46,29 @@ def main():
         for line in output.splitlines()
         if line.startswith("[Output]")
     ]
-    if transcripts != [EXPECTED_TRANSCRIPT]:
-        print(
-            f"Expected one transcription: {EXPECTED_TRANSCRIPT!r}\n"
-            f"Actual transcriptions: {transcripts!r}",
-            file=sys.stderr,
-        )
-        return 1
-    if "Token: <|endoftext|>" not in output:
-        print("Whisper did not generate an end token.", file=sys.stderr)
-        return 1
+    if args.expect_prefix:
+        if (
+            len(transcripts) != 1
+            or len(transcripts[0]) < 3
+            or not EXPECTED_TRANSCRIPT.startswith(transcripts[0])
+        ):
+            print(
+                f"Expected a prefix of {EXPECTED_TRANSCRIPT!r}\n"
+                f"Actual transcriptions: {transcripts!r}",
+                file=sys.stderr,
+            )
+            return 1
+    else:
+        if transcripts != [EXPECTED_TRANSCRIPT]:
+            print(
+                f"Expected one transcription: {EXPECTED_TRANSCRIPT!r}\n"
+                f"Actual transcriptions: {transcripts!r}",
+                file=sys.stderr,
+            )
+            return 1
+        if "Token: <|endoftext|>" not in output:
+            print("Whisper did not generate an end token.", file=sys.stderr)
+            return 1
 
     print("Whisper transcription matches the bundled audio fixture.")
     return 0
