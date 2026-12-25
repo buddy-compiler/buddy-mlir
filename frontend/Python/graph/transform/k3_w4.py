@@ -297,6 +297,7 @@ class _Rewriter:
         self.g = graph
         self.merge_pairs = merge_pairs
         self.router_bf16 = router_bf16
+        self.f32_routers = []  # replaced by bf16 copies (rewrite_moe)
         self.m = m
         self.threads = threads
         self.refs = graph._params_ref
@@ -736,16 +737,20 @@ class _Rewriter:
                 self.refs[self.param_index(p)].data_ptr()
                 for p in [gu, dn] + shared[:2]
             )
+            if shared:
+                got = [self._shape(p) for p in shared]
+                if got != [[2 * inter, hidden], [hidden, inter], [1, hidden]]:
+                    raise RuntimeError(
+                        f"k3_w4: {node.name}: the shared expert needs "
+                        f"gate_up [{2 * inter}, {hidden}], down [{hidden}, "
+                        f"{inter}] and gate [1, {hidden}] (the experts' "
+                        f"intermediate size); got {got[0]}, {got[1]}, "
+                        f"{got[2]}"
+                    )
             if key not in self.cache:
                 wgu, wdn = self.weight(gu), self.weight(dn)
                 if shared:
                     sgu, sdn = self.weight(shared[0]), self.weight(shared[1])
-                    if sdn.shape != (hidden, inter):
-                        raise RuntimeError(
-                            f"k3_w4: {node.name}: the shared expert's "
-                            f"intermediate size {sdn.shape[1]} is not the "
-                            f"experts' {inter}"
-                        )
                     wgu = numpy.concatenate((wgu, sgu[None]))
                     wdn = numpy.concatenate((wdn, sdn[None]))
                 self.cache[key] = pack_moe(wgu, wdn)
@@ -761,20 +766,19 @@ class _Rewriter:
                 self.threads,
                 bool(shared),
             )
-            # router_bf16: the router as bf16 (rounded to nearest even;
-            # exact for a bf16 checkpoint), half the bytes each row reads
+            # router_bf16: the router as bf16 (bf16_bytes; exact for a bf16
+            # checkpoint), half the bytes each row reads, in a parameter of
+            # its own: the f32 one may have other users (router logits as
+            # an output); remove_f32_routers drops it if not
+            router_arg = rw
             if self.router_bf16:
-                wr32 = numpy.ascontiguousarray(self.weight(rw), numpy.float32)
-                bits = wr32.view(numpy.uint32).astype(numpy.uint64)
-                bits = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
-                self.set_param(
-                    rw,
-                    bits.astype("<u2").reshape(-1).view(numpy.int8),
-                    TensorDType.Int8,
+                router_arg = self.add_param(
+                    f"{rw}_bf16", bf16_bytes(self.weight(rw)), TensorDType.Int8
                 )
+                self.f32_routers.append(rw)
                 spec = dict(spec, name=spec["name"] + "_rb", router_bf16=True)
             self.kernels[spec["name"]] = spec
-            args = [x, rw, gu, dn]
+            args = [x, router_arg, gu, dn]
             if shared:
                 sg = shared[2]
                 self.set_param(
@@ -1569,6 +1573,13 @@ class _Rewriter:
         }
         self.kernels = {k: v for k, v in self.kernels.items() if k in used}
 
+    def remove_f32_routers(self):
+        """Drop the f32 routers that rewrite_moe replaced by bf16 copies
+        and nothing else uses (after remove_dead)."""
+        for rw in self.f32_routers:
+            if rw in self.g.node_table and not self.g.node_table[rw]._children:
+                self.drop_param(rw)
+
     def remove_dead(self):
         """Delete computed nodes nothing uses (outputs are children)."""
         changed = True
@@ -1643,6 +1654,7 @@ def k3_w4_rewrite(
     rw.fuse_rmsnorm()
     rw.fuse_residual()
     rw.remove_dead()
+    rw.remove_f32_routers()
     graph._enable_external_calls = True
     return list(rw.kernels.values())
 
@@ -2375,6 +2387,17 @@ def _tiles(fn, ty, spec, a, xq, xs, ys, tw, tiles, threads, g0):
             func.CallOp([], f"{spec['name']}__tile", args)
             scf.YieldOp([])
         scf.ReduceOp([], 0)
+
+
+def bf16_bytes(w: numpy.ndarray) -> numpy.ndarray:
+    """The bf16 values of f32 `w`, rounded to nearest even as torch's
+    .to(torch.bfloat16) (NaN as the quiet NaN 0x7fc0: rounding its bits
+    could carry into the sign), as the bytes of a u16 array, int8."""
+    w = numpy.ascontiguousarray(w, numpy.float32).reshape(-1)
+    bits = w.view(numpy.uint32).astype(numpy.uint64)
+    bits = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
+    bits = numpy.where(numpy.isnan(w), 0x7FC0, bits)
+    return bits.astype("<u2").view(numpy.int8)
 
 
 def moe_spec(m, k, inter, experts, topk, threads, shared=False) -> dict:
