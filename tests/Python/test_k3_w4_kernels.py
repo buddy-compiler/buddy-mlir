@@ -388,6 +388,72 @@ for m, start, ctx, D, ime in CASES:
 # CHECK-NEXT: attention m64 start 41 ime: (64, 256) error ok
 # CHECK-NEXT: caches: k True, v True, returned True
 
+# buddy::cache_attention (frontend cache_attention.py) as rewrite_cache_attention
+# runs it: the attention kernel with inv_freq zeros (no rotation: the model
+# rotated q / k), against the op's PyTorch reference; caches in place.
+import torch  # noqa: E402
+from buddy.compiler.cache_attention import cache_attention  # noqa: E402
+
+for m, start, ctx, D, ime in (
+    (1, 70, CTX, 128, False),
+    (32, 41, CTX, 128, False),
+    (64, 41, 128, 128, True),
+):
+    spec = {
+        "name": f"k3_cattn_m{m}_s{start}_d{D}" + ("_ime" if ime else ""),
+        "kind": "attn",
+        "m": m,
+        "heads": H,
+        "kv_heads": KVH,
+        "dim": D,
+        "scale": D**-0.5,
+        "ctx": ctx,
+        "ime": ime,
+    }
+    ee = jit([spec], emulate_ime=ime)
+    q = rng.standard_normal((m, H * D)).astype(numpy.float32)
+    k = rng.standard_normal((m, KVH * D)).astype(numpy.float32)
+    v = rng.standard_normal((m, KVH * D)).astype(numpy.float32)
+    kc = numpy.zeros((1, KVH, ctx, D), numpy.float32)
+    vc = numpy.zeros((1, KVH, ctx, D), numpy.float32)
+    kc[0, :, :start] = rng.standard_normal((KVH, start, D))
+    vc[0, :, :start] = rng.standard_normal((KVH, start, D))
+    pos_t = torch.arange(start, start + m, dtype=torch.int64)
+    want, want_k, want_v = (
+        t.numpy()
+        for t in cache_attention(
+            *(torch.from_numpy(a.copy()) for a in (q, k, v, kc, vc)),
+            pos_t,
+            D**-0.5,
+        )
+    )
+    zeros = numpy.zeros(D // 2, numpy.float32)
+    o, _, _, _ = call(
+        ee,
+        spec["name"],
+        4,
+        [2, 3, 4, 4],
+        q,
+        k,
+        v,
+        kc,
+        vc,
+        numpy.array([start], numpy.int64),
+        zeros,
+    )
+    label = f"cache_attention m{m} start {start}" + (" ime" if ime else "")
+    report(label, o, want, 5e-4 if ime else 1e-5)
+    print(
+        f"  caches: k {numpy.allclose(kc, want_k, atol=1e-6)}, "
+        f"v {numpy.allclose(vc, want_v, atol=1e-6)}"
+    )
+# CHECK: cache_attention m1 start 70: (1, 512) error ok
+# CHECK-NEXT: caches: k True, v True
+# CHECK-NEXT: cache_attention m32 start 41: (32, 512) error ok
+# CHECK-NEXT: caches: k True, v True
+# CHECK-NEXT: cache_attention m64 start 41 ime: (64, 512) error ok
+# CHECK-NEXT: caches: k True, v True
+
 # Decode attention with several heads of a KV group per work item (as many
 # items as threads allow, _decode_heads_per_item): the same bits as one head
 # per item. 8 heads in 2 groups, 2 threads: 4 heads per item.

@@ -66,6 +66,7 @@ from .. import Graph
 from ..operation import (
     AddMMOp,
     AmaxOp,
+    CacheAttentionOp,
     CallExternalOp,
     CausalConv1dOp,
     DivOp,
@@ -86,6 +87,7 @@ from ..operation import (
     PermuteOp,
     PlaceholderOp,
     PowOp,
+    QKNormRopeOp,
     ReshapeOp,
     RsqrtOp,
     ScaledDotProductFlashAttentionForCpuOp,
@@ -289,8 +291,10 @@ class _Rewriter:
         use_ime=False,
         ime_weights=None,
         cache=None,
+        merge_pairs=False,
     ):
         self.g = graph
+        self.merge_pairs = merge_pairs
         self.m = m
         self.threads = threads
         self.refs = graph._params_ref
@@ -327,7 +331,7 @@ class _Rewriter:
             "shape": torch.Size(list(array.shape)),
             "dtype": dtype,
         }
-        idx = max(self.g._fake_params) + 1
+        idx = max(self.g._fake_params, default=-1) + 1
         self.g.body.insert(idx, node)
         self.g.node_table[name] = node
         self.g._inputs = [i + 1 if i >= idx else i for i in self.g._inputs]
@@ -485,7 +489,10 @@ class _Rewriter:
 
     def rewrite_qkv(self):
         """Three projections of one input, all biased (Qwen2) or all
-        without bias (Qwen3) -> one "multi" kernel."""
+        without bias (Qwen3) -> one "multi" kernel. With merge_pairs, also
+        two (Qwen4's linear-attention qkv and z: one kernel, one read of the
+        input; not for a model whose gate and up are two Linears of one
+        input, which rewrite_glu fuses)."""
         groups = {}
         for node in list(self.g.body):
             if isinstance(node, (AddMMOp, MatmulOp)) and self.is_linear(node):
@@ -494,7 +501,7 @@ class _Rewriter:
                 src = str(lhs.args[0]) if isinstance(lhs, ViewOp) else lhs.name
                 groups.setdefault((src, type(node)), []).append(node)
         for nodes in groups.values():
-            if len(nodes) != 3:
+            if len(nodes) != 3 and not (self.merge_pairs and len(nodes) == 2):
                 continue
             lhs_pos, w_pos, b_pos = self._weight_arg(nodes[0])
             ws = [str(n.args[w_pos]) for n in nodes]
@@ -914,6 +921,141 @@ class _Rewriter:
             self.getitem(kput, call, 2, cshape)
             self.getitem(vput, call, 3, cshape)
             self.getitem(out, call, 0, [m, heads * dim])
+
+    def rewrite_cache_attention(self):
+        """buddy::cache_attention (frontend cache_attention.py) -> the
+        attention kernel. The model normalizes and rotates q / k itself, so
+        the kernel rotates by angle 0 (inv_freq zeros, a new parameter:
+        cos 1, sin 0, which leaves q / k unchanged) and has no q / k norms.
+        The op's results (o, k_cache, v_cache) are the kernel's 0, 2, 3."""
+        for node in list(self.g.body):
+            if not isinstance(node, CacheAttentionOp):
+                continue
+            if self.PREFIX != "k3":
+                raise RuntimeError(f"{self.PREFIX}_w4: no cache_attention")
+            q, k, v, kc, vc, pos = (str(a) for a in node.args[:6])
+            scale = float(node.args[6])
+            m, hd_all = self._shape(q)
+            cshape = self._shape(kc)
+            if len(cshape) != 4 or cshape[0] != 1:
+                raise RuntimeError(
+                    "k3_w4: cache_attention: the caches must be [1, Hkv, L, "
+                    f"D], got {cshape}"
+                )
+            kv_heads, ctx, dim = cshape[1], cshape[2], cshape[3]
+            heads = hd_all // dim
+            if (
+                dim <= 0
+                or kv_heads <= 0
+                or dim % ATTN_DIMS
+                or (m != 1 and m % ATTN_ROWS)
+                or hd_all % dim
+                or heads % kv_heads
+                or self._shape(vc) != cshape
+                or self._shape(k) != [m, kv_heads * dim]
+                or self._shape(v) != [m, kv_heads * dim]
+                or self._shape(pos) != [m]
+            ):
+                raise RuntimeError(
+                    "k3_w4: cache_attention: needs q [T, Hq * D], k / v "
+                    "[T, Hkv * D], caches [1, Hkv, L, D], pos [T], Hq a "
+                    f"multiple of Hkv, D a multiple of {ATTN_DIMS}, T 1 or "
+                    f"a multiple of {ATTN_ROWS}; got q {[m, hd_all]}, k "
+                    f"{self._shape(k)}, v {self._shape(v)}, caches {cshape} "
+                    f"/ {self._shape(vc)}, pos {self._shape(pos)}"
+                )
+            spec = {
+                # the scale is a constant of the kernel: in its name, so that
+                # attentions of one shape and another scale get their own
+                "name": f"{self.PREFIX}_attn_m{m}_h{heads}_kv{kv_heads}"
+                f"_d{dim}_c{ctx}_s{_eps_name(scale)}",
+                "kind": "attn",
+                "m": m,
+                "heads": heads,
+                "kv_heads": kv_heads,
+                "dim": dim,
+                "scale": scale,
+                "ctx": ctx,
+                "threads": self.threads,
+            }
+            if (
+                self.use_ime
+                and m == IME_ROWS
+                and dim % ATTN_IME_DIMS == 0
+                and ctx % ATTN_IME_KEYS == 0
+            ):
+                spec["name"] += "_ime"
+                spec["ime"] = True
+            self.kernels[spec["name"]] = spec
+            inv = f"{self.PREFIX}_rope_off_d{dim}"
+            if inv not in self.g.node_table:
+                self.add_param(
+                    inv,
+                    numpy.zeros(dim // 2, numpy.float32),
+                    TensorDType.Float32,
+                )
+            args = [q, k, v, kc, vc, pos, inv]
+            call = CallExternalOp(
+                call_func_name=spec["name"],
+                args=args,
+                args_index=[0] * len(args),
+                tensor_meta={
+                    "shape": [[m, heads * dim], [1, heads, m], cshape, cshape],
+                    "dtype": [TensorDType.Float32] * 4,
+                },
+                name=node.name,
+                written_args=[3, 4],
+            )
+            self.replace(node, call)
+            self.link(call, args)
+            for c in call._children:
+                gi = self.g.node_table[c]
+                if isinstance(gi, GetItemOp) and gi.args[1] in (1, 2):
+                    gi._arguments = [gi.args[0], gi.args[1] + 1]
+
+    def rewrite_qk_norm_rope(self):
+        """buddy::qk_norm_rope (frontend cache_attention.py: the per-head
+        RMSNorm and partial RoPE of q / k of a gated attention, and the
+        sigmoid of its gate) -> one kernel (_qknr_fn), after checking the
+        shapes it takes."""
+        for node in list(self.g.body):
+            if not isinstance(node, QKNormRopeOp):
+                continue
+            if self.PREFIX != "k3":
+                raise RuntimeError(f"{self.PREFIX}_w4: no qk_norm_rope")
+            args = [str(a) for a in node.args[:6]]
+            m, width = self._shape(args[0])
+            d = self._shape(args[2])[0]
+            rot = self._shape(args[4])[-1]
+            hq = width // (2 * d) if d else 0
+            kw = self._shape(args[1])[-1]
+            vr = min(HC_VW, rot // 2) if rot >= 2 else 0
+            if (
+                d % HC_VW
+                or width % (2 * d)
+                or kw % d
+                or rot % 2
+                or not vr
+                or (rot // 2) % vr
+                or rot > d
+                or self._shape(args[1]) != [m, kw]
+                or self._shape(args[3]) != [d]
+                or self._shape(args[4]) != [m, rot]
+                or self._shape(args[5]) != [m, rot]
+            ):
+                raise RuntimeError(
+                    "k3_w4: qk_norm_rope: needs D a multiple of "
+                    f"{HC_VW}, qg [T, Hq * 2D], k [T, Hkv * D], qn_w / kn_w "
+                    "[D], cos / sin [T, R] with R even, R <= D and R / 2 at "
+                    f"most {HC_VW} or a multiple of {HC_VW}; got qg "
+                    f"{[m, width]}, k {self._shape(args[1])}, qn_w / kn_w "
+                    f"{self._shape(args[2])} / {self._shape(args[3])}, cos / "
+                    f"sin {self._shape(args[4])} / {self._shape(args[5])}"
+                )
+            spec = qknr_spec(
+                m, hq, kw // d, d, rot, float(node.args[6]), self.threads
+            )
+            self._call_for(node, spec, args)
 
     def rewrite_gated_delta_rule(self):
         """buddy::gated_delta_rule (frontend linear_attention.py) -> the
@@ -1384,6 +1526,7 @@ def k3_w4_rewrite(
     ime_weights: set = None,
     cache: dict = None,
     rewriter=_Rewriter,
+    merge_pairs: bool = False,
 ) -> list:
     """Rewrite the Linear layers and attention of `graph` (m rows per call,
     start position in the graph input `pos_input`) to kernel calls; the
@@ -1398,18 +1541,31 @@ def k3_w4_rewrite(
     `cache` (a dict, optional) keeps the packed MoE weights for the rewrite
     of another graph traced from the same model.
 
+    `merge_pairs`: two Linears of one input as one "multi" kernel too
+    (rewrite_qkv; Qwen4's linear-attention qkv and z).
+
     `rewriter`: the _Rewriter subclass of another kernel collection.
 
     Returns the kernel specs used. Must run after eliminate_transpose (the
     weights are [K, N]) and identically on graphs that share one weight
     layout (prefill and decode).
     """
-    rw = rewriter(graph, m, threads, use_ime, ime_weights, cache=cache)
+    rw = rewriter(
+        graph,
+        m,
+        threads,
+        use_ime,
+        ime_weights,
+        cache=cache,
+        merge_pairs=merge_pairs,
+    )
     rw.rewrite_qkv()
     rw.rewrite_glu()
     rw.rewrite_moe()
     rw.rewrite_plain()
     rw.rewrite_attention(pos_input)
+    rw.rewrite_cache_attention()
+    rw.rewrite_qk_norm_rope()
     rw.rewrite_gated_delta_rule()
     rw.rewrite_causal_conv1d()
     rw.rewrite_hyper_connections()
@@ -4872,6 +5028,114 @@ def _hcpg_fn(ty, spec):
         func.ReturnOp([out, nrm])
 
 
+def qknr_spec(m, hq, hkv, d, rot, eps, threads) -> dict:
+    """buddy::qk_norm_rope (frontend cache_attention.py): m rows of hq
+    query / gate heads and hkv key heads of d values, RoPE on the first rot
+    dimensions of each head."""
+    return {
+        "name": f"k3_qknr_m{m}_hq{hq}_hkv{hkv}_d{d}_r{rot}_e{_eps_name(eps)}",
+        "kind": "qknr",
+        "m": m,
+        "hq": hq,
+        "hkv": hkv,
+        "d": d,
+        "rot": rot,
+        "eps": eps,
+        "threads": threads,
+    }
+
+
+def _qknr_fn(ty, spec):
+    """q / sigmoid(gate) / k of buddy::qk_norm_rope, one (row, head) per
+    work item: the head's RMSNorm (vectors of HC_VW), then rotate_half over
+    its first rot values, read back in vectors of vr = min(HC_VW, rot / 2)
+    values (the first rot / 2 pair with the next)."""
+    m, hq, hkv, d = spec["m"], spec["hq"], spec["hkv"], spec["d"]
+    rot = spec["rot"]
+    vr = min(HC_VW, rot // 2)
+    assert d % HC_VW == 0 and (rot // 2) % vr == 0 and rot <= d, spec
+    nv, half = d // HC_VW, rot // 2 // vr
+    vrf = _vec(vr, ty.f32)
+    outs = [
+        _memref([m, hq * d], ty.f32),
+        _memref([m, hq * d], ty.f32),
+        _memref([m, hkv * d], ty.f32),
+    ]
+    fn = _Fn(
+        spec["name"], [ty.mat, ty.mat, ty.row, ty.row, ty.mat, ty.mat], outs
+    )
+    qg, kin, qn, kn, cs, sn = fn.args
+    vf = _vec(HC_VW, ty.f32)
+    f0 = fn.const(ty.f32, 0.0)
+    with ir.InsertionPoint(fn.entry):
+        q, gate, k = (_alloc(o) for o in outs)
+
+        def head(r, src, c0, w, dst, d0):
+            """Normalize and rotate the head at src[r, c0:] into dst[r, d0:]."""
+            xs = [
+                _read(vf, src, [r, _addi(c0, fn.idx(j * HC_VW))], f0)
+                for j in range(nv)
+            ]
+            ss = _mulf(xs[0], xs[0])
+            for x in xs[1:]:
+                ss = _fma(x, x, ss)
+            total = _reduce(ty.f32, "add", ss, reassoc=True)
+            rinv = math.RsqrtOp(
+                _addf(
+                    _divf(total, fn.const(ty.f32, float(d))),
+                    fn.const(ty.f32, spec["eps"]),
+                )
+            ).result
+            rv = _bcast(vf, rinv)
+            ys = [
+                _mulf(_mulf(x, rv), _read(vf, w, [fn.idx(j * HC_VW)], f0))
+                for j, x in enumerate(xs)
+            ]
+            for j, y in enumerate(ys):
+                vector.StoreOp(y, dst, [r, _addi(d0, fn.idx(j * HC_VW))])
+            xr = [
+                vector.LoadOp(vrf, dst, [r, _addi(d0, fn.idx(j * vr))]).result
+                for j in range(2 * half)
+            ]
+            for j in range(2 * half):
+                other = xr[j + half] if j < half else xr[j - half]
+                if j < half:
+                    other = arith.NegFOp(other).result
+                c = vector.LoadOp(vrf, cs, [r, fn.idx(j * vr)]).result
+                s_ = vector.LoadOp(vrf, sn, [r, fn.idx(j * vr)]).result
+                vector.StoreOp(
+                    _fma(xr[j], c, _mulf(other, s_)),
+                    dst,
+                    [r, _addi(d0, fn.idx(j * vr))],
+                )
+
+        heads = hq + hkv
+        body, (it,) = _parallel(fn, [fn.idx(m * heads)])
+        with ir.InsertionPoint(body):
+            r = _divui(it, fn.idx(heads))
+            hh = arith.RemUIOp(it, fn.idx(heads)).result
+            is_q = arith.CmpIOp(arith.CmpIPredicate.ult, hh, fn.idx(hq)).result
+            branch = scf.IfOp(is_q, has_else=True)
+            with ir.InsertionPoint(branch.then_block):
+                c0 = _muli(hh, fn.idx(2 * d))
+                d0 = _muli(hh, fn.idx(d))
+                head(r, qg, c0, qn, q, d0)
+                for j in range(nv):
+                    g = _read(vf, qg, [r, _addi(c0, fn.idx(d + j * HC_VW))], f0)
+                    vector.StoreOp(
+                        _sigmoid(fn, ty, g, HC_VW),
+                        gate,
+                        [r, _addi(d0, fn.idx(j * HC_VW))],
+                    )
+                scf.YieldOp([])
+            with ir.InsertionPoint(branch.else_block):
+                d0 = _muli(_subi(hh, fn.idx(hq)), fn.idx(d))
+                head(r, kin, d0, kn, k, d0)
+                scf.YieldOp([])
+            scf.ReduceOp([], 0)
+        func.ReturnOp([q, gate, k])
+
+
 def conv_spec(m, c, taps, dilation, span, threads) -> dict:
     """buddy::causal_conv1d (frontend hyper_connection.py): m rows of c
     channels, `taps` taps `dilation` rows apart, a state of `span` rows."""
@@ -5026,6 +5290,8 @@ def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
                 _hcpost_fn(ty, s)
             elif s["kind"] == "hcpg":
                 _hcpg_fn(ty, s)
+            elif s["kind"] == "qknr":
+                _qknr_fn(ty, s)
             elif s["kind"] == "attn":
                 if s["m"] == 1:
                     _attn_decode_vir_fn(ty, s)

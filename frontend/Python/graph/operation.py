@@ -1374,6 +1374,32 @@ class HCPostOp(Op):
         self._op_type = OpType.ReduceType
 
 
+class CacheAttentionOp(Op):
+    """
+    Causal attention of new rows against a KV cache,
+    buddy::cache_attention (frontend/Python/cache_attention.py): args
+    (q, k, v, k_cache, v_cache, pos, scale), results (o, k_cache',
+    v_cache'). A backend replaces it with a kernel (graph/transform/k3_w4.py).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
+class QKNormRopeOp(Op):
+    """
+    The per-head RMSNorm and partial RoPE of q / k of a gated attention,
+    buddy::qk_norm_rope (frontend/Python/cache_attention.py): args (qg, k,
+    qn_w, kn_w, cos, sin, eps), results (q, sigmoid(gate), k). A backend
+    replaces it with a kernel (graph/transform/k3_w4.py).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
 class CumSumOp(Op):
     """
     Cumulative sum operation.
