@@ -139,10 +139,14 @@ jobs:
           retention-days: 3
 
   run:
-    name: Run the cross-compiled packages
+    name: Run the cross-compiled packages${{ matrix.runner_kind == 'rise' && ' (RISE)' || '' }}
     needs: cross
-    runs-on: [ self-hosted, riscv64 ]
+    runs-on: ${{ matrix.runner_kind == 'rise' && fromJSON('["ubuntu-24.04-riscv", "rva23", "xlarge"]') || fromJSON('["self-hosted", "riscv64"]') }}
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        runner_kind: [self-hosted, rise]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -150,8 +154,6 @@ jobs:
           fetch-depth: 300
 
       - uses: ./.github/actions/checkout_llvm
-        with:
-          llvm-src: $HOME/src/llvm-project
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -167,8 +169,7 @@ jobs:
         uses: ./.github/actions/ci-common
         with:
           arch: riscv64
-          llvm-src: $HOME/src/llvm-project
-          llvm-build-root: $HOME/llvm-cache
+          ephemeral-runner: ${{ matrix.arch == 'riscv64' && 'true' || 'false' }}
 
       - uses: actions/download-artifact@v4
         with:
