@@ -331,7 +331,7 @@ class _Rewriter:
             "shape": torch.Size(list(array.shape)),
             "dtype": dtype,
         }
-        idx = max(self.g._fake_params) + 1
+        idx = max(self.g._fake_params, default=-1) + 1
         self.g.body.insert(idx, node)
         self.g.node_table[name] = node
         self.g._inputs = [i + 1 if i >= idx else i for i in self.g._inputs]
@@ -958,8 +958,10 @@ class _Rewriter:
                     f"{self._shape(v)}, caches {cshape} / {self._shape(vc)}"
                 )
             spec = {
+                # the scale is a constant of the kernel: in its name, so that
+                # attentions of one shape and another scale get their own
                 "name": f"{self.PREFIX}_attn_m{m}_h{heads}_kv{kv_heads}"
-                f"_d{dim}_c{ctx}",
+                f"_d{dim}_c{ctx}_s{_eps_name(scale)}",
                 "kind": "attn",
                 "m": m,
                 "heads": heads,
@@ -1025,6 +1027,7 @@ class _Rewriter:
                 d % HC_VW
                 or width % (2 * d)
                 or kw % d
+                or rot % 2
                 or not vr
                 or (rot // 2) % vr
                 or rot > d
@@ -1036,7 +1039,8 @@ class _Rewriter:
                 raise RuntimeError(
                     "k3_w4: qk_norm_rope: needs D a multiple of "
                     f"{HC_VW}, qg [T, Hq * 2D], k [T, Hkv * D], qn_w / kn_w "
-                    "[D], cos / sin [T, R] with R even and <= D; got qg "
+                    "[D], cos / sin [T, R] with R even, R <= D and R / 2 at "
+                    f"most {HC_VW} or a multiple of {HC_VW}; got qg "
                     f"{[m, width]}, k {self._shape(args[1])}, qn_w / kn_w "
                     f"{self._shape(args[2])} / {self._shape(args[3])}, cos / "
                     f"sin {self._shape(args[4])} / {self._shape(args[5])}"

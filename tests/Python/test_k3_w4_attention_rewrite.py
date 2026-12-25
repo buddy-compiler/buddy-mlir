@@ -6,7 +6,10 @@
 # rotation off (rewrite_cache_attention: its results are the kernel's 0, 2,
 # 3, the caches written in place). With merge_pairs two Linears of one input
 # become one "multi" kernel, else two. The kernels of the specs build and
-# verify. Shapes the kernels do not take are refused with a message.
+# verify. Two attentions of one shape and different scales get their own
+# kernels; a graph with no parameters gets the rotation-off parameter. Shapes
+# the kernels do not take (a head size of 48, an odd rotary size) are refused
+# with a message.
 
 import re
 
@@ -132,3 +135,45 @@ try:
 except RuntimeError as e:
     print("refused:", str(e).split(",")[0])
 # CHECK-NEXT: refused: k3_w4: qk_norm_rope: needs D a multiple of 32
+
+
+class TwoScales(torch.nn.Module):
+    """Two attentions of one shape and different scales, no parameters."""
+
+    def forward(self, q, k, v, kc1, vc1, kc2, vc2, pos):
+        o1, _, _ = ca.cache_attention(q, k, v, kc1, vc1, pos, 0.125)
+        o2, _, _ = ca.cache_attention(q, k, v, kc2, vc2, pos, 0.25)
+        return o1 + o2
+
+
+cache = lambda: torch.zeros(1, HKV, L, D)  # noqa: E731
+g = imported(
+    TwoScales(),
+    torch.randn(T, HQ * D),
+    torch.randn(T, HKV * D),
+    torch.randn(T, HKV * D),
+    cache(),
+    cache(),
+    cache(),
+    cache(),
+    torch.arange(T),
+)
+specs = k3_w4.k3_w4_rewrite(g, T, None, 4)
+print("two scales:", sorted(s["scale"] for s in specs if s["kind"] == "attn"))
+# CHECK-NEXT: two scales: [0.125, 0.25]
+
+
+odd = imported(
+    Attention(),
+    torch.randn(T, C),
+    torch.randn(T, 33),
+    torch.randn(T, 33),
+    torch.zeros(1, HKV, L, D),
+    torch.zeros(1, HKV, L, D),
+    torch.arange(T),
+)
+try:
+    k3_w4.k3_w4_rewrite(odd, T, None, 4)
+except RuntimeError as e:
+    print("odd rotary refused:", str(e).split(",")[0])
+# CHECK-NEXT: odd rotary refused: k3_w4: qk_norm_rope: needs D a multiple of 32
