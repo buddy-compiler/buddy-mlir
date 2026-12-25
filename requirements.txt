@@ -1,5 +1,5 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
-torch>=2.10.0
+torch>=2.10.0,<2.17
 # Python >= 3.12 (pyproject.toml requires-python; transformers 5.26 needs 3.11).
 numpy>=2,<2.5
 transformers==5.26.0
