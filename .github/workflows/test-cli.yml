@@ -61,7 +61,6 @@ jobs:
         uses: ./.github/actions/ci-common
         with:
           arch: ${{ matrix.arch }}
-          ephemeral-runner: ${{ matrix.arch == 'riscv64' && 'true' || 'false' }}
 
       - name: check bge_m3
         run: |

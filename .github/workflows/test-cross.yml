@@ -144,7 +144,6 @@ jobs:
         uses: ./.github/actions/ci-common
         with:
           arch: riscv64
-          ephemeral-runner: ${{ matrix.arch == 'riscv64' && 'true' || 'false' }}
 
       - uses: actions/download-artifact@v4
         with:

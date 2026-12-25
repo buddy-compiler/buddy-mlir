@@ -61,7 +61,6 @@ jobs:
         uses: ./.github/actions/ci-common
         with:
           arch: ${{ matrix.arch }}
-          ephemeral-runner: ${{ matrix.arch == 'riscv64' && 'true' || 'false' }}
 
       - name: Run check-buddy
         continue-on-error: ${{ matrix.arch == 'arm64' }}

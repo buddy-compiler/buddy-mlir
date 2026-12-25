@@ -5,13 +5,6 @@ inputs:
   arch:
     description: Target runner architecture.
     required: true
-  ephemeral-runner:
-    description: >-
-      Use container-style setup: install system dependencies and Rust in the
-      job, and keep the LLVM toolchain and ccache in actions/cache instead of
-      persistent runner directories.
-    required: false
-    default: 'false'
 
 runs:
   using: composite
@@ -35,14 +28,9 @@ runs:
 
         echo "LLVM_SRC=${llvm_src}" >> "$GITHUB_ENV"
         echo "LLVM_BUILD_DIR=${llvm_build_dir}" >> "$GITHUB_ENV"
-        if [ "${{ inputs.ephemeral-runner }}" != "true" ] && [ -f "${llvm_build_dir}/.ci-llvm-ready" ]; then
-          echo "LLVM_CACHE_HIT=true" >> "$GITHUB_ENV"
-        else
-          echo "LLVM_CACHE_HIT=false" >> "$GITHUB_ENV"
-        fi
 
     - name: Install system dependencies (ephemeral riscv64 runner)
-      if: ${{ inputs.ephemeral-runner == 'true' && inputs.arch == 'riscv64' }}
+      if: ${{ inputs.arch == 'riscv64' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -66,16 +54,9 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        if [ "${{ inputs.ephemeral-runner }}" = "true" ]; then
-          ccache_dir="${GITHUB_WORKSPACE}/.ccache"
-          max_size="2G"
-        else
-          ccache_dir="$HOME/.ccache"
-          max_size="50G"
-        fi
-        echo "CCACHE_DIR=${ccache_dir}" >> "$GITHUB_ENV"
-        echo "CCACHE_MAXSIZE=${max_size}" >> "$GITHUB_ENV"
-        ccache -M "${max_size}"
+        echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_ENV"
+        echo "CCACHE_MAXSIZE=2G" >> "$GITHUB_ENV"
+        ccache -M 2G
 
     - name: Prepare ENV (x64)
       if: ${{ inputs.arch == 'x64' }}
@@ -102,17 +83,15 @@ runs:
         export PATH="/usr/lib/ccache:$PATH"
         echo "/usr/lib/ccache" >> "$GITHUB_PATH"
 
-        if [ "${{ inputs.ephemeral-runner }}" = "true" ]; then
-          # Ephemeral runners do not have a Rust toolchain new enough to build
-          # `kernels` (a transformers 5.26 dependency with no riscv64 wheel).
-          export RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo"
-          if [ ! -x "$CARGO_HOME/bin/rustc" ]; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-              | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
-          fi
-          export PATH="$CARGO_HOME/bin:$PATH"
-          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+        # Runners without a Rust toolchain new enough to build `kernels`
+        # (a transformers 5.26 dependency with no riscv64 wheel) need rustup.
+        export RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo"
+        if [ ! -x "$CARGO_HOME/bin/rustc" ]; then
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
         fi
+        export PATH="$CARGO_HOME/bin:$PATH"
+        echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
 
         uv pip install -U pip setuptools wheel packaging
         # PyPI has no riscv64 wheels of torch, tokenizers and others; the Ruyi
@@ -124,7 +103,6 @@ runs:
 
     - name: Compute LLVM cache key
       id: llvm-key
-      if: ${{ inputs.ephemeral-runner == 'true' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -134,14 +112,13 @@ runs:
 
     - name: Restore cached LLVM
       id: llvm-restore
-      if: ${{ inputs.ephemeral-runner == 'true' && env.LLVM_CACHE_HIT != 'true' }}
       uses: actions/cache/restore@v4
       with:
         path: .cache/llvm.tar.zst
         key: ${{ steps.llvm-key.outputs.key }}
 
     - name: Unpack cached LLVM
-      if: ${{ inputs.ephemeral-runner == 'true' && steps.llvm-restore.outputs.cache-hit == 'true' }}
+      if: ${{ steps.llvm-restore.outputs.cache-hit == 'true' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -150,10 +127,9 @@ runs:
         tar --use-compress-program=zstd -xf "${GITHUB_WORKSPACE}/.cache/llvm.tar.zst" -C "$LLVM_BUILD_DIR"
         test -f "$LLVM_BUILD_DIR/lib/cmake/mlir/MLIRConfig.cmake"
         rm -f "${GITHUB_WORKSPACE}/.cache/llvm.tar.zst"
-        echo "LLVM_CACHE_HIT=true" >> "$GITHUB_ENV"
 
     - name: Build LLVM for cache
-      if: ${{ inputs.ephemeral-runner == 'true' && env.LLVM_CACHE_HIT != 'true' }}
+      if: ${{ steps.llvm-restore.outputs.cache-hit != 'true' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -167,7 +143,7 @@ runs:
         echo "LLVM_ARCHIVE_READY=true" >> "$GITHUB_ENV"
 
     - name: Save LLVM cache
-      if: ${{ inputs.ephemeral-runner == 'true' && env.LLVM_ARCHIVE_READY == 'true' }}
+      if: ${{ env.LLVM_ARCHIVE_READY == 'true' }}
       # Another job/workflow may have saved the same key concurrently.
       continue-on-error: true
       uses: actions/cache/save@v4
@@ -177,7 +153,6 @@ runs:
 
     - name: Compute ccache key
       id: ccache-key
-      if: ${{ inputs.ephemeral-runner == 'true' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -187,62 +162,11 @@ runs:
         echo "key=${prefix}${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-${RUNNER_NAME}" >> "$GITHUB_OUTPUT"
 
     - name: Restore ccache
-      if: ${{ inputs.ephemeral-runner == 'true' }}
       uses: actions/cache/restore@v4
       with:
         path: .ccache
         key: ${{ steps.ccache-key.outputs.key }}
         restore-keys: ${{ steps.ccache-key.outputs.prefix }}
-
-    - name: Configure and Build LLVM
-      if: ${{ inputs.ephemeral-runner != 'true' && env.LLVM_CACHE_HIT != 'true' }}
-      shell: bash
-      run: |
-        mkdir -p "$LLVM_BUILD_DIR"
-
-        RUNTIMES_CMAKE_ARGS=()
-        RUNTIMES_CMAKE_ARGS_VALUE=""
-        if [ "${{ inputs.arch }}" = "riscv64" ]; then
-          GCC_INSTALL_DIR="$(dirname "$(g++ -print-libgcc-file-name)")"
-
-          RUNTIMES_CMAKE_ARGS_VALUE="-DCMAKE_C_FLAGS=--gcc-install-dir=${GCC_INSTALL_DIR}"
-          RUNTIMES_CMAKE_ARGS_VALUE="${RUNTIMES_CMAKE_ARGS_VALUE};-DCMAKE_CXX_FLAGS=--gcc-install-dir=${GCC_INSTALL_DIR}"
-          RUNTIMES_CMAKE_ARGS_VALUE="${RUNTIMES_CMAKE_ARGS_VALUE};-DCMAKE_HAVE_LIBC_PTHREAD=TRUE"
-          RUNTIMES_CMAKE_ARGS_VALUE="${RUNTIMES_CMAKE_ARGS_VALUE};-DCMAKE_USE_PTHREADS_INIT=TRUE"
-          RUNTIMES_CMAKE_ARGS_VALUE="${RUNTIMES_CMAKE_ARGS_VALUE};-DCMAKE_THREAD_LIBS_INIT="
-        fi
-        if [ -n "${RUNTIMES_CMAKE_ARGS_VALUE}" ]; then
-          RUNTIMES_CMAKE_ARGS=(-DRUNTIMES_CMAKE_ARGS="${RUNTIMES_CMAKE_ARGS_VALUE}")
-        fi
-
-        cmake -G Ninja -S "$LLVM_SRC/llvm" -B "$LLVM_BUILD_DIR" \
-          -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-          "${RUNTIMES_CMAKE_ARGS[@]}" \
-          -DLLVM_ENABLE_PROJECTS="mlir;clang" \
-          -DLLVM_ENABLE_RUNTIMES="openmp" \
-          -DLLVM_TARGETS_TO_BUILD="host;RISCV" \
-          -DLLVM_ENABLE_ASSERTIONS=ON \
-          -DCMAKE_BUILD_TYPE=RELEASE \
-          -DMLIR_ENABLE_BINDINGS_PYTHON=ON \
-          -DPython3_EXECUTABLE="$(which python)" \
-          -DPython_EXECUTABLE="$(which python)"
-
-        ccache -z
-        ninja -C "$LLVM_BUILD_DIR" check-clang check-mlir check-openmp
-        ccache -s
-        printf 'ready\n' > "$LLVM_BUILD_DIR/.ci-llvm-ready"
-
-        llvm_cache_dir="$(dirname "$LLVM_BUILD_DIR")"
-        if [ -d "$llvm_cache_dir" ]; then
-          (
-            cd "$llvm_cache_dir"
-            old_cache_entries="$(ls -1dt */ 2>/dev/null | tail -n +3 || true)"
-            if [ -n "$old_cache_entries" ]; then
-              printf '%s\n' "$old_cache_entries" | xargs rm -rf
-            fi
-          )
-        fi
 
     - name: Configure and Build buddy-mlir
       shell: bash
@@ -270,7 +194,6 @@ runs:
         ccache -s
 
     - name: Save ccache
-      if: ${{ inputs.ephemeral-runner == 'true' }}
       continue-on-error: true
       uses: actions/cache/save@v4
       with:
