@@ -45,7 +45,7 @@ jobs:
         # the `llvm` symlink `make host` reads must be created after it.
         run: |
           set -euo pipefail
-          src="$HOME/actions-runner/workspace/llvm-project"
+          src="$HOME/src/llvm-project"
           mkdir -p "$HOME/buddy-cross-cache" "$(dirname "$src")"
           echo "CACHE_ROOT=$HOME/buddy-cross-cache" >> "$GITHUB_ENV"
           echo "LLVM_SRC=$src" >> "$GITHUB_ENV"
@@ -56,8 +56,6 @@ jobs:
           fetch-depth: 300
 
       - uses: ./.github/actions/checkout_llvm
-        with:
-          llvm-src: ${{ env.LLVM_SRC }}
 
       - name: Link the cached LLVM source
         run: |

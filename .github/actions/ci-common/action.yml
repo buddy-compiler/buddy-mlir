@@ -15,14 +15,7 @@ runs:
         set -euo pipefail
 
         py_tag="$(python -c 'import sys; print(f"py{sys.version_info.major}{sys.version_info.minor}")')"
-        case "${{ inputs.arch }}" in
-          riscv64)
-            llvm_src="$HOME/src/llvm-project"
-            ;;
-          *)
-            llvm_src="$HOME/actions-runner/workspace/llvm-project"
-            ;;
-        esac
+        llvm_src="$HOME/src/llvm-project"
         llvm_build_root="$HOME/llvm-cache-actions"
         llvm_build_dir="${llvm_build_root}/${{ inputs.arch }}/llvm/${py_tag}/$(git -C "$llvm_src" rev-parse HEAD)"
 
