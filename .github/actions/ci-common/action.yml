@@ -135,7 +135,7 @@ runs:
         LLVM_CHECK_REQUIRED=1 \
         LLVM_ARCHIVE_DIR="${GITHUB_WORKSPACE}/.cache" \
         LLVM_ARCHIVE_NAME="llvm.tar.zst" \
-          bash "${GITHUB_WORKSPACE}/scripts/build_llvm.sh"
+          bash "${GITHUB_WORKSPACE}/scripts/release_llvm.sh"
         echo "LLVM_ARCHIVE_READY=true" >> "$GITHUB_ENV"
 
     - name: Save LLVM cache

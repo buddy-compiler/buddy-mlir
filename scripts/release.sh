@@ -385,7 +385,7 @@ else
   }
 
   # The LLVM build/install/slim/package recipe is shared with ci-common's
-  # ephemeral LLVM cache via scripts/build_llvm.sh.
+  # ephemeral LLVM cache via scripts/release_llvm.sh.
   build_llvm() {
     LLVM_SRC="${WORKSPACE_LLVM_SRC}" \
     LLVM_BUILD_TREE="${LLVM_BUILD_DIR}" \
@@ -395,7 +395,7 @@ else
     LLVM_CHECK_REQUIRED=0 \
     LLVM_ARCHIVE_DIR="${ARTIFACT_DIR}" \
     LLVM_ARTIFACT_SUFFIX="${ARTIFACT_SUFFIX}" \
-      bash "${WORKSPACE}/scripts/build_llvm.sh"
+      bash "${WORKSPACE}/scripts/release_llvm.sh"
   }
 
   case "${LLVM_CACHE_MODE}" in
