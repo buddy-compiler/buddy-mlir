@@ -115,14 +115,10 @@ jobs:
           retention-days: 3
 
   run:
-    name: Run the cross-compiled packages${{ matrix.runner_kind == 'rise' && ' (RISE)' || '' }}
+    name: Run the cross-compiled packages
     needs: cross
-    runs-on: ${{ matrix.runner_kind == 'rise' && fromJSON('["ubuntu-24.04-riscv", "rva23", "xlarge"]') || fromJSON('["self-hosted", "riscv64"]') }}
+    runs-on: [ubuntu-24.04-riscv, rva23, xlarge]
     timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        runner_kind: [self-hosted, rise]
     steps:
       - uses: actions/checkout@v6
         with:

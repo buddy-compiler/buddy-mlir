@@ -50,14 +50,14 @@ permissions:
 
 jobs:
   test:
-    name: Example Test (${{ matrix.arch == 'arm64' && 'macos' || 'linux' }}-${{ matrix.arch }}${{ matrix.runner_kind == 'rise' && '-rise' || '' }}-py${{ matrix.python }})
+    name: Example Test (${{ matrix.arch == 'arm64' && 'macos' || 'linux' }}-${{ matrix.arch }}-py${{ matrix.python }})
     timeout-minutes: 360
     env:
       # Speedup hf download
       HF_ENDPOINT: https://hf-mirror.com
 
     concurrency:
-      group: ${{ github.workflow }}-${{ github.event.number || github.ref }}-${{ matrix.arch }}-${{ matrix.runner_kind }}-py${{ matrix.python }}
+      group: ${{ github.workflow }}-${{ github.event.number || github.ref }}-${{ matrix.arch }}-py${{ matrix.python }}
       cancel-in-progress: true
 
     strategy:
@@ -65,18 +65,13 @@ jobs:
       matrix:
         arch: [x64, arm64, riscv64]
         python: ["3.12"]
-        runner_kind: [self-hosted]
-        include:
-          - arch: riscv64
-            python: "3.12"
-            runner_kind: rise
 
-    runs-on: ${{ matrix.runner_kind == 'rise' && fromJSON('["ubuntu-24.04-riscv", "rva23", "xlarge"]') || fromJSON(format('["self-hosted", "{0}"]', matrix.arch)) }}
+    runs-on: ${{ matrix.arch == 'riscv64' && fromJSON('["ubuntu-24.04-riscv", "rva23", "xlarge"]') || fromJSON(format('["self-hosted", "{0}"]', matrix.arch)) }}
 
     steps:
       - name: Print target
         run: |
-          echo "Building on ${{ matrix.arch }} (${{ matrix.runner_kind }})"
+          echo "Building on ${{ matrix.arch }}"
           echo "Python: ${{ matrix.python }}"
           echo "------ uname ------"
           uname -a

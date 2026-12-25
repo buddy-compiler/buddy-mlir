@@ -30,17 +30,13 @@ env:
 
 jobs:
   run:
-    name: Build and run the models (${{ matrix.arch }}${{ matrix.runner_kind == 'rise' && '-rise' || '' }})
+    name: Build and run the models (${{ matrix.arch }})
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
         arch: [x64, riscv64]
-        runner_kind: [self-hosted]
-        include:
-          - arch: riscv64
-            runner_kind: rise
-    runs-on: ${{ matrix.runner_kind == 'rise' && fromJSON('["ubuntu-24.04-riscv", "rva23", "xlarge"]') || fromJSON(format('["self-hosted", "{0}"]', matrix.arch)) }}
+    runs-on: ${{ matrix.arch == 'riscv64' && fromJSON('["ubuntu-24.04-riscv", "rva23", "xlarge"]') || fromJSON(format('["self-hosted", "{0}"]', matrix.arch)) }}
     steps:
       - uses: actions/checkout@v6
         with:
