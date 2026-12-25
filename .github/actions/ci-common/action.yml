@@ -30,11 +30,7 @@ runs:
             llvm_src="$HOME/actions-runner/workspace/llvm-project"
             ;;
         esac
-        if [ "${{ inputs.ephemeral-runner }}" = "true" ]; then
-          llvm_build_root="$HOME/llvm-cache-actions"
-        else
-          llvm_build_root="$HOME/actions-runner/workspace/llvm-cache"
-        fi
+        llvm_build_root="$HOME/llvm-cache-actions"
         llvm_build_dir="${llvm_build_root}/${{ inputs.arch }}/llvm/${py_tag}/$(git -C "$llvm_src" rev-parse HEAD)"
 
         echo "LLVM_SRC=${llvm_src}" >> "$GITHUB_ENV"
