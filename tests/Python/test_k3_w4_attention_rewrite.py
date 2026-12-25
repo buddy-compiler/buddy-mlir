@@ -8,8 +8,9 @@
 # become one "multi" kernel, else two. The kernels of the specs build and
 # verify. Two attentions of one shape and different scales get their own
 # kernels; a graph with no parameters gets the rotation-off parameter. Shapes
-# the kernels do not take (a head size of 48, an odd rotary size) are refused
-# with a message.
+# the kernels do not take (a head size of 48, an odd rotary size; an
+# attention head size of 33, a prefill of 8 rows) are refused with a
+# message.
 
 import re
 
@@ -177,3 +178,26 @@ try:
 except RuntimeError as e:
     print("odd rotary refused:", str(e).split(",")[0])
 # CHECK-NEXT: odd rotary refused: k3_w4: qk_norm_rope: needs D a multiple of 32
+
+
+class Bare(torch.nn.Module):
+    def forward(self, q, k, v, kc, vc, pos):
+        return ca.cache_attention(q, k, v, kc, vc, pos, 0.125)[0]
+
+
+for rows, d in ((1, 33), (8, 64)):
+    g = imported(
+        Bare(),
+        torch.randn(rows, HQ * d),
+        torch.randn(rows, HKV * d),
+        torch.randn(rows, HKV * d),
+        torch.zeros(1, HKV, L, d),
+        torch.zeros(1, HKV, L, d),
+        torch.arange(rows),
+    )
+    try:
+        k3_w4.k3_w4_rewrite(g, rows, None, 4)
+    except RuntimeError as e:
+        print(f"attention m{rows} d{d} refused:", str(e).split(";")[0])
+# CHECK-NEXT: attention m1 d33 refused: k3_w4: cache_attention: needs q [T, Hq * D]
+# CHECK-NEXT: attention m8 d64 refused: k3_w4: cache_attention: needs q [T, Hq * D]

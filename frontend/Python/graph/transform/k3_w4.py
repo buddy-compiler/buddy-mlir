@@ -945,17 +945,24 @@ class _Rewriter:
             kv_heads, ctx, dim = cshape[1], cshape[2], cshape[3]
             heads = hd_all // dim
             if (
-                hd_all % dim
+                dim <= 0
+                or kv_heads <= 0
+                or dim % ATTN_DIMS
+                or (m != 1 and m % ATTN_ROWS)
+                or hd_all % dim
                 or heads % kv_heads
                 or self._shape(vc) != cshape
                 or self._shape(k) != [m, kv_heads * dim]
                 or self._shape(v) != [m, kv_heads * dim]
+                or self._shape(pos) != [m]
             ):
                 raise RuntimeError(
                     "k3_w4: cache_attention: needs q [T, Hq * D], k / v "
-                    "[T, Hkv * D], caches [1, Hkv, L, D], Hq a multiple of "
-                    f"Hkv; got q {[m, hd_all]}, k {self._shape(k)}, v "
-                    f"{self._shape(v)}, caches {cshape} / {self._shape(vc)}"
+                    "[T, Hkv * D], caches [1, Hkv, L, D], pos [T], Hq a "
+                    f"multiple of Hkv, D a multiple of {ATTN_DIMS}, T 1 or "
+                    f"a multiple of {ATTN_ROWS}; got q {[m, hd_all]}, k "
+                    f"{self._shape(k)}, v {self._shape(v)}, caches {cshape} "
+                    f"/ {self._shape(vc)}, pos {self._shape(pos)}"
                 )
             spec = {
                 # the scale is a constant of the kernel: in its name, so that
