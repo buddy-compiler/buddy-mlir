@@ -12,14 +12,14 @@ permissions:
 
 jobs:
   test:
-    name: Example Test (${{ matrix.os }}-${{ matrix.arch }}-py${{ matrix.python }})
+    name: Example Test (${{ matrix.arch == 'arm64' && 'macos' || 'linux' }}-${{ matrix.arch }}${{ matrix.runner_kind == 'rise' && '-rise' || '' }}-py${{ matrix.python }})
     timeout-minutes: 360
     env:
       # Speedup hf download
       HF_ENDPOINT: https://hf-mirror.com
 
     concurrency:
-      group: ${{ github.workflow }}-${{ github.event.number || github.ref }}-${{ matrix.os }}-${{ matrix.arch }}-py${{ matrix.python }}
+      group: ${{ github.workflow }}-${{ github.event.number || github.ref }}-${{ matrix.arch }}-${{ matrix.runner_kind }}-py${{ matrix.python }}
       cancel-in-progress: true
 
     strategy:
@@ -27,28 +27,18 @@ jobs:
       matrix:
         arch: [x64, arm64, riscv64]
         python: ["3.12"]
+        runner_kind: [self-hosted]
         include:
-          - arch: x64
-            os: linux
-            llvm_src: "$HOME/actions-runner/workspace/llvm-project"
-            llvm_build_root: "$HOME/actions-runner/workspace/llvm-cache"
-          - arch: arm64
-            os: macos
-            llvm_src: "$HOME/actions-runner/workspace/llvm-project"
-            llvm_build_root: "$HOME/actions-runner/workspace/llvm-cache"
           - arch: riscv64
-            os: linux
-            llvm_src: "$HOME/src/llvm-project"
-            llvm_build_root: "$HOME/llvm-cache"
+            python: "3.12"
+            runner_kind: rise
 
-    runs-on:
-      - self-hosted
-      - ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner_kind == 'rise' && fromJSON('["ubuntu-24.04-riscv", "rva23", "xlarge"]') || fromJSON(format('["self-hosted", "{0}"]', matrix.arch)) }}
 
     steps:
       - name: Print target
         run: |
-          echo "Building on ${{ matrix.arch }}"
+          echo "Building on ${{ matrix.arch }} (${{ matrix.runner_kind }})"
           echo "Python: ${{ matrix.python }}"
           echo "------ uname ------"
           uname -a
@@ -61,8 +51,6 @@ jobs:
 
       - name: Checkout LLVM submodule
         uses: ./.github/actions/checkout_llvm
-        with:
-          llvm-src: ${{ matrix.llvm_src }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@f98e06938123ccabd21905ea5d0069192241f9f1
@@ -78,8 +66,7 @@ jobs:
         uses: ./.github/actions/ci-common
         with:
           arch: ${{ matrix.arch }}
-          llvm-src: ${{ matrix.llvm_src }}
-          llvm-build-root: ${{ matrix.llvm_build_root }}
+          ephemeral-runner: ${{ matrix.arch == 'riscv64' && 'true' || 'false' }}
 
       - name: Run example tests
         continue-on-error: ${{ matrix.arch == 'arm64' }}
