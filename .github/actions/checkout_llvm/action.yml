@@ -46,4 +46,4 @@ runs:
         git -C "$LLVM_SRC" reset --hard HEAD
         git -C "$LLVM_SRC" clean -fdx
 
-        "$GITHUB_WORKSPACE/scripts/apply_llvm_patches.sh" "$LLVM_SRC"
+        "$GITHUB_WORKSPACE/scripts/_apply_llvm_patches.sh" "$LLVM_SRC"
