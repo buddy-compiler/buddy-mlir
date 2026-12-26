@@ -388,6 +388,27 @@ macro(_buddy_pack_runtime_deps)
   list(APPEND MDL_EXTRA_STAGE4_DEPS ${_packed})
 endmacro()
 
+# The files of a local checkpoint directory that an import reads (config,
+# weights and their index, tokenizer): an import depends on them, so that
+# a checkpoint updated in place is imported again (import_model.py then
+# decides from the weight manifest whether its weights can be reused).
+# Re-globbed at build time, so added or removed files are seen as well.
+function(_buddy_local_model_deps out_var model_dir)
+  set(_deps)
+  if(model_dir AND IS_DIRECTORY "${model_dir}")
+    file(GLOB _deps CONFIGURE_DEPENDS
+      "${model_dir}/config.json"
+      "${model_dir}/*.safetensors"
+      "${model_dir}/*.safetensors.index.json"
+      "${model_dir}/pytorch_model*.bin"
+      "${model_dir}/pytorch_model.bin.index.json"
+      "${model_dir}/tokenizer.json"
+      "${model_dir}/*/tokenizer.json" # Qwen4: tokenizer-compat/
+      "${model_dir}/tokenizer_config.json")
+  endif()
+  set(${out_var} ${_deps} PARENT_SCOPE)
+endfunction()
+
 function(buddy_add_model)
   cmake_parse_arguments(
     MDL                                      # prefix
@@ -1153,6 +1174,8 @@ function(buddy_add_model)
         "${BUDDY_PY_PKG_ROOT}:${BUDDY_MLIR_BUILD_DIR}/python_packages")
     endif()
     set(IMPORT_DEPS "${GEN_CONFIG}" "${MDL_IMPORT_SCRIPT}" ${MDL_IMPORT_DEPS})
+    _buddy_local_model_deps(_local_model_deps "${MDL_LOCAL_MODEL}")
+    list(APPEND IMPORT_DEPS ${_local_model_deps})
     if(TARGET python-package-buddy)
       list(APPEND IMPORT_DEPS python-package-buddy)
     endif()
@@ -1372,6 +1395,8 @@ function(buddy_add_model)
           "${BUDDY_PY_PKG_ROOT}:${BUDDY_MLIR_BUILD_DIR}/python_packages")
       endif()
       set(IMPORT_DEPS "${GEN_CONFIG}" "${BUDDY_CODEGEN_DIR}/import_model.py")
+      _buddy_local_model_deps(_local_model_deps "${MDL_LOCAL_MODEL}")
+      list(APPEND IMPORT_DEPS ${_local_model_deps})
       # BUDDY_MLIR_ENABLE_PYTHON_PACKAGES is required above; target is always defined.
       if(TARGET python-package-buddy)
         list(APPEND IMPORT_DEPS python-package-buddy)
