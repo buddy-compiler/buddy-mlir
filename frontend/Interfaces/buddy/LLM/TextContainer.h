@@ -28,6 +28,7 @@
 #include <cctype>
 #include <fstream>
 #include <iostream>
+#include <new>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -100,6 +101,8 @@ public:
   // {effort}.<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n
   // <|im_start|>assistant\n<think>, followed by </think> when the effort is
   // "off" (no reasoning). `reasoningEffort`: "off", "low", "high", "xhigh".
+  // An invalid effort, a prompt of more than `length` tokens or one the
+  // vocabulary cannot encode throws, and the container keeps its tokens.
   void tokenizeQwen4(const std::string &vocab, size_t length,
                      const std::string &reasoningEffort = "off");
   // Gemma4 Tokenizer
@@ -193,8 +196,10 @@ private:
 
   // The token ids of `text` (raw UTF-8) by the DP longest-match search over
   // its byte-level BPE string that tokenizeQwen3() uses; the vocabulary must
-  // be loaded.
-  std::vector<size_t> encodeBpeDP(const std::string &text);
+  // be loaded. When the vocabulary cannot cover the text: with `strict`,
+  // throws std::runtime_error; else skips back over the uncovered bytes and
+  // drops them (tokenizeQwen3's behavior).
+  std::vector<size_t> encodeBpeDP(const std::string &text, bool strict);
   // Decodes token ids to UTF-8 by the byte-level BPE mapping, stopping at
   // the id `stopId`.
   std::string decodeBpe(int stopId);
@@ -567,7 +572,7 @@ void Text<T, N>::tokenizeQwen3(const std::string &vocab, size_t length) {
 
   // 3. The byte-level BPE string of the prompt (e.g. "你好 😊" becomes
   // "ä½ å¥½ðŁĺĬ"), split by the DP longest-match search (encodeBpeDP)
-  std::vector<size_t> res = encodeBpeDP(this->str);
+  std::vector<size_t> res = encodeBpeDP(this->str, /*strict=*/false);
 
   // 4. Fill in results
   for (size_t id : res) {
@@ -819,7 +824,8 @@ template <typename T, size_t N> std::string Text<T, N>::revertQwen3() {
 }
 
 template <typename T, size_t N>
-std::vector<size_t> Text<T, N>::encodeBpeDP(const std::string &text) {
+std::vector<size_t> Text<T, N>::encodeBpeDP(const std::string &text,
+                                            bool strict) {
   const std::string bpe = this->bytes_to_bpe_string(text);
   const int n = bpe.length();
   std::vector<float> score(n + 1, -1e10);
@@ -841,10 +847,21 @@ std::vector<size_t> Text<T, N>::encodeBpeDP(const std::string &text) {
       }
     }
   }
+  if (strict && score[n] < -1e9) {
+    // No split of the whole text: some character has no token (a vocabulary
+    // without the 256 byte tokens). The text after the last reachable
+    // position would be lost.
+    int last = n - 1;
+    while (last > 0 && score[last] < -1e9)
+      last--;
+    throw std::runtime_error(
+        "byte-level BPE: the vocabulary has no token for the text at byte " +
+        std::to_string(last) + " of its byte-level BPE string");
+  }
   std::vector<size_t> res;
   for (int curr = n; curr > 0;) {
     if (score[curr] < -1e9) {
-      curr--;
+      curr--; // uncovered: dropped (not strict)
       continue;
     }
     res.push_back(prevTokenId[curr]);
@@ -856,18 +873,8 @@ std::vector<size_t> Text<T, N>::encodeBpeDP(const std::string &text) {
 template <typename T, size_t N>
 void Text<T, N>::tokenizeQwen4(const std::string &vocab, size_t length,
                                const std::string &reasoningEffort) {
-  this->offset = 0;
-  this->sizes[0] = 1;
-  this->sizes[1] = length;
-  this->setStrides();
-  this->allocated = (T *)malloc(sizeof(T) * this->product(this->sizes));
-  this->aligned = this->allocated;
-
   const size_t imStart = 248045, imEnd = 248046, newline = 198;
   const size_t thinkOpen = 248068, thinkClose = 248069;
-  this->bos = imStart;
-  this->eos = imEnd;
-  this->pad = 248044; // <|endoftext|>
   if (reasoningEffort != "off" && reasoningEffort != "low" &&
       reasoningEffort != "high" && reasoningEffort != "xhigh")
     throw std::invalid_argument("Qwen4 reasoning effort must be off, low, "
@@ -877,7 +884,7 @@ void Text<T, N>::tokenizeQwen4(const std::string &vocab, size_t length,
 
   std::vector<size_t> ids;
   auto text = [&](const std::string &s) {
-    for (size_t id : encodeBpeDP(s))
+    for (size_t id : encodeBpeDP(s, /*strict=*/true))
       ids.push_back(id);
   };
   ids.push_back(imStart);
@@ -896,6 +903,22 @@ void Text<T, N>::tokenizeQwen4(const std::string &vocab, size_t length,
   if (ids.size() > length)
     throw std::length_error("Qwen4 prompt of " + std::to_string(ids.size()) +
                             " tokens exceeds " + std::to_string(length));
+
+  // Only now replace the container's tokens: a refused call leaves them as
+  // they were.
+  T *data = (T *)malloc(sizeof(T) * length);
+  if (!data)
+    throw std::bad_alloc();
+  this->releaseAllocatedStorage();
+  this->offset = 0;
+  this->sizes[0] = 1;
+  this->sizes[1] = length;
+  this->setStrides();
+  this->allocated = data;
+  this->aligned = data;
+  this->bos = imStart;
+  this->eos = imEnd;
+  this->pad = 248044; // <|endoftext|>
   tokenCnt = 0;
   for (size_t id : ids)
     this->aligned[tokenCnt++] = id;
@@ -1131,6 +1154,10 @@ void Text<T, N>::loadVocab(const std::string &vocab) {
     throw std::runtime_error("Failed to open vocab file: " + vocab);
   }
 
+  // A new vocabulary replaces the one of an earlier call (else the id-to-token
+  // table grows by a copy each call).
+  tokenToIdMap.clear();
+  idToTokenVec.clear();
   std::string token;
   size_t index = 0;
 

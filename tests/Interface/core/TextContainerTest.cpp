@@ -357,41 +357,73 @@ int main() {
       out << token << "\n";
   }
   // HF's Qwen4 chat template and tokenizer give these ids.
-  std::string qwen4Text;
-  for (const char *effort : {"off", "high"}) {
-    Text<size_t, 2> qwen4Container("Hello, 世界! 1+1=2");
-    qwen4Container.tokenizeQwen4(qwen4VocabPath, 40, effort);
-    fprintf(stderr, "qwen4 %s:", effort);
-    for (size_t i = 0; i < qwen4Container.getTokenCnt(); i++)
-      fprintf(stderr, " %ld", qwen4Container.getData()[i]);
-    fprintf(stderr, " | pad %ld\n", qwen4Container.getData()[39]);
-    if (std::string(effort) == "off")
-      qwen4Text = qwen4Container.revertQwen4();
-  }
-  // CHECK: qwen4 off: 248045 8678 198 24342 286 4879 369 716 310 974 13 248046
-  // 198 248045 846 198 9419 11 220 96748 0 220 16 10 16 28 17 248046 198 248045
-  // 74455 198 248068 248069 | pad 248044 CHECK-NEXT: qwen4 high: 248045 8678
-  // 198 24342 286 4879 369 716 310 1496 13 248046 198 248045 846 198 9419 11
-  // 220 96748 0 220 16 10 16 28 17 248046 198 248045 74455 198 248068 | pad
-  // 248044 The decoding gives the text back, special tokens included.
+  const std::vector<size_t> qwen4Off = {
+      248045, 8678,  198,    24342, 286,    4879,   369,   716,  310,
+      974,    13,    248046, 198,   248045, 846,    198,   9419, 11,
+      220,    96748, 0,      220,   16,     10,     16,    28,   17,
+      248046, 198,   248045, 74455, 198,    248068, 248069};
+  std::vector<size_t> qwen4High(qwen4Off.begin(), qwen4Off.end() - 1);
+  qwen4High[9] = 1496; // " high"
+  auto qwen4Ids = [](Text<size_t, 2> &t) {
+    return std::vector<size_t>(t.getData(), t.getData() + t.getTokenCnt());
+  };
+  auto qwen4Padded = [](Text<size_t, 2> &t, size_t length) {
+    for (size_t i = t.getTokenCnt(); i < length; i++)
+      if (t.getData()[i] != 248044)
+        return false;
+    return true;
+  };
+  Text<size_t, 2> qwen4Container("Hello, 世界! 1+1=2");
+  qwen4Container.tokenizeQwen4(qwen4VocabPath, 40, "off");
+  // CHECK: qwen4 off as HF: 1 padded: 1
+  fprintf(stderr, "qwen4 off as HF: %d padded: %d\n",
+          qwen4Ids(qwen4Container) == qwen4Off,
+          qwen4Padded(qwen4Container, 40));
+  // The decoding gives the text back, special tokens included.
   // CHECK-NEXT: <|im_start|>system
   // CHECK-NEXT: Reasoning effort is set to off.<|im_end|>
   // CHECK-NEXT: <|im_start|>user
   // CHECK-NEXT: Hello, 世界! 1+1=2<|im_end|>
   // CHECK-NEXT: <|im_start|>assistant
   // CHECK-NEXT: <think></think>
-  fprintf(stderr, "%s\n", qwen4Text.c_str());
-  for (auto [effort, length] :
-       {std::pair<const char *, size_t>{"medium", 40}, {"off", 20}}) {
+  fprintf(stderr, "%s\n", qwen4Container.revertQwen4().c_str());
+
+  // Refused calls leave the container's tokens as they were.
+  auto qwen4Refused = [&](const char *effort, size_t length) {
     try {
-      Text<size_t, 2> qwen4Container("Hello, 世界! 1+1=2");
       qwen4Container.tokenizeQwen4(qwen4VocabPath, length, effort);
+      fprintf(stderr, "qwen4 %s %zu: accepted\n", effort, length);
     } catch (const std::exception &e) {
-      fprintf(stderr, "qwen4 refused: %s\n", e.what());
+      bool kept = qwen4Ids(qwen4Container) == qwen4Off &&
+                  qwen4Container.getSizes()[1] == 40;
+      fprintf(stderr, "qwen4 %s %zu: refused, tokens kept: %d\n", effort,
+              length, kept);
+      fprintf(stderr, "  %s\n", e.what());
     }
+  };
+  // CHECK-NEXT: qwen4 medium 40: refused, tokens kept: 1
+  // CHECK-NEXT: Qwen4 reasoning effort must be off, low, high or xhigh
+  qwen4Refused("medium", 40);
+  // CHECK-NEXT: qwen4 off 20: refused, tokens kept: 1
+  // CHECK-NEXT: Qwen4 prompt of 34 tokens exceeds 20
+  qwen4Refused("off", 20);
+
+  // A second call on the same container (the vocabulary loaded again).
+  qwen4Container.tokenizeQwen4(qwen4VocabPath, 36, "high");
+  // CHECK-NEXT: qwen4 high as HF: 1 padded: 1
+  fprintf(stderr, "qwen4 high as HF: %d padded: %d\n",
+          qwen4Ids(qwen4Container) == qwen4High,
+          qwen4Padded(qwen4Container, 36));
+
+  // Text the vocabulary cannot encode ("?" has no token here) is refused,
+  // not dropped.
+  Text<size_t, 2> qwen4Unknown("Hello?Hello");
+  try {
+    qwen4Unknown.tokenizeQwen4(qwen4VocabPath, 40, "off");
+    fprintf(stderr, "qwen4 unknown: accepted\n");
+  } catch (const std::runtime_error &e) {
+    // CHECK-NEXT: qwen4 unknown: byte-level BPE: the vocabulary has no token
+    fprintf(stderr, "qwen4 unknown: %s\n", e.what());
   }
-  // CHECK-NEXT: qwen4 refused: Qwen4 reasoning effort must be off, low, high or
-  // xhigh, not medium CHECK-NEXT: qwen4 refused: Qwen4 prompt of 34 tokens
-  // exceeds 20
   std::filesystem::remove(qwen4VocabPath);
 }
