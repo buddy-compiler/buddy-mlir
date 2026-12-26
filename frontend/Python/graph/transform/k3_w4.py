@@ -293,10 +293,12 @@ class _Rewriter:
         cache=None,
         merge_pairs=False,
         router_bf16=False,
+        moe_ime=False,
     ):
         self.g = graph
         self.merge_pairs = merge_pairs
         self.router_bf16 = router_bf16
+        self.moe_ime = moe_ime
         self.f32_routers = []  # replaced by bf16 copies (rewrite_moe)
         self.m = m
         self.threads = threads
@@ -733,7 +735,19 @@ class _Rewriter:
                 )
             self.keep_f32.add(router.name)
             rw = str(router.args[1])
-            key = tuple(
+            # the layout of the experts, the same for both graphs: the first
+            # (prefill, with use_ime) decides
+            ime = self.cache.setdefault(
+                "moe_ime", self.use_ime and self.moe_ime
+            )
+            if ime and (inter % 64 or hidden % (8 * MOE_TILE_BLOCKS)):
+                raise RuntimeError(
+                    f"k3_w4: {node.name}: the MoE kernel on the matrix engine "
+                    f"needs an intermediate size that is a multiple of 64 and "
+                    f"a hidden size that is a multiple of "
+                    f"{8 * MOE_TILE_BLOCKS}; got {inter} and {hidden}"
+                )
+            key = (ime,) + tuple(
                 self.refs[self.param_index(p)].data_ptr()
                 for p in [gu, dn] + shared[:2]
             )
@@ -753,7 +767,8 @@ class _Rewriter:
                     sgu, sdn = self.weight(shared[0]), self.weight(shared[1])
                     wgu = numpy.concatenate((wgu, sgu[None]))
                     wdn = numpy.concatenate((wdn, sdn[None]))
-                self.cache[key] = pack_moe(wgu, wdn)
+                pack = pack_moe_ime if ime else pack_moe
+                self.cache[key] = pack(wgu, wdn)
             gu_tiles, dn_tiles = self.cache[key]
             self.set_param(gu, gu_tiles, TensorDType.Int8)
             self.set_param(dn, dn_tiles, TensorDType.Int8)
@@ -765,6 +780,7 @@ class _Rewriter:
                 topk,
                 self.threads,
                 bool(shared),
+                ime,
             )
             # router_bf16: the router as bf16 (bf16_bytes; exact for a bf16
             # checkpoint), half the bytes each row reads, in a parameter of
@@ -1604,6 +1620,7 @@ def k3_w4_rewrite(
     rewriter=_Rewriter,
     merge_pairs: bool = False,
     router_bf16: bool = False,
+    moe_ime: bool = False,
 ) -> list:
     """Rewrite the Linear layers and attention of `graph` (m rows per call,
     start position in the graph input `pos_input`) to kernel calls; the
@@ -1621,6 +1638,8 @@ def k3_w4_rewrite(
     `merge_pairs`: two Linears of one input as one "multi" kernel too
     (rewrite_qkv; Qwen4's linear-attention qkv and z). `router_bf16`: the
     MoE routers stored as bf16 (exact for a bf16 checkpoint), read as f32.
+    `moe_ime`: with `use_ime`, the MoE blocks on the matrix engine too
+    (_moe_ime), in both graphs: the first rewritten decides.
 
     `rewriter`: the _Rewriter subclass of another kernel collection.
 
@@ -1637,6 +1656,7 @@ def k3_w4_rewrite(
         cache=cache,
         merge_pairs=merge_pairs,
         router_bf16=router_bf16,
+        moe_ime=moe_ime,
     )
     rw.mark_moe_routers()
     rw.rewrite_qkv()
@@ -2400,15 +2420,20 @@ def bf16_bytes(w: numpy.ndarray) -> numpy.ndarray:
     return bits.astype("<u2").view(numpy.int8)
 
 
-def moe_spec(m, k, inter, experts, topk, threads, shared=False) -> dict:
+def moe_spec(
+    m, k, inter, experts, topk, threads, shared=False, ime=False
+) -> dict:
     """A MoE block (buddy::moe_experts, frontend moe.py, with its routing):
     m rows of k, `topk` of `experts` experts each, of intermediate size
     `inter`. With `shared` (buddy::moe_experts_shared), also a gated shared
     expert of the same intermediate size: expert number `experts` of the
-    packed weights, in one more slot of every row (_moe_slots)."""
+    packed weights, in one more slot of every row (_moe_slots). With `ime`,
+    on the matrix engine (_moe_ime, pack_moe_ime weights)."""
     return {
         "name": f"k3_moe_m{m}_k{k}_i{inter}_e{experts}_t{topk}"
-        + ("_s" if shared else ""),
+        + ("_s" if shared else "")
+        + ("_ime" if ime else ""),
+        "ime": ime,
         "kind": "moe",
         "m": m,
         "k": k,
@@ -2460,7 +2485,10 @@ def _moe_fn(ty, spec):
     down tiles write z [m * topk, k] per (row, slot); the last loop sums
     the topk rows of z of each row, scaled by their weights."""
     m, k, inter, kk = spec["m"], spec["k"], spec["inter"], _moe_slots(spec)
-    assert k % G == 0 and k % NB == 0 and inter % NB == 0, spec
+    # the vector kernel's tiles are NB columns of h; _moe_ime's gate / up
+    # items 64 (its own assertion)
+    inter_tile = 64 if spec.get("ime") else NB
+    assert k % G == 0 and k % NB == 0 and inter % inter_tile == 0, spec
     threads = spec["threads"]
     ti, th = inter // NB, k // NB  # tiles of gate (and up) / of down
     out = _memref([m, k], ty.f32)
@@ -2517,17 +2545,23 @@ def _moe_fn(ty, spec):
         _moe_route(fn, ty, spec, x, wr, idx, wts)
         xq = _alloc(_memref([m, k], ty.i8))
         xs = _alloc(_memref([m, k // G], ty.f32))
-        h = _alloc(_memref([hrows, inter], ty.f32))
-        hq = _alloc(_memref([hrows, inter], ty.i8))
-        hs = _alloc(_memref([hrows, inter // G], ty.f32))
+        if spec.get("ime"):
+            h = hq = hs = None  # _moe_ime's own buffers
+        else:
+            h = _alloc(_memref([hrows, inter], ty.f32))
+            hq = _alloc(_memref([hrows, inter], ty.i8))
+            hs = _alloc(_memref([hrows, inter // G], ty.f32))
         quantize(x, m, k, xq, xs)
         bufs = [idx, wts, xq, xs, h, hq, hs]
-        if m == 1:
+        if spec.get("ime"):
+            _moe_ime(fn, ty, spec, bufs, wgu, wd, y)
+        elif m == 1:
             _moe_decode(fn, ty, spec, items, quantize, expert, wgu, wd, bufs, y)
         else:
             _moe_prefill(fn, ty, spec, items, quantize, wgu, wd, bufs, y)
-        for buf in bufs + ([xn] if xn is not None else []):
-            memref.DeallocOp(buf)
+        for buf in bufs + [xn]:
+            if buf is not None:
+                memref.DeallocOp(buf)
         func.ReturnOp([y])
 
 
@@ -2915,6 +2949,746 @@ def _moe_prefill(fn, ty, spec, items, quantize, wgu, wd, bufs, y):
 
     items(m * th, combine)
     for buf in grp["bufs"] + [z]:
+        memref.DeallocOp(buf)
+
+
+# ---------------------------------------------------------------------------
+# MoE blocks on the matrix engine ("prefill_ime" with MoE blocks)
+# ---------------------------------------------------------------------------
+#
+# The experts' weights in the IME layout (pack_moe_ime) for both graphs: the
+# prefill computes each expert's rows on the matrix engine in blocks of 8
+# (the rows of one smt.vmadot), the decode its one row the same way (the
+# other 7 rows of the block zero), which still reads the weights at the
+# memory's rate. The activations of a row block are gathered per group into
+# MOE_AS bytes: A (the two 8 x 16 int8 operands, as IME_A_GROUP's row
+# blocks) then S (the f16 scale of each row 8 times), loaded at once.
+
+MOE_STEP_FN = "k3_moe_ime_step"
+MOE_AS = 256 + 128  # A and S of one row block, per group
+MOE_STEP_BLOCKS = 4  # IME column blocks (8 columns each) per step
+MOE_TILE_BLOCKS = 16  # IME column blocks per work item
+MOE_SUPER = 4  # row blocks of one expert per prefill work item
+
+
+def _ime_step_tiles(packed: numpy.ndarray, k: int, n: int) -> numpy.ndarray:
+    """pack_ime's [column block][group][IME_BLOCK] in tiles of
+    MOE_STEP_BLOCKS column blocks: per tile, per group, the 128 int4 bytes
+    of each block of the tile, then the 16 scale bytes of each. A step reads
+    one contiguous range, a group's weights in two loads."""
+    nsb = MOE_STEP_BLOCKS
+    blocks = packed.reshape(n // 8 // nsb, nsb, k // G, IME_BLOCK)
+    blocks = blocks.transpose(0, 2, 1, 3)  # tile, group, block, bytes
+    out = numpy.concatenate(
+        (
+            blocks[..., :128].reshape(*blocks.shape[:2], nsb * 128),
+            blocks[..., 128:].reshape(*blocks.shape[:2], nsb * 16),
+        ),
+        axis=2,
+    )
+    return numpy.ascontiguousarray(out).reshape(-1)
+
+
+def pack_moe_ime(gate_up: numpy.ndarray, down: numpy.ndarray):
+    """The int4 weights of all the experts of a MoE block in the IME layout,
+    in step tiles (_ime_step_tiles), the experts one after the other: expert
+    e's gate / up as one [H, 2I] matrix whose 8-column blocks alternate gate
+    and up (block 2b: gate columns 8b .. 8b + 7, block 2b + 1: the same up
+    columns), and its down [I, H]. Same bytes per weight as pack_moe."""
+    inter = down.shape[2]
+    gu, dn = [], []
+    for g, d in zip(gate_up, down):
+        gt, ut = g[:inter].T, g[inter:].T  # [H, I] each
+        h = gt.shape[0]
+        both = numpy.stack(
+            (gt.reshape(h, inter // 8, 8), ut.reshape(h, inter // 8, 8)),
+            axis=2,
+        ).reshape(h, 2 * inter)
+        gu.append(_ime_step_tiles(pack_ime(*quantize_q4(both)), h, 2 * inter))
+        dn.append(_ime_step_tiles(pack_ime(*quantize_q4(d.T)), inter, h))
+    return numpy.concatenate(gu), numpy.concatenate(dn)
+
+
+def _moe_step_fn(ty, emulate=False):
+    """k3_moe_ime_step(b, ng, gstride, as, acc, first, pf, vl): MOE_STEP_BLOCKS
+    adjacent 8-column blocks of the IME layout (b: their tile of
+    _ime_step_tiles in group 0, gstride bytes per group) times one block of
+    8 rows (as:
+    its group 0, MOE_AS bytes per group) over ng groups, into acc: per
+    column block c, 64 f32 acc[64 c + 8 r + j'] (from 0 when `first` is
+    non-zero, else added to). Per group: one load of A and S, one of the
+    blocks' int4 values, one of their scales; per block c16 = (A0 . B0^T + A1 . B1^T) * ws (smt.vmadot.hp) and acc
+    += c16 * xs, as k3_ime_hp_step does for one row block. With `emulate`,
+    the same in scalar f32 arithmetic (the f16 products rounded as the IME
+    does), without the IME (tests on a host). pf, when non-zero, is the
+    next step's weights (as b), prefetched group by group: the prefill,
+    whose row blocks reuse a tile from the cache, then reads the next tile
+    while it computes. vl: the sums kept, -1 all of them, 8 the first row's
+    (the decode's one row: the others are left undefined)."""
+    i64, ptr = ty.i64, _llvm_ptr()
+    nb = MOE_STEP_BLOCKS
+    fn = _Fn(MOE_STEP_FN, [i64] * 8, [], public=False)
+    b, ng, gstride, asp, o, first, pf, vl = fn.args
+    with ir.InsertionPoint(fn.entry):
+        bp, ap, op = (llvm.IntToPtrOp(ptr, v).result for v in (b, asp, o))
+        n = arith.IndexCastOp(ty.index, ng).result
+        is_first = arith.CmpIOp(
+            arith.CmpIPredicate.ne, first, fn.const(i64, 0)
+        ).result
+        if emulate:
+            _moe_step_emulated(fn, ty, bp, gstride, ap, op, n, is_first)
+            func.ReturnOp([])
+            return
+        v8, v16i8, v32i8 = (_svec(w, ty.i8) for w in (8, 16, 32))
+        v4h, v4f = _svec(4, ty.f16), _svec(4, ty.f32)
+        ones16 = fn.const(_svec(16, ty.i1), 1)
+        ones32 = fn.const(_svec(32, ty.i1), 1)
+        four = fn.const(v8, 4)
+        zero_h = fn.const(v4h, 0.0)
+
+        def acc_ptr(c):
+            return _gep(op, fn.const(i64, 256 * c))
+
+        init = scf.IfOp(is_first, [v4f] * nb, has_else=True)
+        with ir.InsertionPoint(init.then_block):
+            scf.YieldOp([fn.const(v4f, 0.0)] * nb)
+        with ir.InsertionPoint(init.else_block):
+            scf.YieldOp(
+                [
+                    llvm.LoadOp(v4f, acc_ptr(c), alignment=4).result
+                    for c in range(nb)
+                ]
+            )
+        loop = scf.ForOp(fn.idx(0), n, fn.idx(1), list(init.results))
+        with ir.InsertionPoint(loop.body):
+            gi = arith.IndexCastOp(i64, loop.induction_variable).result
+            bg = _gep(bp, _muli(gi, gstride))
+            ag = _gep(ap, _muli(gi, fn.const(i64, MOE_AS)))
+            aa = ir.Operation.create(
+                "llvm.intr.vp.load",
+                results=[v32i8],
+                operands=[ag, ones32, fn.const(ty.i32, MOE_AS)],
+            ).result
+            a0 = vector.ScalableExtractOp(v8, aa, 0).result
+            a1 = vector.ScalableExtractOp(v8, aa, 8).result
+            xs16 = vector.BitCastOp(
+                v4h, vector.ScalableExtractOp(v8, aa, 16).result
+            ).result
+            # the int4 bytes of the nb blocks; each block's scales (the
+            # scales' operand of smt.vmadot.hp must be v0 / v1) loaded on
+            # their own into it
+            # pf (non-zero): the weights of the next step tile, group by group
+            # into the cache while this one computes
+            want = arith.CmpIOp(
+                arith.CmpIPredicate.ne, pf, fn.const(i64, 0)
+            ).result
+            pfb = scf.IfOp(want)
+            with ir.InsertionPoint(pfb.then_block):
+                pg = _gep(llvm.IntToPtrOp(ptr, pf).result, _muli(gi, gstride))
+                for line in range(0, nb * IME_BLOCK, 64):
+                    llvm.Prefetch(
+                        _gep(pg, fn.const(i64, line)), rw=0, hint=3, cache=1
+                    )
+                scf.YieldOp([])
+            raws = llvm.LoadOp(_svec(8 * nb, ty.i8), bg, alignment=1).result
+            scales = ir.Operation.create(
+                "llvm.intr.vp.load",
+                results=[v4h],
+                operands=[
+                    _gep(bg, fn.const(i64, 128 * nb)),
+                    fn.const(_svec(4, ty.i1), 1),
+                    fn.const(ty.i32, 8 * nb),
+                ],
+            ).result
+            outs = []
+            for c in range(nb):
+                raw = vector.ScalableExtractOp(v8, raws, 8 * c).result
+                wscale = scales
+                if c:
+                    wscale = llvm.CallIntrinsicOp(
+                        v4h,
+                        ir.StringAttr.get("llvm.riscv.vslidedown"),
+                        [
+                            llvm.UndefOp(v4h).result,
+                            scales,
+                            fn.const(i64, 8 * c),
+                            fn.const(i64, 8),
+                            fn.const(i64, 3),
+                        ],
+                        [],
+                        [],
+                    ).result
+                lo = arith.ShRSIOp(arith.ShLIOp(raw, four).result, four).result
+                hi = arith.ShRSIOp(raw, four).result
+                p = _vmadot_hp(ty, zero_h, a0, lo, wscale)
+                q = _vmadot_hp(ty, p, a1, hi, wscale)
+                # acc += f32(q) * f32(xs): one widening fma (vfwmacc, dynamic
+                # rounding, VLMAX, tail / mask agnostic)
+                outs.append(
+                    llvm.CallIntrinsicOp(
+                        v4f,
+                        ir.StringAttr.get("llvm.riscv.vfwmacc"),
+                        [
+                            loop.inner_iter_args[c],
+                            xs16,
+                            q,
+                            fn.const(i64, 7),
+                            vl,
+                            fn.const(i64, 3),
+                        ],
+                        [],
+                        [],
+                    ).result
+                )
+                if c % 2 == 1 and c + 1 < nb:
+                    # the next pair's scales after this pair's products
+                    # (v0 / v1 hold one pair's): this pair's last products
+                    # an operand of an empty barrier
+                    llvm.InlineAsmOp(
+                        None,
+                        [q],
+                        "",
+                        "^vr,~{memory}",
+                        has_side_effects=True,
+                    )
+            scf.YieldOp(outs)
+        for c in range(nb):
+            llvm.StoreOp(loop.results[c], acc_ptr(c), alignment=4)
+        func.ReturnOp([])
+
+
+def _moe_step_emulated(fn, ty, bp, gstride, ap, op, n, is_first):
+    """The body of _moe_step_fn in scalar arithmetic."""
+    i64 = ty.i64
+    c0, c1, c8 = fn.idx(0), fn.idx(1), fn.idx(8)
+    f0 = fn.const(ty.f32, 0.0)
+
+    def i64_of(v):
+        return arith.IndexCastOp(i64, v).result
+
+    def byte(base, at):
+        return llvm.LoadOp(ty.i8, _gep(base, at), alignment=1).result
+
+    def f16_at(base, at):
+        v = llvm.LoadOp(ty.f16, _gep(base, at), alignment=1).result
+        return arith.ExtFOp(ty.f32, v).result
+
+    def rnd16(v):
+        return arith.ExtFOp(ty.f32, arith.TruncFOp(ty.f16, v).result).result
+
+    four = fn.const(ty.i8, 4)
+    bl = scf.ForOp(c0, fn.idx(MOE_STEP_BLOCKS), c1)
+    with ir.InsertionPoint(bl.body):
+        blk = i64_of(bl.induction_variable)
+        rl = scf.ForOp(c0, c8, c1)
+        with ir.InsertionPoint(rl.body):
+            r = i64_of(rl.induction_variable)
+            cl = scf.ForOp(c0, c8, c1)
+            with ir.InsertionPoint(cl.body):
+                c = i64_of(cl.induction_variable)
+                lane = _addi(_muli(r, fn.const(i64, 8)), c)
+                out_p = _gep(
+                    op,
+                    _muli(
+                        _addi(_muli(blk, fn.const(i64, 64)), lane),
+                        fn.const(i64, 4),
+                    ),
+                )
+                start = arith.SelectOp(
+                    is_first,
+                    f0,
+                    llvm.LoadOp(ty.f32, out_p, alignment=4).result,
+                ).result
+                gl = scf.ForOp(c0, n, c1, [start])
+                with ir.InsertionPoint(gl.body):
+                    g = i64_of(gl.induction_variable)
+                    gb = _gep(bp, _muli(g, gstride))
+                    bg = _gep(gb, _muli(blk, fn.const(i64, 128)))
+                    ag = _gep(ap, _muli(g, fn.const(i64, MOE_AS)))
+                    ws = f16_at(
+                        gb,
+                        _addi(
+                            fn.const(i64, 128 * MOE_STEP_BLOCKS),
+                            _addi(
+                                _muli(blk, fn.const(i64, 16)),
+                                _muli(c, fn.const(i64, 2)),
+                            ),
+                        ),
+                    )
+                    jl = scf.ForOp(c0, fn.idx(16), c1, [f0, f0])
+                    with ir.InsertionPoint(jl.body):
+                        j = i64_of(jl.induction_variable)
+                        wb = byte(bg, _addi(_muli(c, fn.const(i64, 16)), j))
+                        wlo = arith.ShRSIOp(
+                            arith.ShLIOp(wb, four).result, four
+                        ).result
+                        whi = arith.ShRSIOp(wb, four).result
+                        arow = _addi(_muli(r, fn.const(i64, 16)), j)
+                        x0 = byte(ag, arow)
+                        x1 = byte(ag, _addi(arow, fn.const(i64, 128)))
+                        sums = []
+                        for x, w_, acc in (
+                            (x0, wlo, jl.inner_iter_args[0]),
+                            (x1, whi, jl.inner_iter_args[1]),
+                        ):
+                            prod = arith.MulIOp(
+                                arith.ExtSIOp(ty.i32, x).result,
+                                arith.ExtSIOp(ty.i32, w_).result,
+                            ).result
+                            sums.append(
+                                _addf(acc, arith.SIToFPOp(ty.f32, prod).result)
+                            )
+                        scf.YieldOp(sums)
+                    p = rnd16(_mulf(jl.results[0], ws))
+                    q = rnd16(_addf(p, rnd16(_mulf(jl.results[1], ws))))
+                    xs = f16_at(
+                        ag,
+                        _addi(
+                            fn.const(i64, 256), _muli(lane, fn.const(i64, 2))
+                        ),
+                    )
+                    scf.YieldOp([_fma(q, xs, gl.inner_iter_args[0])])
+                llvm.StoreOp(gl.results[0], out_p, alignment=4)
+                scf.YieldOp([])
+            scf.YieldOp([])
+        scf.YieldOp([])
+
+
+def _moe_ime(fn, ty, spec, bufs, wgu, wd, y):
+    """_moe_fn's experts on the matrix engine (pack_moe_ime weights, after
+    the routing and the int8 quantization of x in bufs). Work items of
+    MOE_TILE_BLOCKS column blocks, MOE_STEP_BLOCKS per step; per thread a
+    scratch of a step's sums. One row: the 8-row block of x (the other rows zero); the gate /
+    up items (slot, 64 h columns), h quantized into a block per slot, the
+    down items (128 output columns) summing the slots' products with their
+    weights. Several rows: the (row, slot) pairs grouped by expert in
+    blocks of 8 (_moe_groups); x gathered per block, then the gate / up
+    items (block, 64 h columns), h quantized per block, the down items
+    (block, 128 columns) into z per pair, and z's slots summed per row with
+    their weights."""
+    m, k, inter, kk = spec["m"], spec["k"], spec["inter"], _moe_slots(spec)
+    threads = spec["threads"]
+    # one row: its items on DECODE_BW_THREADS threads
+    item_threads = min(threads, DECODE_BW_THREADS) if m == 1 else threads
+    gk, gi = k // G, inter // G
+    assert inter % 64 == 0 and k % (8 * MOE_TILE_BLOCKS) == 0, spec
+    th8, th16 = inter // 64, k // (8 * MOE_TILE_BLOCKS)
+    gu_bytes = 2 * inter // 8 * gk * IME_BLOCK  # one expert's gate / up
+    dn_bytes = k // 8 * gi * IME_BLOCK  # one expert's down
+    nsb = MOE_STEP_BLOCKS
+    # a step tile (_ime_step_tiles): nsb blocks per group, all the groups
+    tile_gstride = nsb * IME_BLOCK
+    gu_tile, dn_tile = gk * tile_gstride, gi * tile_gstride
+    gu_gstride = dn_gstride = tile_gstride
+    idx, wts, xq, xs, _, _, _ = bufs
+    i64 = ty.i64
+    v8f, v16 = _vec(8, ty.f32), _vec(16, ty.i8)
+    f0 = fn.const(ty.f32, 0.0)
+
+    def c64(v):
+        return fn.const(i64, v)
+
+    def as_i64(v):
+        return arith.IndexCastOp(i64, v).result
+
+    def ptr_of(mem):
+        meta = memref.ExtractStridedMetadataOp(mem)
+        base = memref.ExtractAlignedPointerAsIndexOp(mem).result
+        return as_i64(_addi(base, meta.offset))
+
+    def step(b, ng, gstride, a, acc, pf=None):
+        func.CallOp(
+            [],
+            MOE_STEP_FN,
+            [
+                b,
+                c64(ng),
+                c64(gstride),
+                a,
+                acc,
+                c64(1),
+                c64(0) if pf is None else pf,
+                # one row: its sums only
+                c64(8 if m == 1 else -1),
+            ],
+        )
+
+    scratch = _alloc(_memref([threads * 64 * nsb], ty.f32))
+    scratch_p = ptr_of(scratch)
+
+    def items(n, body):
+        """body(item, scratch of the thread: a step's sums) for items
+        [0, n) in equal contiguous ranges over item_threads threads."""
+        pb, (slot,) = _parallel(fn, [fn.idx(item_threads)])
+        with ir.InsertionPoint(pb):
+            total = fn.idx(n) if isinstance(n, int) else n
+            nt = fn.idx(item_threads)
+            lo = _divui(_muli(slot, total), nt)
+            hi = _divui(_muli(_addi(slot, fn.idx(1)), total), nt)
+            sp = _addi(scratch_p, _muli(as_i64(slot), c64(256 * nsb)))
+            il = scf.ForOp(lo, hi, fn.idx(1))
+            with ir.InsertionPoint(il.body):
+                body(il.induction_variable, sp)
+                scf.YieldOp([])
+            scf.ReduceOp([], 0)
+
+    def sums(sp, blk, r):
+        """Row r of the sums of column block blk of the step in scratch sp."""
+        p = _addi(sp, c64(blk * 256 + r * 32))
+        return llvm.LoadOp(
+            v8f, llvm.IntToPtrOp(_llvm_ptr(), p).result, alignment=4
+        ).result
+
+    def store_row(dst, at, r, groups, q=None, s=None, row=None, xi_of=None):
+        """Write row r of the row block at byte `at` of dst (groups groups):
+        from int8 q / f32 s of `row`, or from xi_of(g) -> (int8 x 32,
+        scale), or zeros."""
+        gl = scf.ForOp(fn.idx(0), fn.idx(groups), fn.idx(1))
+        with ir.InsertionPoint(gl.body):
+            g = gl.induction_variable
+            base = _addi(at, _muli(g, fn.idx(MOE_AS)))
+            if xi_of is not None:
+                xi, scale = xi_of(g)
+                a0 = vector.ExtractStridedSliceOp(
+                    v16, xi, [0], [16], [1]
+                ).result
+                a1 = vector.ExtractStridedSliceOp(
+                    v16, xi, [16], [16], [1]
+                ).result
+            elif q is not None:
+                kc = _muli(g, fn.idx(G))
+                a0 = vector.LoadOp(v16, q, [row, kc]).result
+                a1 = vector.LoadOp(v16, q, [row, _addi(kc, fn.idx(16))]).result
+                scale = memref.LoadOp(s, [row, g]).result
+            else:
+                a0 = a1 = fn.const(v16, 0)
+                scale = f0
+            sh = _bcast(_vec(8, ty.f16), arith.TruncFOp(ty.f16, scale).result)
+            sv = vector.BitCastOp(v16, sh).result
+            for off, v in ((0, a0), (128, a1), (256, sv)):
+                vector.StoreOp(v, dst, [_addi(base, fn.idx(off + 16 * r))])
+            scf.YieldOp([])
+
+    def q8_of(src, row):
+        def xi_of(g):
+            v = _read(_vec(G, ty.f32), src, [row, _muli(g, fn.idx(G))], f0)
+            return _q8_group(fn, ty, v)
+
+        return xi_of
+
+    wgu_p, wd_p = ptr_of(wgu), ptr_of(wd)
+
+    def gate_up_block(
+        e, t, as_p, sp, rows, h, hrow0, halves=None, prefetch=False
+    ):
+        """The 64 h columns of tile t of expert e for the rows of the row
+        block at as_p: h[hrow0 + r, ...] for r in rows (a step's blocks:
+        gate / up of nsb / 2 groups of 8 h columns); only the step tiles
+        `halves` of the tile when given; with `prefetch`, each step
+        prefetches the next step tile (the weights' next bytes)."""
+        for half in range(MOE_TILE_BLOCKS // nsb) if halves is None else halves:
+            cb = _addi(_muli(t, c64(MOE_TILE_BLOCKS)), c64(nsb * half))
+            b = _addi(
+                _addi(wgu_p, _muli(e, c64(gu_bytes))),
+                _muli(arith.DivUIOp(cb, c64(nsb)).result, c64(gu_tile)),
+            )
+            pf = _addi(b, c64(gu_tile)) if prefetch else None
+            step(b, gk, gu_gstride, as_p, sp, pf)
+            for hb in range(nsb // 2):
+                col = _addi(
+                    _muli(arith.IndexCastOp(ty.index, t).result, fn.idx(64)),
+                    fn.idx(8 * (nsb // 2 * half + hb)),
+                )
+                for r in rows:
+                    hv = _silu_mul(
+                        fn, ty, sums(sp, 2 * hb, r), sums(sp, 2 * hb + 1, r), 8
+                    )
+                    vector.StoreOp(hv, h, [_addi(hrow0, fn.idx(r)), col])
+
+    as_x = None
+    if m == 1:
+        r0 = fn.idx(0)
+        as_x = _alloc(_memref([gk * MOE_AS], ty.i8))
+        store_row(as_x, fn.idx(0), 0, gk, q=xq, s=xs, row=r0)
+        for r in range(1, 8):
+            store_row(as_x, fn.idx(0), r, gk)
+        h = _alloc(_memref([kk, inter], ty.f32))
+        as_x_p = ptr_of(as_x)
+
+        def gu_item(it, sp):
+            j = _divui(it, fn.idx(th8))
+            t = as_i64(arith.RemUIOp(it, fn.idx(th8)).result)
+            e = as_i64(memref.LoadOp(idx, [r0, j]).result)
+            gate_up_block(e, t, as_x_p, sp, [0], h, j)
+
+        items(kk * th8, gu_item)
+        as_h = _alloc(_memref([kk * gi * MOE_AS], ty.i8))
+        qb, (j,) = _parallel(fn, [fn.idx(kk)])
+        with ir.InsertionPoint(qb):
+            at = _muli(j, fn.idx(gi * MOE_AS))
+            store_row(as_h, at, 0, gi, xi_of=q8_of(h, j))
+            for r in range(1, 8):
+                store_row(as_h, at, r, gi)
+            scf.ReduceOp([], 0)
+        as_h_p = ptr_of(as_h)
+
+        # down: (slot, tile) items, each reading one contiguous tile of its
+        # expert, into zd [slot, k]; then the slots summed with their
+        # weights (and the fused residual) per 128 columns
+        zd = _alloc(_memref([kk, k], ty.f32))
+
+        # `span` consecutive tiles per item: a longer contiguous read
+        span = max(d for d in (1, 2, 4) if th16 % d == 0)
+
+        def dn_item(it, sp):
+            j = _divui(it, fn.idx(th16 // span))
+            t0 = _muli(
+                arith.RemUIOp(it, fn.idx(th16 // span)).result, fn.idx(span)
+            )
+            e = as_i64(memref.LoadOp(idx, [r0, j]).result)
+            a = _addi(as_h_p, _muli(as_i64(j), c64(gi * MOE_AS)))
+            tl = scf.ForOp(t0, _addi(t0, fn.idx(span)), fn.idx(1))
+            with ir.InsertionPoint(tl.body):
+                dn_one_tile(tl.induction_variable, j, e, a, sp)
+                scf.YieldOp([])
+
+        def dn_one_tile(t, j, e, a, sp):
+            for half in range(MOE_TILE_BLOCKS // nsb):
+                cb = _addi(
+                    _muli(as_i64(t), c64(MOE_TILE_BLOCKS)), c64(nsb * half)
+                )
+                b = _addi(
+                    _addi(wd_p, _muli(e, c64(dn_bytes))),
+                    _muli(arith.DivUIOp(cb, c64(nsb)).result, c64(dn_tile)),
+                )
+                step(b, gi, dn_gstride, a, sp)
+                for c in range(nsb):
+                    col = _addi(
+                        _muli(t, fn.idx(8 * MOE_TILE_BLOCKS)),
+                        fn.idx(8 * (nsb * half + c)),
+                    )
+                    vector.StoreOp(sums(sp, c, 0), zd, [j, col])
+
+        items(kk * (th16 // span), dn_item)
+        vfn = _vec(NB, ty.f32)
+
+        def combine(it, sp):
+            col = _muli(it, fn.idx(NB))
+            acc = fn.const(vfn, 0.0)
+            for j in range(kk):
+                wj = _bcast(vfn, memref.LoadOp(wts, [r0, fn.idx(j)]).result)
+                acc = _fma(
+                    vector.LoadOp(vfn, zd, [fn.idx(j), col]).result, wj, acc
+                )
+            if spec.get("residual"):
+                acc = _addf(_read(vfn, fn.args[-1], [r0, col], f0), acc)
+            vector.StoreOp(acc, y, [r0, col])
+
+        items(k // NB, combine)
+        for buf in (zd, as_h, h, as_x, scratch):
+            memref.DeallocOp(buf)
+        return
+
+    # several rows
+    grp = _moe_groups(fn, ty, spec, idx, mb=8)
+    maxblk = _moe_max_blocks(spec, 8)
+    nblk = grp["nblk"]
+    as_x = _alloc(_memref([maxblk * gk * MOE_AS], ty.i8))
+    hbuf = _alloc(_memref([maxblk * 8, inter], ty.f32))
+    as_h = _alloc(_memref([maxblk * gi * MOE_AS], ty.i8))
+    as_x_p, as_h_p = ptr_of(as_x), ptr_of(as_h)
+
+    def block_rows(bi):
+        """(expert, first pair index in lst, pairs left from it)."""
+        e = memref.LoadOp(grp["be"], [bi]).result
+        local = _subi(bi, memref.LoadOp(grp["fb"], [e]).result)
+        base = _addi(
+            memref.LoadOp(grp["off"], [e]).result, _muli(local, fn.idx(8))
+        )
+        left = _subi(
+            memref.LoadOp(grp["cnt"], [e]).result, _muli(local, fn.idx(8))
+        )
+        return e, base, left
+
+    def if_row(left, r, then, otherwise=None):
+        ok = arith.CmpIOp(arith.CmpIPredicate.ugt, left, fn.idx(r)).result
+        br = scf.IfOp(ok, has_else=otherwise is not None)
+        with ir.InsertionPoint(br.then_block):
+            then()
+            scf.YieldOp([])
+        if otherwise is not None:
+            with ir.InsertionPoint(br.else_block):
+                otherwise()
+                scf.YieldOp([])
+
+    gb, (bi,) = _parallel(fn, [nblk])
+    with ir.InsertionPoint(gb):
+        _, base, left = block_rows(bi)
+        at = _muli(bi, fn.idx(gk * MOE_AS))
+        for r in range(8):
+
+            def present(r=r):
+                pair = memref.LoadOp(
+                    grp["lst"], [_addi(base, fn.idx(r))]
+                ).result
+                store_row(
+                    as_x, at, r, gk, q=xq, s=xs, row=_divui(pair, fn.idx(kk))
+                )
+
+            if_row(left, r, present, lambda r=r: store_row(as_x, at, r, gk))
+        scf.ReduceOp([], 0)
+
+    # superblocks: up to MOE_SUPER consecutive row blocks of one expert, the
+    # unit of a work item, whose steps run block after block on the same
+    # weight tile (read from memory once for all of them)
+    ne_p = _moe_packed_experts(spec)
+    sbf = _alloc(_memref([maxblk], ty.index))
+    sbc = _alloc(_memref([maxblk], ty.index))
+    sl = scf.ForOp(fn.idx(0), fn.idx(ne_p), fn.idx(1), [fn.idx(0)])
+    with ir.InsertionPoint(sl.body):
+        ex = sl.induction_variable
+        nbe = memref.LoadOp(grp["nb"], [ex]).result
+        fbe = memref.LoadOp(grp["fb"], [ex]).result
+        nsup = _divui(_addi(nbe, fn.idx(MOE_SUPER - 1)), fn.idx(MOE_SUPER))
+        jl = scf.ForOp(fn.idx(0), nsup, fn.idx(1))
+        with ir.InsertionPoint(jl.body):
+            j = jl.induction_variable
+            at = _addi(sl.inner_iter_args[0], j)
+            first = _muli(j, fn.idx(MOE_SUPER))
+            memref.StoreOp(_addi(fbe, first), sbf, [at])
+            memref.StoreOp(
+                arith.MinUIOp(fn.idx(MOE_SUPER), _subi(nbe, first)).result,
+                sbc,
+                [at],
+            )
+            scf.YieldOp([])
+        scf.YieldOp([_addi(sl.inner_iter_args[0], nsup)])
+    nsup_all = sl.results[0]
+
+    def super_items(tiles, body):
+        """body(tile, half, block, scratch) for every tile of every
+        superblock, the superblocks spread over the threads by their row
+        blocks (thread i: those whose first block is in [i nblk / threads,
+        (i + 1) nblk / threads)), each step tile `half` of a tile run on
+        the superblock's blocks in turn."""
+        pb, (slot,) = _parallel(fn, [fn.idx(threads)])
+        with ir.InsertionPoint(pb):
+            nt = fn.idx(threads)
+            lo = _divui(_muli(slot, nblk), nt)
+            hi = _divui(_muli(_addi(slot, fn.idx(1)), nblk), nt)
+            sp = _addi(scratch_p, _muli(as_i64(slot), c64(256 * nsb)))
+            sl2 = scf.ForOp(fn.idx(0), nsup_all, fn.idx(1))
+            with ir.InsertionPoint(sl2.body):
+                sb = sl2.induction_variable
+                f = memref.LoadOp(sbf, [sb]).result
+                mine = arith.AndIOp(
+                    arith.CmpIOp(arith.CmpIPredicate.uge, f, lo).result,
+                    arith.CmpIOp(arith.CmpIPredicate.ult, f, hi).result,
+                ).result
+                br = scf.IfOp(mine)
+                with ir.InsertionPoint(br.then_block):
+                    n = memref.LoadOp(sbc, [sb]).result
+                    tl = scf.ForOp(fn.idx(0), fn.idx(tiles), fn.idx(1))
+                    with ir.InsertionPoint(tl.body):
+                        for half in range(MOE_TILE_BLOCKS // nsb):
+                            bl = scf.ForOp(f, _addi(f, n), fn.idx(1))
+                            with ir.InsertionPoint(bl.body):
+                                body(
+                                    tl.induction_variable,
+                                    half,
+                                    bl.induction_variable,
+                                    sp,
+                                )
+                                scf.YieldOp([])
+                        scf.YieldOp([])
+                    scf.YieldOp([])
+                scf.YieldOp([])
+            scf.ReduceOp([], 0)
+
+    def gu_body(t, half, b_i, sp):
+        e, _, _ = block_rows(b_i)
+        a = _addi(as_x_p, _muli(as_i64(b_i), c64(gk * MOE_AS)))
+        gate_up_block(
+            as_i64(e),
+            as_i64(t),
+            a,
+            sp,
+            range(8),
+            hbuf,
+            _muli(b_i, fn.idx(8)),
+            halves=[half],
+            prefetch=True,
+        )
+
+    super_items(th8, gu_body)
+    qb, (rr,) = _parallel(fn, [_muli(nblk, fn.idx(8))])
+    with ir.InsertionPoint(qb):
+        b_i = _divui(rr, fn.idx(8))
+        r_i = arith.RemUIOp(rr, fn.idx(8)).result
+        # row r_i of block b_i: the static row offsets of store_row as a loop
+        at = _muli(b_i, fn.idx(gi * MOE_AS))
+        gl = scf.ForOp(fn.idx(0), fn.idx(gi), fn.idx(1))
+        with ir.InsertionPoint(gl.body):
+            g = gl.induction_variable
+            v = _read(_vec(G, ty.f32), hbuf, [rr, _muli(g, fn.idx(G))], f0)
+            xi, scale = _q8_group(fn, ty, v)
+            base = _addi(
+                _addi(at, _muli(g, fn.idx(MOE_AS))), _muli(r_i, fn.idx(16))
+            )
+            sh = _bcast(_vec(8, ty.f16), arith.TruncFOp(ty.f16, scale).result)
+            parts = (
+                vector.ExtractStridedSliceOp(v16, xi, [0], [16], [1]).result,
+                vector.ExtractStridedSliceOp(v16, xi, [16], [16], [1]).result,
+                vector.BitCastOp(v16, sh).result,
+            )
+            for off, pv in zip((0, 128, 256), parts):
+                vector.StoreOp(pv, as_h, [_addi(base, fn.idx(off))])
+            scf.YieldOp([])
+        scf.ReduceOp([], 0)
+    z = _alloc(_memref([m * kk, k], ty.f32))
+
+    def dn_block(t, half, b_i, sp):
+        """Step tile `half` of the down tile t for row block b_i, into z."""
+        e, base, left = block_rows(b_i)
+        a = _addi(as_h_p, _muli(as_i64(b_i), c64(gi * MOE_AS)))
+        cb = _addi(_muli(as_i64(t), c64(MOE_TILE_BLOCKS)), c64(nsb * half))
+        b = _addi(
+            _addi(wd_p, _muli(as_i64(e), c64(dn_bytes))),
+            _muli(arith.DivUIOp(cb, c64(nsb)).result, c64(dn_tile)),
+        )
+        step(b, gi, dn_gstride, a, sp, _addi(b, c64(dn_tile)))
+        for r in range(8):
+
+            def put(r=r):
+                pair = memref.LoadOp(
+                    grp["lst"], [_addi(base, fn.idx(r))]
+                ).result
+                for c in range(nsb):
+                    col = _addi(
+                        _muli(t, fn.idx(8 * MOE_TILE_BLOCKS)),
+                        fn.idx(8 * (nsb * half + c)),
+                    )
+                    vector.StoreOp(sums(sp, c, r), z, [pair, col])
+
+            if_row(left, r, put)
+
+    super_items(th16, dn_block)
+    vf = _vec(NB, ty.f32)
+    th = k // NB
+
+    def combine(it, sp):
+        r = _divui(it, fn.idx(th))
+        col = _muli(arith.RemUIOp(it, fn.idx(th)).result, fn.idx(NB))
+        acc = fn.const(vf, 0.0)
+        for j in range(kk):
+            p = _addi(_muli(r, fn.idx(kk)), fn.idx(j))
+            wj = _bcast(vf, memref.LoadOp(wts, [r, fn.idx(j)]).result)
+            acc = _fma(vector.LoadOp(vf, z, [p, col]).result, wj, acc)
+        vector.StoreOp(acc, y, [r, col])
+
+    items(m * th, combine)
+    # in the reverse order of the allocations (the arena gives them back)
+    for buf in [z, sbc, sbf, as_h, hbuf, as_x] + grp["bufs"][::-1] + [scratch]:
         memref.DeallocOp(buf)
 
 
@@ -5397,6 +6171,7 @@ def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
     ime_mm = any(
         s["kind"] in ("plain", "multi", "glu") and s.get("ime") for s in specs
     )
+    ime_moe = any(s["kind"] == "moe" and s.get("ime") for s in specs)
     with ir.InsertionPoint(module.body):
         if ime_mm:
             # runtime/spacemit/BuddySpacemitTcm.c
@@ -5410,6 +6185,13 @@ def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
                 _declare(ty, SPACEMIT_TCM_PAIR_FN, [ty.i64] * 3, [ty.i64])
         if part == "main" and any(s.get("prefill_logits") for s in specs):
             _prefill_logits_flag(ty)
+        if ime_moe:
+            if part == "ime":
+                _moe_step_fn(ty)
+            elif emulate_ime:
+                _moe_step_fn(ty, emulate=True)
+            else:
+                _declare(ty, MOE_STEP_FN, [ty.i64] * 8)
         if part == "ime":
             if ime_mm:
                 _ime_step_fn(ty)
