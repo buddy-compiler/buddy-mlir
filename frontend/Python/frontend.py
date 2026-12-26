@@ -462,6 +462,7 @@ class DynamoCompiler:
             "bernoulli.p": BernoulliOp,
             "topk.default": TopkOp,
             "moe_experts.default": MoEExpertsOp,
+            "moe_experts_shared.default": MoEExpertsOp,
             "gated_delta_rule.default": GatedDeltaRuleOp,
             "causal_conv1d.default": CausalConv1dOp,
             "group_rms_norm.default": GroupRMSNormOp,
