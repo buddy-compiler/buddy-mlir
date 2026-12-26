@@ -848,11 +848,9 @@ def derive_decode_pack(hf: dict, spec: dict) -> dict:
     compile_pipeline.py then compiles decode with
     -matmul-vectorization-decode-packed instead of the plain row-major kernel.
 
-    Decode needs its own file because the two phases want opposite layouts:
-    decode is a GEMV that reads each weight byte once (so the layout is what
-    limits it), prefill is compute-bound and its matmul kernel expects plain
-    row-major B. Handing prefill the packed bytes does not fail loudly; it just
-    reads them as row-major and produces fluent, wrong output.
+    Decode needs its own file because its GEMV layout is independent of
+    the Prefill layout. The default Prefill kernel reads row-major B.
+    A100 Prefill can opt into its own offline packing for selected weights.
 
     Packing is a permutation of each weight's bytes: same shape, same offsets,
     same element count. So this is not an extra weight blob -- it is the same
@@ -938,6 +936,11 @@ def derive_fp16_optimizations(spec: dict, variant: str) -> dict:
     vlen = spec.get("prefill_rvv_vlen_bits", 0)
     width = spec.get("prefill_rvv_vector_size", 0)
     silu = spec.get("prefill_optimize_silu", False)
+    offline_pack = spec.get("ime_prefill_offline_pack", False)
+    if type(offline_pack) is not bool:
+        raise ValueError("ime_prefill_offline_pack must be a boolean")
+    if offline_pack and (variant != "f16" or not prefill_shapes):
+        raise ValueError("ime_prefill_offline_pack requires A100 FP16 Prefill")
     if kernel not in ("generic", "gemv"):
         raise ValueError("ime_decode_kernel must be generic or gemv")
     if type(silu) is not bool:
@@ -994,6 +997,8 @@ def derive_fp16_optimizations(spec: dict, variant: str) -> dict:
         result["prefill"]["ime_widths"] = prefill_widths
     if tile_m == 16:
         result["prefill"]["ime_tile_m"] = tile_m
+    if offline_pack:
+        result["prefill"]["offline_pack"] = True
     return result
 
 
@@ -1101,9 +1106,14 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
             "tiered_kv_cache"
         )
     if decode_pack["enabled"]:
-        # Not a second blob: the same blob with a second file. weights[0]
-        # ("file") stays plain for prefill; decode is handed "decode_file".
+        # Decode receives its own version of the parameter buffer.
         weights[0]["decode_file"] = decode_pack["decode_file"]
+    if fp16_optimizations.get("prefill", {}).get("offline_pack"):
+        if prefill_chunk:
+            raise ValueError("ime_prefill_offline_pack requires full Prefill")
+        # The primary buffer is for Prefill. Decode needs a plain copy if it
+        # does not already have its own packed one.
+        weights[0].setdefault("decode_file", "arg0-decode-plain.data")
 
     if tiered_kv_cache["enabled"]:
         if variant != "f32":

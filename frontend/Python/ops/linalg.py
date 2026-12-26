@@ -1311,6 +1311,20 @@ def matmul_op(
         return
 
     input1_shape = ir.RankedTensorType(input1.type).shape
+    # Keep matmul's logical KxN operand. Only the selected A100 GEMM can
+    # consume the physical [N/32, K/8, 32, 8] parameter directly.
+    logical_shape = getattr(node, "_ime_prefill_packed_b", None)
+    if logical_shape is not None:
+        element_type = ir.RankedTensorType(input2.type).element_type
+        dest = tensor.EmptyOp(logical_shape, element_type)
+        input2 = linalg.unpack(
+            input2,
+            dest.result,
+            outer_dims_perm=[1, 0],
+            inner_dims_pos=[1, 0],
+            inner_tiles=[32, 8],
+        )
+        input2.owner.attributes["ime.prefill_packed_b"] = ir.UnitAttr.get()
     input2_shape = ir.RankedTensorType(input2.type).shape
     output_shape = [input1_shape[0], input2_shape[1]]
     dtype = node.tensor_meta["dtype"]
