@@ -30,6 +30,7 @@
 # ===----------------------------------------------------------------------===//
 
 import argparse
+import contextlib
 import importlib
 import importlib.util
 import json
@@ -137,6 +138,8 @@ def load_model(config: dict):
 
     if config.get("architecture") == "Qwen3MoeForCausalLM":
         model = load_qwen3_moe(model_path, activation)
+    elif config.get("architecture") == "Qwen4MoeForCausalLM":
+        model = load_qwen4_moe(model_path, activation)
     elif activation == "f16":
         model = AutoModelForCausalLM.from_pretrained(model_path).eval().half()
     elif activation == "bf16":
@@ -161,7 +164,9 @@ def load_model(config: dict):
 
     model.config.use_cache = False
     print(
-        f"[import] Model loaded: {model_path} ({activation})", file=sys.stderr
+        f"[import] Model loaded: {model_path} ({activation}, weights "
+        f"{str(next(model.parameters()).dtype).replace('torch.', '')})",
+        file=sys.stderr,
     )
     return model
 
@@ -211,6 +216,329 @@ def load_qwen3_moe(model_path: str, activation: str):
     model = model.to(dtype).eval()
     use_buddy_moe_experts(model)
     return model
+
+
+def load_qwen4_moe(model_path: str, activation: str):
+    """The text decoder of a Qwen4-MoE checkpoint (Qwen/Qwen4-35B-A3B) as a
+    Qwen4MoeForCausalLM, without its vision encoder and MTP layer, whose
+    experts are traced as one node each (buddy.compiler.moe). The decoder is
+    traced through qwen4_moe.Qwen4Step (compile_qwen4_graphs).
+
+    An f32 build of a bf16 checkpoint keeps the weights in bf16 (half the
+    memory: 113 GB instead of 225 GB for Qwen4-35B-A3B): the graphs are
+    traced as f32 (compile_qwen4_graphs) and every weight becomes f32 when
+    it is quantized or exported, exactly."""
+    from buddy.compiler.moe import use_buddy_moe_experts
+    from transformers import Qwen4MoeForCausalLM
+
+    dtype = {"f16": torch.float16, "bf16": torch.bfloat16}.get(
+        activation, torch.float32
+    )
+    if dtype == torch.float32 and _checkpoint_dtype(model_path) == "bfloat16":
+        dtype = torch.bfloat16
+    model = Qwen4MoeForCausalLM.from_pretrained(model_path, dtype=dtype)
+    model = model.eval()
+    use_buddy_moe_experts(model)
+    return model
+
+
+def _checkpoint_dtype(model_path: str):
+    """The dtype config.json gives the weights of a checkpoint (that of its
+    text model, if any), or None."""
+    path = os.path.join(model_path, "config.json")
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        hf = json.load(f)
+    text = hf.get("text_config", {})
+    return text.get("dtype", hf.get("dtype", hf.get("torch_dtype")))
+
+
+def release_qwen4_ngram(model):
+    """Frees the n-gram table of the PLE layer once it is exported
+    (export_qwen4_ngram): the graphs do not read it (the session looks its
+    rows up), and qwen4_moe.ngram_tables only needs its shape."""
+    layer = next(m for m in model.model.layers if m.ple is not None)
+    emb = layer.ple.ple_embedding.ngram_embedding
+    emb.weight = torch.nn.Parameter(
+        torch.empty(emb.weight.shape, dtype=emb.weight.dtype, device="meta"),
+        requires_grad=False,
+    )
+
+
+def compile_qwen4_graphs(model, config: dict):
+    """forward_prefill (prefill_chunk tokens) and forward_decode (one token)
+    of a Qwen4-MoE text decoder: qwen4_moe.Qwen4Step traced with the inputs
+    (input_ids, cache_position, ngram, n_valid, *state); both return
+    (logits, *state)."""
+    import qwen4_moe
+
+    max_token_len = config["shape"]["max_token_len"]
+    chunk = int(config["prefill_chunk"])
+    if not 0 < chunk <= max_token_len:
+        raise ValueError(
+            f"prefill_chunk ({chunk}) must be in 1 .. max_token_len "
+            f"({max_token_len})"
+        )
+    step = qwen4_moe.Qwen4Step(model, max_token_len).eval()
+    ngram_dim = model.config.ple_embed_dim
+    graphs, params = {}, None
+    # Traced on uninitialized f32 tensors in place of the weights: the
+    # graphs are those of an f32 model whatever the dtype of the weights
+    # (bf16 as in the checkpoint: load_qwen4_moe), and the trace takes no
+    # memory for them (it only reads them: pages never written are not
+    # allocated). The graphs' parameters are then the real tensors again.
+    with torch.no_grad(), _f32_placeholders(step) as real:
+        for name, tokens in (("forward_prefill", chunk), ("forward_decode", 1)):
+            compiler = DynamoCompiler(
+                primary_registry=tosa.ops_registry,
+                aot_autograd_decomposition=inductor_decomp,
+                func_name=name,
+            )
+            graphs[name] = compiler.importer(
+                step,
+                torch.zeros((1, tokens), dtype=torch.int64),
+                torch.arange(tokens, dtype=torch.int64),
+                torch.zeros((1, tokens, ngram_dim), dtype=torch.float32),
+                torch.tensor([tokens], dtype=torch.int64),
+                *step.initial_state(),
+            )
+            assert len(graphs[name]) == 1
+            graph = graphs[name][0]
+            graph._params_ref = [
+                _real_tensor(real, t) for t in graph._params_ref
+            ]
+            compiler.imported_params[graph] = graph._params_ref
+            graph._qwen4_input_roles = [
+                _qwen4_input_role(src)
+                for src in compiler.imported_input_sources[graph]
+            ]
+            if params is None:
+                params = compiler.imported_params[graph]
+    print(
+        f"[import] Qwen4 graphs imported (prefill chunk {chunk}): "
+        f"{len(params)} parameters",
+        file=sys.stderr,
+    )
+    return graphs["forward_prefill"], graphs["forward_decode"], params
+
+
+@contextlib.contextmanager
+def _f32_placeholders(module):
+    """The floating parameters and buffers of `module` as uninitialized f32
+    tensors inside the block; yields {id(placeholder): real tensor}. The
+    real tensors are back afterwards."""
+    real, memo, swapped = {}, {}, []
+    for mod in module.modules():
+        for kind in ("_parameters", "_buffers"):
+            table = getattr(mod, kind)
+            for key, t in table.items():
+                if t is None:
+                    continue
+                if not t.is_floating_point() or t.device.type == "meta":
+                    continue  # (meta: released, release_qwen4_ngram)
+                if id(t) not in memo:
+                    m = torch.empty(t.shape, dtype=torch.float32)
+                    if kind == "_parameters":
+                        m = torch.nn.Parameter(m, requires_grad=False)
+                    memo[id(t)] = m
+                    real[id(m)] = t
+                swapped.append((table, key, t))
+                table[key] = memo[id(t)]
+    try:
+        yield real
+    finally:
+        for table, key, t in swapped:
+            table[key] = t
+
+
+def _real_tensor(real: dict, t):
+    """The real tensor of a graph parameter traced on a placeholder."""
+    if t.is_floating_point() and id(t) not in real:
+        raise RuntimeError(
+            f"qwen4: a graph parameter {tuple(t.shape)} is not a parameter "
+            f"or buffer of the model"
+        )
+    return real[id(t)].detach() if id(t) in real else t
+
+
+def _qwen4_input_role(source: str):
+    """The argument of Qwen4Step a graph input is, from the name of its
+    Dynamo placeholder: l_input_ids_ -> "input_ids", l_state_7_ -> 7 (the
+    state's index)."""
+    m = re.fullmatch(r"l_state_(\d+)_", source)
+    if m:
+        return int(m.group(1))
+    m = re.fullmatch(r"l_(input_ids|cache_position|ngram|n_valid)_", source)
+    if m:
+        return m.group(1)
+    raise RuntimeError(f"qwen4: unexpected graph input {source}")
+
+
+def qwen4_abi(graph) -> dict:
+    """The arguments and results of a Qwen4 forward function as the
+    exported MLIR has them (after the parameters): "inputs" the roles of
+    the graph inputs (compile_qwen4_graphs), "results" the step's results
+    in the order of the function's results: -1 the logits, k >= 0 state k.
+    A function of one subgraph returns the graph's outputs in the order of
+    the operations that compute them, not in the step's order. Call after
+    apply_fusion."""
+    output = next(n for n in graph.body if isinstance(n, OutputOp))
+    outs = [str(a) for a in output.args]
+    if len(graph.op_groups) != 1:
+        raise RuntimeError("qwen4: expected one subgraph")
+    (ops,) = graph.op_groups.values()
+    order = []
+    for op in ops:
+        if op.name in outs and op.name not in order:
+            order.append(op.name)
+    if sorted(order) != sorted(outs):
+        raise RuntimeError("qwen4: graph outputs not computed in the graph")
+    return {
+        "inputs": graph._qwen4_input_roles,
+        "results": [outs.index(n) - 1 for n in order],
+    }
+
+
+def check_qwen4_abi(path: str, func_name: str, abi: dict, shapes: dict):
+    """Check the exported function's signature against `abi`: its
+    arguments after the two parameter buffers and its results have the
+    shapes of their roles (`shapes`: role -> shape)."""
+    with open(path) as f:
+        text = f.read()
+    m = re.search(rf"func\.func @{func_name}\((.*?)\) -> \((.*?)\)", text)
+    if not m:
+        raise RuntimeError(f"qwen4: no signature of {func_name} in {path}")
+
+    def dims(types):
+        return [
+            [int(d) for d in t.split("x")[:-1]]
+            for t in re.findall(r"memref<([0-9x]+[a-z0-9]+)>", types)
+        ]
+
+    args, results = dims(m.group(1))[2:], dims(m.group(2))
+    want_args = [list(shapes[r]) for r in abi["inputs"]]
+    want_results = [list(shapes[r]) for r in abi["results"]]
+    if args != want_args or results != want_results:
+        raise RuntimeError(
+            f"qwen4: {func_name} signature does not match its ABI:\n"
+            f"  args {args}\n  want {want_args}\n"
+            f"  results {results}\n  want {want_results}"
+        )
+
+
+def write_qwen4_abi(graph_prefill, graph_decode, model, config, output_dir):
+    """qwen4_abi.json: the arguments and results of forward_prefill and
+    forward_decode (qwen4_abi), checked against the exported MLIR, the
+    states and the n-gram hash, for the session (models/qwen4_moe)."""
+    import qwen4_moe
+
+    tc = model.config
+    max_token_len = config["shape"]["max_token_len"]
+    specs = qwen4_moe.state_specs(tc, max_token_len)
+    suffix = f"-{config['variant']}"
+    abi = {"states": [{"name": n, "shape": list(s)} for n, s in specs]}
+    for func_name, graph, tokens in (
+        ("forward_prefill", graph_prefill, config["prefill_chunk"]),
+        ("forward_decode", graph_decode, 1),
+    ):
+        fabi = qwen4_abi(graph)
+        shapes = {
+            "input_ids": [1, tokens],
+            "cache_position": [tokens],
+            "ngram": [1, tokens, tc.ple_embed_dim],
+            "n_valid": [1],
+            -1: [1, 1, tc.vocab_size],
+            **{k: s for k, (_, s) in enumerate(specs)},
+        }
+        check_qwen4_abi(
+            os.path.join(output_dir, f"{func_name}{suffix}.mlir"),
+            func_name,
+            fabi,
+            shapes,
+        )
+        abi[func_name] = fabi
+    path = os.path.join(output_dir, "qwen4_abi.json")
+    with open(path, "w") as f:
+        json.dump(abi, f, indent=1)
+    print("[import] Written: qwen4_abi.json", file=sys.stderr)
+
+
+def export_qwen4_ngram(model, config: dict, output_dir: str):
+    """The n-gram table file and its description (qwen4_ngram.json), unless
+    a table of the same size and description is there already."""
+    import qwen4_moe
+
+    file_name = config.get("qwen4", {}).get("ngram_file", "ngram-q8.data")
+    desc_path = os.path.join(output_dir, "qwen4_ngram.json")
+    data_path = os.path.join(output_dir, file_name)
+    tables = qwen4_moe.ngram_tables(model)
+    size = tables["rows"] * (tables["dim"] + 4)
+    if os.path.exists(desc_path) and os.path.exists(data_path):
+        with open(desc_path) as f:
+            old = json.load(f)
+        if old == {**tables, "file": file_name} and (
+            os.path.getsize(data_path) == size
+        ):
+            print("[import] Reusing the n-gram table.", file=sys.stderr)
+            return
+    desc = export_qwen4_ngram_table(model, output_dir, file_name)
+    with open(desc_path, "w") as f:
+        json.dump(desc, f, indent=1)
+    print("[import] Written: qwen4_ngram.json", file=sys.stderr)
+
+
+def write_qwen4_vocab(config: dict, output_dir: str) -> None:
+    """vocab.txt of the runtime tokenizer (Text::tokenizeQwen4) from the
+    model's tokenizer.json (Qwen4 ships it in tokenizer-compat/)."""
+    import qwen4_moe
+
+    path = resolve_model_path(config)
+    names = ("tokenizer-compat/tokenizer.json", "tokenizer.json")
+    if not os.path.isdir(path):
+        from huggingface_hub import snapshot_download
+
+        path = snapshot_download(path, allow_patterns=list(names))
+    found = [os.path.join(path, n) for n in names]
+    found = [f for f in found if os.path.isfile(f)]
+    if not found:
+        raise RuntimeError(f"qwen4: no tokenizer.json in {path}")
+    qwen4_moe.write_vocab(
+        found[0],
+        os.path.join(output_dir, "vocab.txt"),
+        config["shape"]["vocab_size"],
+    )
+    print("[import] Written: vocab.txt", file=sys.stderr)
+
+
+def export_qwen4_ngram_table(model, output_dir: str, file_name: str) -> dict:
+    """The hashed n-gram embedding table of the PLE layer, which the runtime
+    looks up (qwen4_moe.ngram_ids), as int8 rows with one f32 scale per row
+    (absmax / 127): [rows, dim] int8, then [rows] f32. Written in slices;
+    returns the table's description (qwen4_moe.ngram_tables)."""
+    import qwen4_moe
+
+    tables = qwen4_moe.ngram_tables(model)
+    layer = next(m for m in model.model.layers if m.ple is not None)
+    weight = layer.ple.ple_embedding.ngram_embedding.weight.detach()
+    rows, dim = weight.shape
+    path = os.path.join(output_dir, file_name)
+    scales = numpy.empty(rows, dtype=numpy.float32)
+    step = 1 << 20
+    with open(path, "wb") as f:
+        for lo in range(0, rows, step):
+            block = weight[lo : lo + step].float()
+            amax = block.abs().amax(dim=1).clamp_min(1e-30)
+            scale = amax / 127.0
+            qb = torch.round(block / scale[:, None]).clamp(-127, 127)
+            f.write(qb.to(torch.int8).numpy().tobytes())
+            scales[lo : lo + step] = scale.numpy()
+        f.write(scales.tobytes())
+    print(
+        f"[import] Written: {file_name} ({rows} x {dim} int8 n-gram rows)",
+        file=sys.stderr,
+    )
+    return {**tables, "file": file_name}
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1016,6 +1344,8 @@ def apply_k3_w4(graph_prefill, graph_decode, config: dict, output_dir: str):
             ime_weights,
             packed,
             moe_ime=bool(config.get("moe_ime")),
+            router_bf16=bool(config.get("router_bf16")),
+            merge_pairs=bool(config.get("merge_pairs")),
         ):
             specs[spec["name"]] = spec
 
@@ -1082,7 +1412,10 @@ def extract_k3_weights(graph, config: dict) -> dict[str, numpy.ndarray]:
 
     f32, i8 = [], []
     for node, ref in zip(graph.params, graph._params_ref):
-        data = ref.detach().contiguous().numpy().reshape(-1)
+        ref = ref.detach()
+        if ref.dtype == torch.bfloat16:
+            ref = ref.float()  # bf16 weights (load_qwen4_moe): exact
+        data = ref.contiguous().numpy().reshape(-1)
         if node.tensor_meta["dtype"] == TensorDType.Int8:
             i8.append(data.astype(numpy.int8, copy=False))
         else:
@@ -1463,6 +1796,11 @@ def weights_manifest_payload(config: dict, output_dir: str) -> dict:
     # (the comparison is exact) and their weights are still reused.
     if config.get("variant") == "w4g32":
         payload["w4g32_layout"] = w4g32_layout(config)
+    # Qwen4: the parameters of the traced step (qwen4_moe.QWEN4_STEP_VERSION)
+    if config.get("architecture") == "Qwen4MoeForCausalLM":
+        import qwen4_moe
+
+        payload["qwen4_step"] = qwen4_moe.QWEN4_STEP_VERSION
     return payload
 
 
@@ -1602,12 +1940,26 @@ def import_model(
         return
 
     # 2. Compile graphs
+    qwen4 = config.get("architecture") == "Qwen4MoeForCausalLM"
+    if qwen4:
+        # the n-gram table first, then freed: the rest of the import does
+        # not hold it (82 GB as f32, 41 GB as bf16 for Qwen4-35B-A3B)
+        with timed_import_step("export_ngram_table"):
+            export_qwen4_ngram(model, config, output_dir)
+        release_qwen4_ngram(model)
     with timed_import_step("compile_graphs"):
-        graphs_prefill, graphs_decode, original_params = (
-            compile_chunk_graphs(model, config)
-            if chunked_prefill
-            else compile_graphs(model, config)
-        )
+        if qwen4:
+            graphs_prefill, graphs_decode, original_params = (
+                compile_qwen4_graphs(model, config)
+            )
+        elif chunked_prefill:
+            graphs_prefill, graphs_decode, original_params = (
+                compile_chunk_graphs(model, config)
+            )
+        else:
+            graphs_prefill, graphs_decode, original_params = compile_graphs(
+                model, config
+            )
 
     # 3. Pre-fusion transforms
     with timed_import_step("pre_transforms"):
@@ -1695,8 +2047,15 @@ def import_model(
                 graphs_prefill[0], graphs_decode[0]
             )
             export_mlir(driver_prefill, driver_decode, config, output_dir)
+        if qwen4:
+            write_qwen4_abi(
+                graphs_prefill[0], graphs_decode[0], model, config, output_dir
+            )
     else:
         print("[import] Skipped whole-graph MLIR export.", file=sys.stderr)
+
+    if qwen4:
+        write_qwen4_vocab(config, output_dir)
 
     # 8. Export weights.
     if direct_weight_export:

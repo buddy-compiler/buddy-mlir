@@ -580,6 +580,10 @@ def build_stages(
             "-lower-linalg-to-vir=exp-only=true",
             "-lower-vir-to-vector=vector-width=32",
             "-approximate-vector-exp",
+            # -lower-linalg-to-vir views the broadcast inputs of an exp
+            # (memref.subview, stride 0), after the -expand-strided-metadata
+            # above; -finalize-memref-to-llvm does not lower them
+            "-expand-strided-metadata",
         ]
 
     opts.extend(lower_to_llvm(arena))
