@@ -1874,7 +1874,15 @@ def _exp(fn, ty, x, lanes):
     xd = arith.MinimumFOp(
         arith.MaximumFOp(x, fn.const(vf, -87.0)).result, fn.const(vf, 87.0)
     ).result
-    nf = math.RoundEvenOp(_mulf(xd, fn.const(vf, 1.4426950408889634))).result
+    # round to nearest even: (y + 1.5 2^23) - 1.5 2^23 in f32 arithmetic
+    # (|y| < 2^22): the result of math.roundeven in two additions, where
+    # LLVM expands math.roundeven for RVV into |y|, a compare, two masked
+    # conversions between the two writes of the rounding mode (fsrm), and a
+    # sign injection. The additions round in the current rounding mode:
+    # this needs the default, round to nearest even (frm = RNE), which
+    # nothing in the generated code or the runtime changes.
+    magic = fn.const(vf, 12582912.0)
+    nf = _subf(_addf(_mulf(xd, fn.const(vf, 1.4426950408889634)), magic), magic)
     r = _fma(nf, fn.const(vf, -0.6931471805599453), xd)
     coeffs = [1.0 / 720, 1.0 / 120, 1.0 / 24, 1.0 / 6, 0.5, 1.0, 1.0]
     p = fn.const(vf, coeffs[0])
@@ -2336,8 +2344,8 @@ def _matmul_fn(ty, spec):
                 scf.YieldOp([])
         else:
             run_rows(a, ys, rows)
-        memref.DeallocOp(xq)
         memref.DeallocOp(xs)
+        memref.DeallocOp(xq)
         if spec.get("prefill_logits"):
             scf.YieldOp([])
     with ir.InsertionPoint(fn.entry):
@@ -2559,7 +2567,9 @@ def _moe_fn(ty, spec):
             _moe_decode(fn, ty, spec, items, quantize, expert, wgu, wd, bufs, y)
         else:
             _moe_prefill(fn, ty, spec, items, quantize, wgu, wd, bufs, y)
-        for buf in bufs + [xn]:
+        # in the reverse order of the allocations: the arena gives the
+        # memory back (runtime/arena/BuddyArena.c)
+        for buf in reversed([xn] + bufs):
             if buf is not None:
                 memref.DeallocOp(buf)
         func.ReturnOp([y])
@@ -2733,9 +2743,9 @@ def _moe_route(fn, ty, spec, x, wr, idx, wts):
         if shared:
             sg = _addf(sg, memref.LoadOp(psg, [fn.idx(i)]).result)
     select(r0, logits, sg)
-    memref.DeallocOp(part)
     if shared:
         memref.DeallocOp(psg)
+    memref.DeallocOp(part)
 
 
 def _moe_decode(fn, ty, spec, items, quantize, expert, wgu, wd, bufs, y):
@@ -2948,7 +2958,7 @@ def _moe_prefill(fn, ty, spec, items, quantize, wgu, wd, bufs, y):
         vector.StoreOp(acc, y, [r, col])
 
     items(m * th, combine)
-    for buf in grp["bufs"] + [z]:
+    for buf in reversed(grp["bufs"] + [z]):
         memref.DeallocOp(buf)
 
 
@@ -3723,11 +3733,12 @@ def _attn_fn(ty, spec, q_norm=True, rope_rows=1):
     q_norm = qk_norm and q_norm
     with ir.InsertionPoint(fn.entry):
         a["o"] = _alloc(outs[0])
+        a["lse"] = _alloc(outs[1])
         if q_norm:
             # q normalized per head (Qwen3 q_norm), which the attention
-            # reads instead of the projection's output
+            # reads instead of the projection's output (after the outputs,
+            # which stay: the arena takes back only the last buffer)
             a["qbuf"] = _alloc(_memref([m, h * d], ty.f32))
-        a["lse"] = _alloc(outs[1])
         a["start"] = arith.IndexCastOp(
             ty.index, memref.LoadOp(a["pos"], [fn.idx(0)]).result
         ).result
@@ -3823,8 +3834,10 @@ def _head_rmsnorm(fn, ty, spec, nw, lo, hi):
 
 
 def _attn_epilogue(fn, a, outs):
-    memref.DeallocOp(a["cs"])
+    # the scratch buffers in the reverse order of their allocations (the
+    # arena gives them back)
     memref.DeallocOp(a["sn"])
+    memref.DeallocOp(a["cs"])
     if "qbuf" in a:
         memref.DeallocOp(a["qbuf"])
     kco = memref.CastOp(outs[2], a["kc"]).result
@@ -4355,8 +4368,8 @@ def _attn_prefill_fn(ty, spec):
             # lse (not used by the model, written for completeness)
             lse = _addf(math.LogOp(lsum).result, mx)
             vector.StoreOp(lse, a["lse"], [c0, hh, i0])
-            memref.DeallocOp(qt)
             memref.DeallocOp(sp)
+            memref.DeallocOp(qt)
             scf.ReduceOp([], 0)
         _attn_epilogue(fn, a, outs)
 
@@ -5309,11 +5322,11 @@ def _attn_prefill_ime_fn(ty, spec):
                     vector.ScatterOp(
                         None, o_flat, [at], o_idx, o_mask, _mulf(ov, inv)
                     )
-            memref.DeallocOp(s)
             memref.DeallocOp(pb)
+            memref.DeallocOp(s)
             scf.ReduceOp([], 0)
-        memref.DeallocOp(kpk)
         memref.DeallocOp(vpk)
+        memref.DeallocOp(kpk)
         _attn_epilogue(fn, a, outs)
 
 
@@ -5494,8 +5507,8 @@ def _gdr_fn(ty, spec):
                 )
             finish(last, p2.results[0])
             scf.ReduceOp([], 0)
-        memref.DeallocOp(qs)
         memref.DeallocOp(ks)
+        memref.DeallocOp(qs)
         func.ReturnOp([o, memref.CastOp(sres, st).result])
 
 
@@ -5720,6 +5733,9 @@ def _hcmix_fn(ty, spec):
         mixed = _alloc(outs[0])
         if inj:
             winj = fn.args[2]
+            # the output before the scratch, which the arena can then take
+            # back
+            injv = _alloc(outs[1])
             part = _alloc(_memref([m, slices, groups], ty.f32))
         body, (it,) = _parallel(fn, [fn.idx(m * slices)])
         with ir.InsertionPoint(body):
@@ -5762,7 +5778,6 @@ def _hcmix_fn(ty, spec):
             scf.ReduceOp([], 0)
         results = [mixed]
         if inj:
-            injv = _alloc(outs[1])
             rl = scf.ForOp(fn.idx(0), fn.idx(m), fn.idx(1))
             with ir.InsertionPoint(rl.body):
                 r = rl.induction_variable
