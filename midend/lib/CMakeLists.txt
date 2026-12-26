@@ -36,6 +36,7 @@ set(LinkedLibs
   LowerGemminiPass
   LowerLinalgToBOSCAMEPass
   LowerLinalgToAMEPass
+  LowerLinalgToBDLAMEPass
   LowerLinalgToGemminiPass
   LowerLinalgToIMEPass
   LinalgToXSAIAMEPass
