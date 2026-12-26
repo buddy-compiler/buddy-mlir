@@ -25,13 +25,20 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/Pass/Pass.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/RISCVXAME.h"
 
 using namespace mlir;
 using namespace ::buddy::ame;
 
 namespace {
+
+static bool isAMEFloat(Type type);
+static bool isNarrowFloat(Type type);
+static uint64_t floatDescriptor(Type type);
+static bool isSupportedFloatScalar(Operation &scalar);
 
 /// Only this tuple has the same wrapping arithmetic as arith.muli/addi without
 /// an additional floating-point, widening, packing or saturation contract.
@@ -96,25 +103,96 @@ static bool isSupportedMatmul(linalg::GenericOp op) {
          body.getTerminator()->getOperand(0) == add.getResult();
 }
 
+// Recognize the default contraction maps and a multiply/add region, allowing
+// only the exact input promotions specified by the scalar region.
+static bool isFloatingMatmul(linalg::LinalgOp op) {
+  if (op->getNumResults() || op.getNumDpsInputs() != 2 ||
+      op.getNumDpsInits() != 1 || !op.hasPureBufferSemantics() ||
+      op.getIteratorTypesArray() !=
+          SmallVector<utils::IteratorType>{utils::IteratorType::parallel,
+                                           utils::IteratorType::parallel,
+                                           utils::IteratorType::reduction})
+    return false;
+  auto m = getAffineDimExpr(0, op.getContext());
+  auto n = getAffineDimExpr(1, op.getContext());
+  auto k = getAffineDimExpr(2, op.getContext());
+  SmallVector<AffineMap> maps = {AffineMap::get(3, 0, {m, k}, op.getContext()),
+                                 AffineMap::get(3, 0, {k, n}, op.getContext()),
+                                 AffineMap::get(3, 0, {m, n}, op.getContext())};
+  if (op.getIndexingMapsArray() != maps)
+    return false;
+  for (Type type : op->getOperandTypes()) {
+    auto memref = dyn_cast<MemRefType>(type);
+    if (!memref || memref.getRank() != 2 ||
+        !isAMEFloat(memref.getElementType()))
+      return false;
+    Attribute space = memref.getMemorySpace();
+    auto integerSpace = dyn_cast_if_present<IntegerAttr>(space);
+    if (space && (!integerSpace || !integerSpace.getValue().isZero()))
+      return false;
+  }
+  Block &body = *op.getBlock();
+  Type outputType = body.getArgument(2).getType();
+  // Each input must have the accumulator type, or be widened exactly once
+  // from FP16/BF16 to FP32. Exclude hidden narrowing.
+  Value inputs[] = {body.getArgument(0), body.getArgument(1)};
+  arith::MulFOp mul;
+  arith::AddFOp add;
+  for (Operation &scalar : body.without_terminator()) {
+    if (!isSupportedFloatScalar(scalar))
+      return false;
+    if (auto ext = dyn_cast<arith::ExtFOp>(scalar)) {
+      if (mul || add)
+        return false;
+      if (ext.getIn() == inputs[0] && isNarrowFloat(inputs[0].getType()))
+        inputs[0] = ext.getResult();
+      else if (ext.getIn() == inputs[1] && isNarrowFloat(inputs[1].getType()))
+        inputs[1] = ext.getResult();
+      else
+        return false;
+    } else if (auto product = dyn_cast<arith::MulFOp>(scalar)) {
+      if (mul || add)
+        return false;
+      mul = product;
+    } else if (auto sum = dyn_cast<arith::AddFOp>(scalar)) {
+      if (!mul || add)
+        return false;
+      add = sum;
+    } else {
+      return false;
+    }
+  }
+  auto matches = [](Operation *operation, Value lhs, Value rhs) {
+    return (operation->getOperand(0) == lhs &&
+            operation->getOperand(1) == rhs) ||
+           (operation->getOperand(0) == rhs && operation->getOperand(1) == lhs);
+  };
+  return mul && add && inputs[0].getType() == outputType &&
+         inputs[1].getType() == outputType &&
+         matches(mul, inputs[0], inputs[1]) &&
+         matches(add, mul.getResult(), body.getArgument(2)) &&
+         body.getTerminator()->getOperand(0) == add.getResult();
+}
+
 /// Stage through contiguous tiles instead of deriving raw addresses from input
 /// memrefs. Scalar load/store honor their offsets and arbitrary strided
 /// layouts, and padding prevents all matrix memory operations from touching a
 /// tail.
 class MatmulEmitter {
 public:
-  MatmulEmitter(IRRewriter &rewriter, linalg::MatmulOp op, unsigned side)
-      : b(rewriter), loc(op.getLoc()), a(op.getInputs()[0]),
-        rhs(op.getInputs()[1]), c(op.getOutputs()[0]), side(side) {}
-
-  MatmulEmitter(IRRewriter &rewriter, linalg::GenericOp op, unsigned side)
-      : b(rewriter), loc(op.getLoc()), a(op.getInputs()[0]),
-        rhs(op.getInputs()[1]), c(op.getOutputs()[0]), side(side) {}
+  MatmulEmitter(IRRewriter &rewriter, linalg::LinalgOp op, unsigned side)
+      : b(rewriter), loc(op.getLoc()), a(op->getOperand(0)),
+        rhs(op->getOperand(1)), c(op->getOperand(2)), side(side),
+        body(*op.getBlock()), element(getElementTypeOrSelf(c)) {}
 
   void emit() {
     c0 = arith::ConstantIndexOp::create(b, loc, 0);
     c1 = arith::ConstantIndexOp::create(b, loc, 1);
     tileSide = arith::ConstantIndexOp::create(b, loc, side);
-    zero = arith::ConstantIntOp::create(b, loc, 0, 32);
+    zero = isAMEFloat(element)
+               ? Value(arith::ConstantOp::create(b, loc,
+                                                 b.getFloatAttr(element, 0.0)))
+               : Value(arith::ConstantIntOp::create(b, loc, 0, 32));
     m = memref::DimOp::create(b, loc, a, 0);
     n = memref::DimOp::create(b, loc, rhs, 1);
     k = memref::DimOp::create(b, loc, a, 1);
@@ -137,6 +215,8 @@ private:
   Location loc;
   Value a, rhs, c;
   unsigned side;
+  Block &body;
+  Type element;
   Value c0, c1, tileSide, zero, m, n, k;
 
   void loop(Value bound, Value step, function_ref<void(Value)> body) {
@@ -158,37 +238,68 @@ private:
     return arith::AndIOp::create(b, loc, r, s);
   }
 
+  unsigned squares() { return isNarrowFloat(element) ? 2 : 1; }
+
+  // Lay out two adjacent output-column squares for packed narrow matrices.
+  Value slotOffset(unsigned slot) {
+    return arith::ConstantIndexOp::create(b, loc, slot * side);
+  }
+
+  // Load one in-bounds element and promote exactly to the accumulation type.
+  Value loadOrZero(Value source, Value row, Value col, Value valid,
+                   Value padding) {
+    Type type = padding.getType();
+    auto select = scf::IfOp::create(b, loc, TypeRange{type}, valid, true);
+    b.setInsertionPointToStart(select.thenBlock());
+    Value value = memref::LoadOp::create(b, loc, source, ValueRange{row, col});
+    if (value.getType() != type)
+      value = arith::ExtFOp::create(b, loc, type, value,
+                                    arith::FastMathFlagsAttr{});
+    scf::YieldOp::create(b, loc, value);
+    b.setInsertionPointToStart(select.elseBlock());
+    scf::YieldOp::create(b, loc, padding);
+    b.setInsertionPointAfter(select);
+    return select.getResult(0);
+  }
+
   void pack(Value source, Value tile, Value rowBase, Value colBase, Value rows,
-            Value cols) {
-    loop(tileSide, c1, [&](Value i) {
-      loop(tileSide, c1, [&](Value j) {
-        Value row = add(rowBase, i), col = add(colBase, j);
-        auto select = scf::IfOp::create(b, loc, TypeRange{b.getI32Type()},
-                                        inBounds(row, col, rows, cols), true);
-        b.setInsertionPointToStart(select.thenBlock());
-        Value value =
-            memref::LoadOp::create(b, loc, source, ValueRange{row, col});
-        scf::YieldOp::create(b, loc, value);
-        b.setInsertionPointToStart(select.elseBlock());
-        scf::YieldOp::create(b, loc, zero);
-        b.setInsertionPointAfter(select);
-        memref::StoreOp::create(b, loc, select.getResult(0), tile,
-                                ValueRange{i, j});
+            Value cols, bool packRows = false) {
+    Type type = getElementTypeOrSelf(tile);
+    Value padding = type == element ? zero
+                                    : Value(arith::ConstantOp::create(
+                                          b, loc, b.getFloatAttr(type, 0.0)));
+    unsigned pack = isNarrowFloat(type) ? 2 : 1;
+    for (unsigned slot = 0; slot < pack; ++slot) {
+      Value offset = slotOffset(slot);
+      loop(tileSide, c1, [&](Value i) {
+        loop(tileSide, c1, [&](Value j) {
+          Value row = add(add(rowBase, i), packRows ? offset : c0);
+          Value col = add(add(colBase, j), packRows ? c0 : offset);
+          Value value = loadOrZero(source, row, col,
+                                   inBounds(row, col, rows, cols), padding);
+          memref::StoreOp::create(b, loc, value, tile,
+                                  ValueRange{add(i, offset), j});
+        });
       });
-    });
+    }
   }
 
   void unpack(Value tile, Value rowBase, Value colBase) {
-    loop(tileSide, c1, [&](Value i) {
-      loop(tileSide, c1, [&](Value j) {
-        Value row = add(rowBase, i), col = add(colBase, j);
-        auto store = scf::IfOp::create(b, loc, inBounds(row, col, m, n), false);
-        b.setInsertionPointToStart(store.thenBlock());
-        Value value = memref::LoadOp::create(b, loc, tile, ValueRange{i, j});
-        memref::StoreOp::create(b, loc, value, c, ValueRange{row, col});
-        b.setInsertionPointAfter(store);
+    for (unsigned slot = 0; slot < squares(); ++slot) {
+      Value offset = slotOffset(slot);
+      loop(tileSide, c1, [&](Value i) {
+        loop(tileSide, c1, [&](Value j) {
+          Value row = add(rowBase, i), col = add(add(colBase, offset), j);
+          auto store =
+              scf::IfOp::create(b, loc, inBounds(row, col, m, n), false);
+          b.setInsertionPointToStart(store.thenBlock());
+          Value value = memref::LoadOp::create(b, loc, tile,
+                                               ValueRange{add(i, offset), j});
+          memref::StoreOp::create(b, loc, value, c, ValueRange{row, col});
+          b.setInsertionPointAfter(store);
+        });
       });
-    });
+    }
   }
 
   Value pointer(Value tile) {
@@ -207,47 +318,162 @@ private:
     return MsettypOp::create(b, loc, type, seed, descriptor);
   }
 
+  bool allowsContraction() {
+    // The fused instruction rounds once per multiply-add. The source region
+    // must explicitly permit contraction at both rounding points.
+    for (Operation &scalar : body.without_terminator()) {
+      if (auto mul = dyn_cast<arith::MulFOp>(scalar)) {
+        if (!arith::bitEnumContainsAll(mul.getFastmath(),
+                                       arith::FastMathFlags::contract) ||
+            mul.getRoundingmode())
+          return false;
+      }
+      if (auto add = dyn_cast<arith::AddFOp>(scalar)) {
+        if (!arith::bitEnumContainsAll(add.getFastmath(),
+                                       arith::FastMathFlags::contract) ||
+            add.getRoundingmode())
+          return false;
+      }
+    }
+    return true;
+  }
+
+  // A strict floating-point contraction is a sequence of outer products.
+  // Replicate the A column and B row across the output squares. Separate
+  // matrix multiply and add instructions preserve both rounding points and
+  // the original reduction order.
+  Value outerProduct(Value row, Value col, Value kk, Value aTile, Value bTile,
+                     Value aPtr, Value bPtr, Type matrix, Value descriptor,
+                     Value initial) {
+    for (unsigned slot = 0; slot < squares(); ++slot) {
+      Value offset = slotOffset(slot);
+      loop(tileSide, c1, [&](Value i) {
+        loop(tileSide, c1, [&](Value j) {
+          Value r = add(row, i), c = add(add(col, offset), j);
+          Value validRow =
+              arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult, r, m);
+          Value validCol =
+              arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult, c, n);
+          Value left = loadOrZero(a, r, kk, validRow, zero);
+          Value right = loadOrZero(rhs, kk, c, validCol, zero);
+          memref::StoreOp::create(b, loc, left, aTile,
+                                  ValueRange{add(i, offset), j});
+          memref::StoreOp::create(b, loc, right, bTile,
+                                  ValueRange{add(i, offset), j});
+        });
+      });
+    }
+    Value lhs =
+        MlsRmOp::create(b, loc, matrix, configure(matrix, descriptor), aPtr);
+    Value right =
+        MlsRmOp::create(b, loc, matrix, configure(matrix, descriptor), bPtr);
+    Value product = MmulEwOp::create(b, loc, matrix,
+                                     configure(matrix, descriptor), lhs, right);
+    return MaddEwOp::create(b, loc, matrix, configure(matrix, descriptor),
+                            initial, product);
+  }
+
   void emitAME() {
     // Bound stack usage even when the original matmul is nested in a loop.
     Value savedStack = LLVM::StackSaveOp::create(
         b, loc, LLVM::LLVMPointerType::get(b.getContext()));
-    auto tileType = MemRefType::get({side, side}, b.getI32Type());
+    auto tileType = MemRefType::get({squares() * side, side}, element);
     Value aTile = memref::AllocaOp::create(b, loc, tileType);
     Value bTile = memref::AllocaOp::create(b, loc, tileType);
     Value cTile = memref::AllocaOp::create(b, loc, tileType);
     Value aPtr = pointer(aTile), bPtr = pointer(bTile), cPtr = pointer(cTile);
     auto matrix = LLVM::LLVMTargetExtType::get(
-        b.getContext(), "riscv.ztt.matrix", {b.getI32Type()}, {side, side});
+        b.getContext(), "riscv.ztt.matrix", {element}, {side, side});
     auto accumulator = LLVM::LLVMTargetExtType::get(
-        b.getContext(), "riscv.ztt.acc", {b.getI32Type()}, {side, side});
+        b.getContext(), "riscv.ztt.acc", {element}, {side, side});
     // ZTT v0.6 signed, non-saturating i32 descriptor. Modular arithmetic is
     // bit-identical to i32 arith.muli/addi, including negative values/overflow.
-    Value descriptor = arith::ConstantIntOp::create(b, loc, 0x40000020, 64);
+    bool floating = isAMEFloat(element);
+    Type lhsElement = getElementTypeOrSelf(a);
+    Type rhsElement = getElementTypeOrSelf(rhs);
+    // Every finite FP16 product is exactly representable in FP32 (including
+    // products of subnormals). Fusing the multiply and add in this case
+    // preserves the scalar rounding points. BF16 has a wider exponent range
+    // and can underflow or overflow FP32 before addition.
+    bool exactProduct =
+        element.isF32() && lhsElement.isF16() && rhsElement.isF16();
+    bool fused =
+        !floating || (element.isF32() && (exactProduct || allowsContraction()));
+    bool packedK = fused && element.isF32() && lhsElement == rhsElement &&
+                   isNarrowFloat(lhsElement);
+    Value descriptor = arith::ConstantIntOp::create(
+        b, loc, floating ? floatDescriptor(element) : 0x40000020, 64);
+    Type inputMatrix = matrix;
+    Value inputDescriptor = descriptor;
+    Value fusedATile = aTile, fusedBTile = bTile;
+    Value fusedAPtr = aPtr, fusedBPtr = bPtr;
+    Value kStep = tileSide;
+    if (packedK) {
+      auto packedType = MemRefType::get({2 * side, side}, lhsElement);
+      fusedATile = memref::AllocaOp::create(b, loc, packedType);
+      fusedBTile = memref::AllocaOp::create(b, loc, packedType);
+      fusedAPtr = pointer(fusedATile);
+      fusedBPtr = pointer(fusedBTile);
+      inputMatrix = LLVM::LLVMTargetExtType::get(
+          b.getContext(), "riscv.ztt.matrix", {lhsElement}, {side, side});
+      inputDescriptor =
+          arith::ConstantIntOp::create(b, loc, floatDescriptor(lhsElement), 64);
+      kStep = slotOffset(2);
+    }
+    // A padded floating-point reduction can change a negative zero into a
+    // positive zero. Only complete K tiles enter the fused floating path.
+    Value fullK = k;
+    if (floating) {
+      fullK = c0;
+      if (fused) {
+        Value remainder = arith::RemUIOp::create(b, loc, k, kStep);
+        fullK = arith::SubIOp::create(b, loc, k, remainder);
+      }
+    }
+    Value colStep = slotOffset(squares());
     loop(m, tileSide, [&](Value row) {
-      loop(n, tileSide, [&](Value col) {
+      loop(n, colStep, [&](Value col) {
         pack(c, cTile, row, col, m, n);
         Value cConfig = configure(matrix, descriptor);
         Value initialC = MlsRmOp::create(b, loc, matrix, cConfig, cPtr);
-        Value accConfig = configure(accumulator, descriptor, true);
-        Value initial =
-            MmovAMOp::create(b, loc, accumulator, accConfig, initialC);
-        auto reduction =
-            scf::ForOp::create(b, loc, c0, k, tileSide, ValueRange{initial});
-        b.setInsertionPointToStart(reduction.getBody());
-        Value kk = reduction.getInductionVar();
-        pack(a, aTile, row, kk, m, k);
-        pack(rhs, bTile, kk, col, k, n);
-        Value aConfig = configure(matrix, descriptor);
-        Value bConfig = configure(matrix, descriptor);
-        Value lhs = MlsRmOp::create(b, loc, matrix, aConfig, aPtr);
-        Value right = MlsRmOp::create(b, loc, matrix, bConfig, bPtr);
-        Value result = Mmulacc2dOp::create(
-            b, loc, accumulator, reduction.getRegionIterArgs()[0], lhs, right);
-        scf::YieldOp::create(b, loc, result);
-        b.setInsertionPointAfter(reduction);
-        Value outputConfig = configure(matrix, descriptor);
-        Value output = MmovMAOp::create(b, loc, matrix, outputConfig,
-                                        reduction.getResult(0));
+        Value output = initialC;
+        if (fused) {
+          Value accConfig = configure(accumulator, descriptor, true);
+          Value initial =
+              MmovAMOp::create(b, loc, accumulator, accConfig, initialC);
+          auto reduction =
+              scf::ForOp::create(b, loc, c0, fullK, kStep, ValueRange{initial});
+          b.setInsertionPointToStart(reduction.getBody());
+          Value kk = reduction.getInductionVar();
+          // A's packed squares advance along columns (K); B's advance along
+          // rows (K). The instruction accumulates both into one FP32 square.
+          pack(a, fusedATile, row, kk, m, k);
+          pack(rhs, fusedBTile, kk, col, k, n, packedK);
+          Value aConfig = configure(inputMatrix, inputDescriptor);
+          Value bConfig = configure(inputMatrix, inputDescriptor);
+          Value lhs = MlsRmOp::create(b, loc, inputMatrix, aConfig, fusedAPtr);
+          Value right =
+              MlsRmOp::create(b, loc, inputMatrix, bConfig, fusedBPtr);
+          Value result =
+              Mmulacc2dOp::create(b, loc, accumulator,
+                                  reduction.getRegionIterArgs()[0], lhs, right);
+          scf::YieldOp::create(b, loc, result);
+          b.setInsertionPointAfter(reduction);
+          output =
+              MmovMAOp::create(b, loc, matrix, configure(matrix, descriptor),
+                               reduction.getResult(0));
+        }
+        if (floating) {
+          auto reduction =
+              scf::ForOp::create(b, loc, fullK, k, c1, ValueRange{output});
+          b.setInsertionPointToStart(reduction.getBody());
+          Value result = outerProduct(
+              row, col, reduction.getInductionVar(), aTile, bTile, aPtr, bPtr,
+              matrix, descriptor, reduction.getRegionIterArgs()[0]);
+          scf::YieldOp::create(b, loc, result);
+          b.setInsertionPointAfter(reduction);
+          output = reduction.getResult(0);
+        }
         MssRmOp::create(b, loc, output, cPtr);
         unpack(cTile, row, col);
       });
@@ -266,9 +492,14 @@ private:
         Value kk = reduction.getInductionVar();
         Value lhs = memref::LoadOp::create(b, loc, a, ValueRange{i, kk});
         Value right = memref::LoadOp::create(b, loc, rhs, ValueRange{kk, j});
-        Value product = arith::MulIOp::create(b, loc, lhs, right);
-        Value sum = add(reduction.getRegionIterArgs()[0], product);
-        scf::YieldOp::create(b, loc, sum);
+        IRMapping values;
+        values.map(body.getArgument(0), lhs);
+        values.map(body.getArgument(1), right);
+        values.map(body.getArgument(2), reduction.getRegionIterArgs()[0]);
+        for (Operation &scalar : body.without_terminator())
+          b.clone(scalar, values);
+        scf::YieldOp::create(
+            b, loc, values.lookup(body.getTerminator()->getOperand(0)));
         b.setInsertionPointAfter(reduction);
         memref::StoreOp::create(b, loc, reduction.getResult(0), c,
                                 ValueRange{i, j});
@@ -277,10 +508,43 @@ private:
   }
 };
 
-/// A generic is a computation region, not an opcode. Match the iteration
-/// space, every indexing map, and every scalar operation before changing it.
-/// Projected permutations cover copies, transposes and broadcasts as well as
-/// arithmetic regions, without assuming contiguous input/output storage.
+static bool isAMEFloat(Type type) {
+  return type.isF32() || type.isF16() || type.isBF16();
+}
+
+static bool isNarrowFloat(Type type) { return type.isF16() || type.isBF16(); }
+
+// ZTT descriptors select IEEE infinity/subnormal support and RNE rounding.
+static uint64_t floatDescriptor(Type type) {
+  unsigned exponentBits = type.isF16() ? 5 : 8;
+  return (uint64_t(exponentBits) << 26) | (1 << 21) | (1 << 20) | (1 << 8) |
+         type.getIntOrFloatBitWidth();
+}
+
+static bool isSupportedFloatScalar(Operation &scalar) {
+  if (scalar.getNumResults() != 1 ||
+      !isAMEFloat(scalar.getResult(0).getType()) ||
+      !llvm::all_of(scalar.getOperandTypes(), isAMEFloat))
+    return false;
+  if (auto rounding = dyn_cast<arith::ArithRoundingModeInterface>(&scalar)) {
+    auto mode = rounding.getRoundingModeAttr();
+    if (mode && mode.getValue() != arith::RoundingMode::to_nearest_even)
+      return false;
+  }
+  if (isa<arith::ConstantOp, arith::AddFOp, arith::SubFOp, arith::MulFOp,
+          arith::MinimumFOp, arith::MaximumFOp>(scalar))
+    return true;
+  if (auto ext = dyn_cast<arith::ExtFOp>(scalar))
+    return isNarrowFloat(ext.getIn().getType()) && ext.getType().isF32();
+  if (auto trunc = dyn_cast<arith::TruncFOp>(scalar))
+    return trunc.getIn().getType().isF32() && isNarrowFloat(trunc.getType());
+  return false;
+}
+
+/// A generic is a computation region. Match the iteration space, every
+/// indexing map, and every scalar operation before changing it. Projected
+/// permutations cover copies, transposes and broadcasts as well as arithmetic
+/// regions, without assuming contiguous input/output storage.
 static bool isPointwise(linalg::GenericOp op) {
   if (op.getNumResults() || op.getOutputs().size() != 1 ||
       op.getNumLoops() < 1 || op.getNumLoops() > 2 ||
@@ -292,12 +556,16 @@ static bool isPointwise(linalg::GenericOp op) {
   auto maps = op.getIndexingMapsArray();
   if (!maps.back().isPermutation())
     return false;
+  bool floating = isAMEFloat(getElementTypeOrSelf(op.getOutputs().front()));
+  auto supportedType = [floating](Type type) {
+    return floating ? isAMEFloat(type) : type.isSignlessInteger(32);
+  };
   for (auto [type, map] : llvm::zip(op->getOperandTypes(), maps)) {
     // Linalg also permits scalar ins operands, whose indexing maps are empty.
-    if (type.isSignlessInteger(32) && map.getNumResults() == 0)
+    if (supportedType(type) && map.getNumResults() == 0)
       continue;
     auto memref = dyn_cast<MemRefType>(type);
-    if (!memref || !memref.getElementType().isSignlessInteger(32) ||
+    if (!memref || !supportedType(memref.getElementType()) ||
         !map.isProjectedPermutation())
       return false;
     Attribute space = memref.getMemorySpace();
@@ -307,6 +575,11 @@ static bool isPointwise(linalg::GenericOp op) {
   }
   Block &body = op.getRegion().front();
   for (Operation &scalar : body.without_terminator()) {
+    if (floating) {
+      if (!isSupportedFloatScalar(scalar))
+        return false;
+      continue;
+    }
     if (isa<arith::ConstantIntOp, arith::ConstantOp>(scalar)) {
       if (!scalar.getResult(0).getType().isSignlessInteger(32))
         return false;
@@ -322,8 +595,7 @@ static bool isPointwise(linalg::GenericOp op) {
                       [](Type type) { return type.isSignlessInteger(32); }))
       return false;
   }
-  return llvm::all_of(body.getTerminator()->getOperandTypes(),
-                      [](Type type) { return type.isSignlessInteger(32); });
+  return llvm::all_of(body.getTerminator()->getOperandTypes(), supportedType);
 }
 
 class PointwiseEmitter {
@@ -342,15 +614,10 @@ public:
     c0 = arith::ConstantIndexOp::create(b, loc, 0);
     c1 = arith::ConstantIndexOp::create(b, loc, 1);
     tileSide = arith::ConstantIndexOp::create(b, loc, side);
-    zero = arith::ConstantIntOp::create(b, loc, 0, 32);
     rows = memref::DimOp::create(b, loc, output, 0);
     cols = op.getNumLoops() == 2
                ? Value(memref::DimOp::create(b, loc, output, 1))
                : c1;
-    matrix = LLVM::LLVMTargetExtType::get(b.getContext(), "riscv.ztt.matrix",
-                                          {b.getI32Type()}, {side, side});
-    signedType = arith::ConstantIntOp::create(b, loc, 0x40000020, 64);
-    unsignedType = arith::ConstantIntOp::create(b, loc, 0x20, 64);
     Value zero64 = arith::ConstantIntOp::create(b, loc, 0, 64);
     Value one64 = arith::ConstantIntOp::create(b, loc, 1, 64);
     Value owner = AmeAcquireOp::create(b, loc, b.getI64Type(), zero64);
@@ -359,7 +626,10 @@ public:
         arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ne, bit, zero64);
     auto dispatch = scf::IfOp::create(b, loc, owned, true);
     b.setInsertionPointToStart(dispatch.thenBlock());
-    emitAME();
+    if (isAMEFloat(getElementTypeOrSelf(output)))
+      emitFloatingAME();
+    else
+      emitAME();
     b.setInsertionPointToStart(dispatch.elseBlock());
     emitScalar();
     b.setInsertionPointAfter(dispatch);
@@ -374,6 +644,16 @@ private:
   Value signedType, unsignedType;
   Type matrix;
   SmallVector<AffineMap> maps;
+  // A logical FP tile contains two squares whenever a 16-bit value is used.
+  // Narrow values occupy one packed M register; FP32 values occupy one M
+  // register per square. Keep the squares explicit to preserve cast rounding.
+  using FloatMatrices = SmallVector<Value, 2>;
+  struct FloatTile {
+    Value storage;
+    Value pointer;
+  };
+  llvm::DenseMap<Type, FloatTile> floatTiles;
+  unsigned floatSquares = 1;
 
   void loop(Value bound, Value step, function_ref<void(Value)> body) {
     auto loop = scf::ForOp::create(b, loc, c0, bound, step);
@@ -502,7 +782,216 @@ private:
                       : result;
   }
 
+  Type floatMatrix(Type element) {
+    return LLVM::LLVMTargetExtType::get(b.getContext(), "riscv.ztt.matrix",
+                                        {element}, {side, side});
+  }
+
+  Value floatSeed(Type element) {
+    Type type = floatMatrix(element);
+    Value descriptor =
+        arith::ConstantIntOp::create(b, loc, floatDescriptor(element), 64);
+    return MsettypOp::create(b, loc, type, LLVM::UndefOp::create(b, loc, type),
+                             descriptor);
+  }
+
+  unsigned packFactor(Type element) { return isNarrowFloat(element) ? 2 : 1; }
+
+  Value squareOffset(unsigned square) {
+    return arith::ConstantIndexOp::create(b, loc, square * side);
+  }
+
+  // Lay out packed squares consecutively in memory. For a rank-one generic,
+  // advance the row coordinate instead, since only column zero is useful.
+  std::pair<Value, Value> floatCoordinates(Value rowBase, Value colBase,
+                                           Value i, Value j, unsigned square) {
+    Value row = add(rowBase, i), col = add(colBase, j);
+    if (square) {
+      if (op.getNumLoops() == 1)
+        row = add(row, squareOffset(square));
+      else
+        col = add(col, squareOffset(square));
+    }
+    return {row, col};
+  }
+
+  void allocateFloatTile(Type element) {
+    if (floatTiles.contains(element))
+      return;
+    unsigned pack = packFactor(element);
+    Value storage = memref::AllocaOp::create(
+        b, loc, MemRefType::get({pack * side, side}, element));
+    Value address =
+        memref::ExtractAlignedPointerAsIndexOp::create(b, loc, storage);
+    Value integer = arith::IndexCastOp::create(b, loc, b.getI64Type(), address);
+    Value pointer = LLVM::IntToPtrOp::create(
+        b, loc, LLVM::LLVMPointerType::get(b.getContext()), integer);
+    floatTiles.insert({element, {storage, pointer}});
+    floatSquares = std::max(floatSquares, pack);
+  }
+
+  FloatMatrices loadFloating(Value source, AffineMap map, Value rowBase,
+                             Value colBase) {
+    Type element = getElementTypeOrSelf(source);
+    FloatTile tile = floatTiles.lookup(element);
+    unsigned pack = packFactor(element);
+    Value padding =
+        arith::ConstantOp::create(b, loc, b.getFloatAttr(element, 0.0));
+    FloatMatrices matrices;
+    for (unsigned base = 0; base < floatSquares; base += pack) {
+      for (unsigned slot = 0; slot < pack; ++slot) {
+        loop(tileSide, c1, [&](Value i) {
+          loop(tileSide, c1, [&](Value j) {
+            auto [row, col] =
+                floatCoordinates(rowBase, colBase, i, j, base + slot);
+            auto select = scf::IfOp::create(b, loc, TypeRange{element},
+                                            inBounds(row, col), true);
+            b.setInsertionPointToStart(select.thenBlock());
+            Value value = source;
+            if (isa<MemRefType>(source.getType()))
+              value = memref::LoadOp::create(b, loc, source,
+                                             indices(map, row, col));
+            scf::YieldOp::create(b, loc, value);
+            b.setInsertionPointToStart(select.elseBlock());
+            scf::YieldOp::create(b, loc, padding);
+            b.setInsertionPointAfter(select);
+            memref::StoreOp::create(b, loc, select.getResult(0), tile.storage,
+                                    ValueRange{add(i, squareOffset(slot)), j});
+          });
+        });
+      }
+      matrices.push_back(MlsRmOp::create(b, loc, floatMatrix(element),
+                                         floatSeed(element), tile.pointer));
+    }
+    return matrices;
+  }
+
+  FloatMatrices floatingArithmetic(Operation &scalar, ArrayRef<Value> lhs,
+                                   ArrayRef<Value> rhs) {
+    Type element = scalar.getResult(0).getType();
+    Type type = floatMatrix(element);
+    FloatMatrices result;
+    if (isa<arith::ExtFOp>(scalar)) {
+      // Each half of the packed source becomes a separate FP32 square.
+      for (unsigned slot = 0; slot < 2; ++slot) {
+        Value index = arith::ConstantIntOp::create(b, loc, slot, 64);
+        result.push_back(MunpackEwXOp::create(b, loc, type, floatSeed(element),
+                                              index, lhs.front()));
+      }
+      return result;
+    }
+    if (isa<arith::TruncFOp>(scalar)) {
+      // Packing updates one slot and preserves the other. Round only here,
+      // after performing the original FP32 computation.
+      Value packed = floatSeed(element);
+      for (unsigned slot = 0; slot < 2; ++slot) {
+        Value index = arith::ConstantIntOp::create(b, loc, slot, 64);
+        packed = MpackEwXOp::create(b, loc, type, packed, index, lhs[slot]);
+      }
+      return {packed};
+    }
+    for (auto [left, right] : llvm::zip(lhs, rhs)) {
+      Value dest = floatSeed(element);
+      if (isa<arith::AddFOp>(scalar))
+        result.push_back(MaddEwOp::create(b, loc, type, dest, left, right));
+      else if (isa<arith::SubFOp>(scalar))
+        result.push_back(MsubEwOp::create(b, loc, type, dest, right, left));
+      else if (isa<arith::MulFOp>(scalar))
+        result.push_back(MmulEwOp::create(b, loc, type, dest, left, right));
+      else if (isa<arith::MinimumFOp>(scalar))
+        result.push_back(MminEwOp::create(b, loc, type, dest, left, right));
+      else
+        result.push_back(MmaxEwOp::create(b, loc, type, dest, left, right));
+    }
+    return result;
+  }
+
+  void storeFloating(FloatMatrices matrices, Value rowBase, Value colBase) {
+    Type element = getElementTypeOrSelf(output);
+    FloatTile tile = floatTiles.lookup(element);
+    unsigned pack = packFactor(element);
+    for (auto [base, matrix] : llvm::enumerate(matrices)) {
+      MssRmOp::create(b, loc, matrix, tile.pointer);
+      for (unsigned slot = 0; slot < pack; ++slot) {
+        loop(tileSide, c1, [&](Value i) {
+          loop(tileSide, c1, [&](Value j) {
+            auto [row, col] =
+                floatCoordinates(rowBase, colBase, i, j, base * pack + slot);
+            auto store = scf::IfOp::create(b, loc, inBounds(row, col), false);
+            b.setInsertionPointToStart(store.thenBlock());
+            Value value = memref::LoadOp::create(
+                b, loc, tile.storage,
+                ValueRange{add(i, squareOffset(slot)), j});
+            memref::StoreOp::create(b, loc, value, output,
+                                    indices(maps.back(), row, col));
+            b.setInsertionPointAfter(store);
+          });
+        });
+      }
+    }
+  }
+
+  void emitFloatingAME() {
+    Value saved = LLVM::StackSaveOp::create(
+        b, loc, LLVM::LLVMPointerType::get(b.getContext()));
+    Block &body = op.getRegion().front();
+    for (BlockArgument arg : body.getArguments())
+      if (!arg.use_empty())
+        allocateFloatTile(arg.getType());
+    for (Operation &scalar : body) {
+      for (Type type : scalar.getOperandTypes())
+        allocateFloatTile(type);
+      for (Type type : scalar.getResultTypes())
+        allocateFloatTile(type);
+    }
+    allocateFloatTile(getElementTypeOrSelf(output));
+    Value wideStep = squareOffset(floatSquares);
+    bool rankOne = op.getNumLoops() == 1;
+    loop(rows, rankOne ? wideStep : tileSide, [&](Value rowBase) {
+      loop(cols, rankOne ? tileSide : wideStep, [&](Value colBase) {
+        llvm::DenseMap<Value, FloatMatrices> values;
+        for (auto [index, arg] : llvm::enumerate(body.getArguments()))
+          if (!arg.use_empty())
+            values.try_emplace(arg,
+                               loadFloating(op->getOperand(index), maps[index],
+                                            rowBase, colBase));
+        auto get = [&](Value value) -> FloatMatrices {
+          auto it = values.find(value);
+          if (it != values.end())
+            return it->second;
+          // Stage captured scalars with their original floating-point bits.
+          FloatMatrices loaded = loadFloating(value, {}, rowBase, colBase);
+          values.try_emplace(value, loaded);
+          return loaded;
+        };
+        for (Operation &scalar : body.without_terminator()) {
+          FloatMatrices result;
+          if (isa<arith::ConstantOp>(scalar)) {
+            Operation *constant = b.clone(scalar);
+            result = loadFloating(constant->getResult(0), {}, rowBase, colBase);
+          } else {
+            auto lhs = get(scalar.getOperand(0));
+            FloatMatrices rhs;
+            if (scalar.getNumOperands() == 2)
+              rhs = get(scalar.getOperand(1));
+            result = floatingArithmetic(scalar, lhs, rhs);
+          }
+          values.try_emplace(scalar.getResult(0), result);
+        }
+        storeFloating(get(body.getTerminator()->getOperand(0)), rowBase,
+                      colBase);
+      });
+    });
+    LLVM::StackRestoreOp::create(b, loc, saved);
+    AmeReleaseOp::create(b, loc);
+  }
+
   void emitAME() {
+    zero = arith::ConstantIntOp::create(b, loc, 0, 32);
+    matrix = LLVM::LLVMTargetExtType::get(b.getContext(), "riscv.ztt.matrix",
+                                          {b.getI32Type()}, {side, side});
+    signedType = arith::ConstantIntOp::create(b, loc, 0x40000020, 64);
+    unsignedType = arith::ConstantIntOp::create(b, loc, 0x20, 64);
     Value saved = LLVM::StackSaveOp::create(
         b, loc, LLVM::LLVMPointerType::get(b.getContext()));
     Value tile = memref::AllocaOp::create(
@@ -569,11 +1058,11 @@ private:
         for (auto [index, arg] : llvm::enumerate(body.getArguments()))
           if (!arg.use_empty()) {
             Value source = op->getOperand(index);
-            values.map(arg, source.getType().isSignlessInteger(32)
-                                ? source
-                                : Value(memref::LoadOp::create(
-                                      b, loc, source,
-                                      indices(maps[index], row, col))));
+            values.map(
+                arg, isa<MemRefType>(source.getType())
+                         ? Value(memref::LoadOp::create(
+                               b, loc, source, indices(maps[index], row, col)))
+                         : source);
           }
         for (Operation &scalar : body.without_terminator())
           b.clone(scalar, values);
@@ -582,6 +1071,218 @@ private:
         memref::StoreOp::create(b, loc, result, output,
                                 indices(maps.back(), row, col));
       });
+    });
+  }
+};
+
+/// Match a single FP32 rank-2 reduction into a rank-1 buffer. Sum reductions
+/// are tiled and regrouped, so they require explicit reassociation and signed
+/// zero relaxation. IEEE minimum/maximum retain NaNs and order signed zeros.
+static bool isFloatingReduction(linalg::GenericOp op) {
+  if (!op.hasPureBufferSemantics() || op.getNumResults() ||
+      op.getNumLoops() != 2 || op.getInputs().size() != 1 ||
+      op.getOutputs().size() != 1)
+    return false;
+  auto iterators = op.getIteratorTypesArray();
+  unsigned parallel =
+      iterators.front() == utils::IteratorType::parallel ? 0 : 1;
+  if (iterators[parallel] != utils::IteratorType::parallel ||
+      iterators[1 - parallel] != utils::IteratorType::reduction)
+    return false;
+  for (auto [index, operand] : llvm::enumerate(op->getOperands())) {
+    auto type = dyn_cast<MemRefType>(operand.getType());
+    if (!type || type.getRank() != (index == 0 ? 2 : 1) ||
+        !type.getElementType().isF32())
+      return false;
+    Attribute space = type.getMemorySpace();
+    auto integerSpace = dyn_cast_if_present<IntegerAttr>(space);
+    if (space && (!integerSpace || !integerSpace.getValue().isZero()))
+      return false;
+  }
+  auto maps = op.getIndexingMapsArray();
+  if (!maps.front().isPermutation() || maps.back().getNumResults() != 1 ||
+      maps.back().getResult(0) != getAffineDimExpr(parallel, op.getContext()))
+    return false;
+  Block &body = op.getRegion().front();
+  if (body.getOperations().size() != 2)
+    return false;
+  Operation &combiner = body.front();
+  if (auto add = dyn_cast<arith::AddFOp>(combiner)) {
+    using Flags = arith::FastMathFlags;
+    if (!arith::bitEnumContainsAll(add.getFastmath(),
+                                   Flags::reassoc | Flags::nsz) ||
+        add.getRoundingmode().value_or(arith::RoundingMode::to_nearest_even) !=
+            arith::RoundingMode::to_nearest_even)
+      return false;
+  } else if (!isa<arith::MinimumFOp, arith::MaximumFOp>(combiner)) {
+    return false;
+  }
+  Value x = body.getArgument(0), acc = body.getArgument(1);
+  return ((combiner.getOperand(0) == x && combiner.getOperand(1) == acc) ||
+          (combiner.getOperand(0) == acc && combiner.getOperand(1) == x)) &&
+         body.getTerminator()->getOperand(0) == combiner.getResult(0);
+}
+
+class FloatingReductionEmitter {
+public:
+  FloatingReductionEmitter(IRRewriter &rewriter, linalg::GenericOp op,
+                           unsigned side)
+      : b(rewriter), loc(op.getLoc()), side(side),
+        input(op.getInputs().front()), output(op.getOutputs().front()),
+        body(op.getRegion().front()) {
+    auto maps = op.getIndexingMapsArray();
+    // The instruction suffix describes the axis in physical matrix order,
+    // rather than the order of the Linalg iteration dimensions.
+    reduceColumns = maps.front().getResult(0) == maps.back().getResult(0);
+  }
+
+  void emit() {
+    c0 = arith::ConstantIndexOp::create(b, loc, 0);
+    c1 = arith::ConstantIndexOp::create(b, loc, 1);
+    tileSide = arith::ConstantIndexOp::create(b, loc, side);
+    extent = memref::DimOp::create(b, loc, output, 0);
+    reductionExtent =
+        memref::DimOp::create(b, loc, input, reduceColumns ? 1 : 0);
+    Value zero64 = arith::ConstantIntOp::create(b, loc, 0, 64);
+    Value one64 = arith::ConstantIntOp::create(b, loc, 1, 64);
+    Value owner = AmeAcquireOp::create(b, loc, b.getI64Type(), zero64);
+    Value bit = arith::AndIOp::create(b, loc, owner, one64);
+    Value owned =
+        arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ne, bit, zero64);
+    auto dispatch = scf::IfOp::create(b, loc, owned, true);
+    b.setInsertionPointToStart(dispatch.thenBlock());
+    emitAME();
+    b.setInsertionPointToStart(dispatch.elseBlock());
+    emitScalar();
+    b.setInsertionPointAfter(dispatch);
+  }
+
+private:
+  IRRewriter &b;
+  Location loc;
+  unsigned side;
+  Value input, output;
+  Block &body;
+  bool reduceColumns;
+  Value c0, c1, tileSide, extent, reductionExtent, descriptor;
+  Type matrix;
+
+  void loop(Value bound, Value step, function_ref<void(Value)> callback) {
+    auto op = scf::ForOp::create(b, loc, c0, bound, step);
+    b.setInsertionPointToStart(op.getBody());
+    callback(op.getInductionVar());
+    b.setInsertionPointAfter(op);
+  }
+
+  Value add(Value lhs, Value rhs) {
+    return arith::AddIOp::create(b, loc, lhs, rhs);
+  }
+
+  Value inBounds(Value index, Value bound) {
+    return arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult, index,
+                                 bound);
+  }
+
+  Value loadInput(Value parallelIndex, Value reductionIndex) {
+    return memref::LoadOp::create(
+        b, loc, input,
+        reduceColumns ? ValueRange{parallelIndex, reductionIndex}
+                      : ValueRange{reductionIndex, parallelIndex});
+  }
+
+  void accumulate(Value index, Value partial) {
+    Value initial = memref::LoadOp::create(b, loc, output, ValueRange{index});
+    IRMapping values;
+    values.map(body.getArgument(0), partial);
+    values.map(body.getArgument(1), initial);
+    Value result = b.clone(body.front(), values)->getResult(0);
+    memref::StoreOp::create(b, loc, result, output, ValueRange{index});
+  }
+
+  Value seed() {
+    return MsettypOp::create(b, loc, matrix,
+                             LLVM::UndefOp::create(b, loc, matrix), descriptor);
+  }
+
+  Value reduce(Value source) {
+    Value dest = seed();
+    if (isa<arith::MinimumFOp>(body.front()))
+      return reduceColumns
+                 ? Value(MreduceminRowOp::create(b, loc, matrix, dest, source))
+                 : Value(MreduceminColOp::create(b, loc, matrix, dest, source));
+    if (isa<arith::MaximumFOp>(body.front()))
+      return reduceColumns
+                 ? Value(MreducemaxRowOp::create(b, loc, matrix, dest, source))
+                 : Value(MreducemaxColOp::create(b, loc, matrix, dest, source));
+    return reduceColumns
+               ? Value(MreduceaddRowOp::create(b, loc, matrix, dest, source))
+               : Value(MreduceaddColOp::create(b, loc, matrix, dest, source));
+  }
+
+  void emitAME() {
+    FloatType f32 = b.getF32Type();
+    auto ptrType = LLVM::LLVMPointerType::get(b.getContext());
+    Value saved = LLVM::StackSaveOp::create(b, loc, ptrType);
+    Value tile =
+        memref::AllocaOp::create(b, loc, MemRefType::get({side, side}, f32));
+    Value address =
+        memref::ExtractAlignedPointerAsIndexOp::create(b, loc, tile);
+    Value integer = arith::IndexCastOp::create(b, loc, b.getI64Type(), address);
+    Value ptr = LLVM::IntToPtrOp::create(b, loc, ptrType, integer);
+    matrix = LLVM::LLVMTargetExtType::get(b.getContext(), "riscv.ztt.matrix",
+                                          {f32}, {side, side});
+    // IEEE binary32, round-to-nearest-even, infinities and subnormals enabled.
+    descriptor = arith::ConstantIntOp::create(b, loc, floatDescriptor(f32), 64);
+    APFloat padding(0.0f);
+    if (isa<arith::MinimumFOp>(body.front()))
+      padding = APFloat::getInf(APFloat::IEEEsingle());
+    else if (isa<arith::MaximumFOp>(body.front()))
+      padding = APFloat::getInf(APFloat::IEEEsingle(), true);
+    Value identity = arith::ConstantFloatOp::create(b, loc, f32, padding);
+    loop(extent, tileSide, [&](Value base) {
+      loop(reductionExtent, tileSide, [&](Value kBase) {
+        loop(tileSide, c1, [&](Value i) {
+          loop(tileSide, c1, [&](Value j) {
+            Value index = add(base, reduceColumns ? i : j);
+            Value k = add(kBase, reduceColumns ? j : i);
+            Value valid = arith::AndIOp::create(b, loc, inBounds(index, extent),
+                                                inBounds(k, reductionExtent));
+            auto select =
+                scf::IfOp::create(b, loc, TypeRange{f32}, valid, true);
+            b.setInsertionPointToStart(select.thenBlock());
+            scf::YieldOp::create(b, loc, loadInput(index, k));
+            b.setInsertionPointToStart(select.elseBlock());
+            scf::YieldOp::create(b, loc, identity);
+            b.setInsertionPointAfter(select);
+            memref::StoreOp::create(b, loc, select.getResult(0), tile,
+                                    ValueRange{i, j});
+          });
+        });
+        Value source = MlsRmOp::create(b, loc, matrix, seed(), ptr);
+        MssRmOp::create(b, loc, reduce(source), ptr);
+        // The reduction instruction broadcasts each partial result along the
+        // reduced axis. Read one lane and combine with the original output.
+        loop(tileSide, c1, [&](Value i) {
+          Value index = add(base, i);
+          auto store =
+              scf::IfOp::create(b, loc, inBounds(index, extent), false);
+          b.setInsertionPointToStart(store.thenBlock());
+          Value partial = memref::LoadOp::create(
+              b, loc, tile,
+              reduceColumns ? ValueRange{i, c0} : ValueRange{c0, i});
+          accumulate(index, partial);
+          b.setInsertionPointAfter(store);
+        });
+      });
+    });
+    LLVM::StackRestoreOp::create(b, loc, saved);
+    AmeReleaseOp::create(b, loc);
+  }
+
+  void emitScalar() {
+    loop(extent, c1, [&](Value index) {
+      loop(reductionExtent, c1,
+           [&](Value k) { accumulate(index, loadInput(index, k)); });
     });
   }
 };
@@ -596,8 +1297,8 @@ public:
 
   StringRef getArgument() const final { return "lower-linalg-to-ame"; }
   StringRef getDescription() const final {
-    return "Lower bufferized i32 Linalg matmul and generic regions to ZTT v0.6 "
-           "AME";
+    return "Lower bufferized integer/floating-point Linalg matmul and generic "
+           "regions to ZTT v0.6 AME";
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
@@ -615,7 +1316,7 @@ public:
     unsigned side = llvm::RISCV::getXAMEProfile(target == "gem5").TileSide;
     SmallVector<linalg::MatmulOp> matmuls;
     getOperation().walk([&](linalg::MatmulOp op) {
-      if (isSupported(op))
+      if (isSupported(op) || isFloatingMatmul(op))
         matmuls.push_back(op);
     });
     IRRewriter rewriter(&getContext());
@@ -626,13 +1327,16 @@ public:
     }
     SmallVector<linalg::GenericOp> generics;
     getOperation().walk([&](linalg::GenericOp op) {
-      if (isSupportedMatmul(op) || isPointwise(op))
+      if (isSupportedMatmul(op) || isFloatingMatmul(op) || isPointwise(op) ||
+          isFloatingReduction(op))
         generics.push_back(op);
     });
     for (linalg::GenericOp op : generics) {
       rewriter.setInsertionPoint(op);
-      if (isSupportedMatmul(op))
+      if (isSupportedMatmul(op) || isFloatingMatmul(op))
         MatmulEmitter(rewriter, op, side).emit();
+      else if (isFloatingReduction(op))
+        FloatingReductionEmitter(rewriter, op, side).emit();
       else
         PointwiseEmitter(rewriter, op, side).emit();
       rewriter.eraseOp(op);
