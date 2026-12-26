@@ -498,6 +498,7 @@ struct ModelSession::Impl {
   Desc<float, 1> f32Desc;
   Desc<int8_t, 1> i8Desc;
   NGramTable ngramTable;
+  bool weightsLoaded = false;
   Timing timing;
   Buffer<float> stateBufs[kNumStates];
   Desc<float, 4> states[kNumStates];
@@ -608,13 +609,20 @@ void ModelSession::loadWeights(const std::vector<std::string> &paths) {
     throw std::runtime_error(
         "[Qwen4] expected 3 weight files (f32, int4, n-gram table), got " +
         std::to_string(paths.size()));
+  // Once per session: a second load would free the weights the descriptors
+  // point to before it is known to succeed (and two copies do not fit the
+  // board). A failed first load may be retried: the descriptors are set
+  // only after all files are read.
+  if (impl_->weightsLoaded)
+    throw std::runtime_error("[Qwen4] the weights are already loaded");
   readWeights(paths[0], impl_->f32, BUDDY_QWEN4_MOE_PARAMS_SIZE_F32_PARAMS);
   readWeights(paths[1], impl_->i8, BUDDY_QWEN4_MOE_PARAMS_SIZE_I8_PARAMS);
+  impl_->ngramTable.open(paths[2]);
   setShape(impl_->f32Desc, impl_->f32.data,
            {(intptr_t)BUDDY_QWEN4_MOE_PARAMS_SIZE_F32_PARAMS});
   setShape(impl_->i8Desc, impl_->i8.data,
            {(intptr_t)BUDDY_QWEN4_MOE_PARAMS_SIZE_I8_PARAMS});
-  impl_->ngramTable.open(paths[2]);
+  impl_->weightsLoaded = true;
 }
 
 void ModelSession::resetPosition() {

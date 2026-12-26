@@ -318,6 +318,7 @@ def ngram_reused(reuse, c=ng_cfg):
 first = ngram_reused(True)
 again = ngram_reused(True)
 off = ngram_reused(False)
+manifest_before = import_model.weights_manifest_payload(ng_cfg, ng_dir)
 with open(os.path.join(ckpt, "model.safetensors"), "wb") as f:
     f.write(b"BB")
 changed = ngram_reused(True)
@@ -335,3 +336,11 @@ print(
     other,
 )
 # CHECK: n-gram reused: first False again True reuse off False checkpoint changed False other checkpoint False
+
+# So is the weight manifest: the weights of a checkpoint updated in place
+# are not reused either.
+print(
+    "manifest sees the checkpoint updated in place:",
+    import_model.weights_manifest_payload(ng_cfg, ng_dir) != manifest_before,
+)
+# CHECK: manifest sees the checkpoint updated in place: True

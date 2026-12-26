@@ -499,25 +499,13 @@ def export_qwen4_ngram(
 
 
 def _qwen4_ngram_source(config: dict) -> dict:
-    """The checkpoint the n-gram table comes from: its path, and the name,
-    size and modification time of each of its files with n-gram weights."""
+    """The checkpoint the n-gram table comes from: its path and its files
+    with n-gram weights (checkpoint_files)."""
     model_path = resolve_model_path(config)
-    files = []
-    index = os.path.join(model_path, "model.safetensors.index.json")
-    if os.path.exists(index):
-        with open(index) as f:
-            weight_map = json.load(f)["weight_map"]
-        names = sorted(
-            {v for k, v in weight_map.items() if "ngram_embedding" in k}
-        )
-    else:
-        names = ["model.safetensors"]
-    for name in names:
-        path = os.path.join(model_path, name)
-        if os.path.exists(path):
-            st = os.stat(path)
-            files.append([name, st.st_size, st.st_mtime_ns])
-    return {"model_path": model_path, "files": files}
+    return {
+        "model_path": model_path,
+        "files": checkpoint_files(model_path, "ngram_embedding"),
+    }
 
 
 def _qwen4_ngram_reusable(stamp, stamp_path, desc_path, data_path) -> bool:
@@ -1815,10 +1803,46 @@ def w4g32_layout(config: dict) -> str:
     return f"{kernels}:{module.W4G32_LAYOUT_VERSION}"
 
 
+def checkpoint_files(model_path: str, key_part: str | None = None) -> list:
+    """[name, size, modification time] of each weight file of the local
+    checkpoint at `model_path` (those with a weight whose name contains
+    `key_part`, if given), for the reuse checks: a checkpoint updated in
+    place changes them. Empty for a checkpoint that is not a directory."""
+    if not os.path.isdir(model_path):
+        return []
+    names = None
+    for index in (
+        "model.safetensors.index.json",
+        "pytorch_model.bin.index.json",
+    ):
+        path = os.path.join(model_path, index)
+        if os.path.exists(path):
+            with open(path) as f:
+                weight_map = json.load(f)["weight_map"]
+            names = {
+                v
+                for k, v in weight_map.items()
+                if key_part is None or key_part in k
+            }
+            break
+    if names is None:
+        names = {"model.safetensors", "pytorch_model.bin"}
+    files = []
+    for name in sorted(names):
+        path = os.path.join(model_path, name)
+        if os.path.exists(path):
+            st = os.stat(path)
+            files.append([name, st.st_size, st.st_mtime_ns])
+    return files
+
+
 def weights_manifest_payload(config: dict, output_dir: str) -> dict:
     model_path = resolve_model_path(config)
     payload = {
         "model_path": model_path,
+        # the checkpoint's files, so that one updated in place is not
+        # taken for the one the weights were exported from
+        "checkpoint_files": checkpoint_files(model_path),
         "model_id": config.get("model_id"),
         "model_family": config.get("model_family"),
         "variant": config.get("variant"),
