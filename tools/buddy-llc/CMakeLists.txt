@@ -1,39 +1,42 @@
-if(NOT TARGET llc)
+# LLVM provides the implementation of llc as a library for other tools.
+if(NOT TARGET LLVMLlcDriver)
   message(FATAL_ERROR
-    "The configured LLVM package does not export the llc executable target.")
+    "The configured LLVM package does not export the LLVMLlcDriver library.")
 endif()
 
-get_target_property(BUDDY_LLC_IMPORTED_CONFIGS llc IMPORTED_CONFIGURATIONS)
-if(BUDDY_LLC_IMPORTED_CONFIGS)
-  list(GET BUDDY_LLC_IMPORTED_CONFIGS 0 BUDDY_LLC_IMPORTED_CONFIG)
-  string(TOUPPER "${BUDDY_LLC_IMPORTED_CONFIG}" BUDDY_LLC_IMPORTED_CONFIG)
-  get_target_property(BUDDY_LLC_SOURCE llc
-    "IMPORTED_LOCATION_${BUDDY_LLC_IMPORTED_CONFIG}")
-else()
-  get_target_property(BUDDY_LLC_SOURCE llc IMPORTED_LOCATION)
-endif()
+set(LLVM_LINK_COMPONENTS
+  AllTargetsAsmParsers
+  AllTargetsCodeGens
+  AllTargetsDescs
+  AllTargetsInfos
+  Analysis
+  AsmPrinter
+  CodeGen
+  CodeGenTypes
+  Core
+  IPO
+  IRPrinter
+  IRReader
+  MC
+  MIRParser
+  Passes
+  Plugins
+  Remarks
+  ScalarOpts
+  SelectionDAG
+  Support
+  Target
+  TargetParser
+  TransformUtils
+  Vectorize
+  )
 
-if(NOT BUDDY_LLC_SOURCE)
-  message(FATAL_ERROR
-    "Failed to resolve the imported llc executable location.")
-endif()
+add_llvm_tool(buddy-llc
+  buddy-llc.cpp
 
-set(BUDDY_LLC_BINARY
-  "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/buddy-llc${CMAKE_EXECUTABLE_SUFFIX}")
-
-add_custom_command(
-  OUTPUT "${BUDDY_LLC_BINARY}"
-  COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
-  COMMAND ${CMAKE_COMMAND} -E rm -f "${BUDDY_LLC_BINARY}"
-  COMMAND ${CMAKE_COMMAND} -E copy "${BUDDY_LLC_SOURCE}" "${BUDDY_LLC_BINARY}"
-  DEPENDS "${BUDDY_LLC_SOURCE}"
-  VERBATIM
-)
-
-add_custom_target(buddy-llc ALL DEPENDS "${BUDDY_LLC_BINARY}")
+  SUPPORT_PLUGINS
+  )
+llvm_update_compile_flags(buddy-llc)
+target_link_libraries(buddy-llc PRIVATE LLVMLlcDriver)
 
 export_executable_symbols_for_plugins(buddy-llc)
-
-install(PROGRAMS "${BUDDY_LLC_SOURCE}"
-  DESTINATION "${CMAKE_INSTALL_BINDIR}"
-  RENAME "buddy-llc${CMAKE_EXECUTABLE_SUFFIX}")
