@@ -23,7 +23,12 @@
 #include <buddy/Core/Container.h>
 #include <buddy/LLM/TextContainer.h>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace buddy;
 
@@ -297,4 +302,96 @@ int main() {
   fprintf(stderr, "%ld\n", puncStrLlamaContainer.getData()[11]);
   // CHECK: buddy compiler: a domain specific compiler!
   fprintf(stderr, "%s\n", puncStrLlamaResult.c_str());
+
+  //===--------------------------------------------------------------------===//
+  // Test the Qwen4 tokenizer.
+  //===--------------------------------------------------------------------===//
+  // A vocabulary of Qwen4's size (248070 ids) with the tokens of the prompt
+  // at their ids (byte-level BPE forms) and a few shorter alternatives the
+  // search must not prefer; the other ids are empty lines.
+  std::vector<std::string> qwen4Vocab(248070);
+  const std::pair<size_t, const char *> qwen4Tokens[] = {
+      {0, "!"},
+      {10, "+"},
+      {11, ","},
+      {13, "."},
+      {16, "1"},
+      {17, "2"},
+      {28, "="},
+      {198, "\xC4\x8A"},
+      {220, "\xC4\xA0"},
+      {286, "ing"},
+      {310, "\xC4\xA0to"},
+      {369, "\xC4\xA0is"},
+      {716, "\xC4\xA0set"},
+      {846, "user"},
+      {974, "\xC4\xA0off"},
+      {1496, "\xC4\xA0high"},
+      {4879, "\xC4\xA0"
+             "effort"},
+      {8678, "system"},
+      {9419, "Hello"},
+      {24342, "Reason"},
+      {74455, "assistant"},
+      // 世界 in the byte-level BPE form
+      {96748, "\xC3\xA4\xC2\xB8\xC4\xB8\xC3\xA7\xC4\xB7\xC4\xAE"},
+      {1000, "He"},
+      {1001, "llo"},
+      {1002, "\xC4\xA0"
+             "eff"},
+      {1003, "ort"},
+      {248044, "<|endoftext|>"},
+      {248045, "<|im_start|>"},
+      {248046, "<|im_end|>"},
+      {248068, "<think>"},
+      {248069, "</think>"}};
+  for (const auto &[id, token] : qwen4Tokens)
+    qwen4Vocab[id] = token;
+  std::string qwen4VocabPath =
+      (std::filesystem::temp_directory_path() /
+       ("buddy-qwen4-vocab-" + std::to_string(std::random_device{}()) + ".txt"))
+          .string();
+  {
+    std::ofstream out(qwen4VocabPath);
+    for (const std::string &token : qwen4Vocab)
+      out << token << "\n";
+  }
+  // HF's Qwen4 chat template and tokenizer give these ids.
+  std::string qwen4Text;
+  for (const char *effort : {"off", "high"}) {
+    Text<size_t, 2> qwen4Container("Hello, 世界! 1+1=2");
+    qwen4Container.tokenizeQwen4(qwen4VocabPath, 40, effort);
+    fprintf(stderr, "qwen4 %s:", effort);
+    for (size_t i = 0; i < qwen4Container.getTokenCnt(); i++)
+      fprintf(stderr, " %ld", qwen4Container.getData()[i]);
+    fprintf(stderr, " | pad %ld\n", qwen4Container.getData()[39]);
+    if (std::string(effort) == "off")
+      qwen4Text = qwen4Container.revertQwen4();
+  }
+  // CHECK: qwen4 off: 248045 8678 198 24342 286 4879 369 716 310 974 13 248046
+  // 198 248045 846 198 9419 11 220 96748 0 220 16 10 16 28 17 248046 198 248045
+  // 74455 198 248068 248069 | pad 248044 CHECK-NEXT: qwen4 high: 248045 8678
+  // 198 24342 286 4879 369 716 310 1496 13 248046 198 248045 846 198 9419 11
+  // 220 96748 0 220 16 10 16 28 17 248046 198 248045 74455 198 248068 | pad
+  // 248044 The decoding gives the text back, special tokens included.
+  // CHECK-NEXT: <|im_start|>system
+  // CHECK-NEXT: Reasoning effort is set to off.<|im_end|>
+  // CHECK-NEXT: <|im_start|>user
+  // CHECK-NEXT: Hello, 世界! 1+1=2<|im_end|>
+  // CHECK-NEXT: <|im_start|>assistant
+  // CHECK-NEXT: <think></think>
+  fprintf(stderr, "%s\n", qwen4Text.c_str());
+  for (auto [effort, length] :
+       {std::pair<const char *, size_t>{"medium", 40}, {"off", 20}}) {
+    try {
+      Text<size_t, 2> qwen4Container("Hello, 世界! 1+1=2");
+      qwen4Container.tokenizeQwen4(qwen4VocabPath, length, effort);
+    } catch (const std::exception &e) {
+      fprintf(stderr, "qwen4 refused: %s\n", e.what());
+    }
+  }
+  // CHECK-NEXT: qwen4 refused: Qwen4 reasoning effort must be off, low, high or
+  // xhigh, not medium CHECK-NEXT: qwen4 refused: Qwen4 prompt of 34 tokens
+  // exceeds 20
+  std::filesystem::remove(qwen4VocabPath);
 }
