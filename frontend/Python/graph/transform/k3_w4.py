@@ -1874,7 +1874,13 @@ def _exp(fn, ty, x, lanes):
     xd = arith.MinimumFOp(
         arith.MaximumFOp(x, fn.const(vf, -87.0)).result, fn.const(vf, 87.0)
     ).result
-    nf = math.RoundEvenOp(_mulf(xd, fn.const(vf, 1.4426950408889634))).result
+    # round to nearest even: (y + 1.5 2^23) - 1.5 2^23 in f32 arithmetic
+    # (|y| < 2^22): the result of math.roundeven in two additions, where
+    # LLVM expands math.roundeven for RVV into |y|, a compare, two masked
+    # conversions between the two writes of the rounding mode (fsrm), and a
+    # sign injection
+    magic = fn.const(vf, 12582912.0)
+    nf = _subf(_addf(_mulf(xd, fn.const(vf, 1.4426950408889634)), magic), magic)
     r = _fma(nf, fn.const(vf, -0.6931471805599453), xd)
     coeffs = [1.0 / 720, 1.0 / 120, 1.0 / 24, 1.0 / 6, 0.5, 1.0, 1.0]
     p = fn.const(vf, coeffs[0])
@@ -2559,7 +2565,9 @@ def _moe_fn(ty, spec):
             _moe_decode(fn, ty, spec, items, quantize, expert, wgu, wd, bufs, y)
         else:
             _moe_prefill(fn, ty, spec, items, quantize, wgu, wd, bufs, y)
-        for buf in bufs + [xn]:
+        # in the reverse order of the allocations: the arena gives the
+        # memory back (runtime/arena/BuddyArena.c)
+        for buf in reversed([xn] + bufs):
             if buf is not None:
                 memref.DeallocOp(buf)
         func.ReturnOp([y])
