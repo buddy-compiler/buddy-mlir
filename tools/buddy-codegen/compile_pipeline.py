@@ -41,8 +41,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import ExitStack
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Pass pipeline definitions
@@ -55,10 +57,7 @@ TOSA_PIPELINE = (
     "func.func(tosa-to-arith))"
 )
 
-LOWER_TO_LLVM = [
-    "-memref-expand",
-    "-arith-expand",
-    "-convert-vector-to-llvm",
+LLVM_CONVERSIONS = [
     "-convert-arith-to-llvm",
     "-finalize-memref-to-llvm",  # see lower_to_llvm()
     "-convert-scf-to-cf",
@@ -70,6 +69,14 @@ LOWER_TO_LLVM = [
     "-convert-math-to-libm",
     "-convert-func-to-llvm",
     "-reconcile-unrealized-casts",
+]
+
+
+LOWER_TO_LLVM = [
+    "-memref-expand",
+    "-arith-expand",
+    "-convert-vector-to-llvm",
+    *LLVM_CONVERSIONS,
 ]
 
 
@@ -228,6 +235,137 @@ def lower_to_llvm(arena: bool) -> list[str]:
         )
         for p in LOWER_TO_LLVM
     ]
+
+
+def build_named_stages(config: dict, kind: str, llc_attrs: str) -> list:
+    """Lower a named wrapper or tensor graph with optional shared RHS panels."""
+    attrs = llc_attrs.split()
+    translate = ("mlir-translate", ["-mlir-to-llvmir"])
+    obj = ["-filetype=obj", "-relocation-model=pic"]
+    if kind == "forward":
+        # ABI wrappers only unpack memref views and dispatch the subgraph.
+        return [
+            (
+                "buddy-opt",
+                [
+                    "-llvm-request-c-wrappers",
+                    "-expand-strided-metadata",
+                    "-lower-affine",
+                    "-convert-arith-to-llvm",
+                    "-finalize-memref-to-llvm",
+                    "-convert-func-to-llvm",
+                    "-reconcile-unrealized-casts",
+                ],
+            ),
+            translate,
+            ("llc", [*attrs, *obj, "-O0"]),
+        ]
+    if kind != "subgraph":
+        raise ValueError(f"Unsupported named graph kind: {kind}")
+
+    shapes = config["shared_shapes"]
+    threads = config["num_threads"]
+    vision = config["role"] == "vision"
+    decode = config["role"] in ("decode", "decode_short")
+    tosa = ["-simplify-tosa-reshape", "-silu-fusion"]
+    tensor = []
+    compute = ["-staticize-memref-layout"]
+    batch = "-batchmatmul-optimize"
+    parallel = ["-affine-parallelize"]
+    before_openmp = []
+    if shapes:
+        attrs.extend(a100_llc_args(attrs))
+        tosa.append("-fuse-attention-softmax")
+        tensor.append("-fuse-prefill-elementwise=same-shape-only")
+        batch += "=vector-size=64"
+        kernel = "a100-gemv" if decode else "a100-gemm"
+        flags = f"target=k3 a100-fp16 {kernel}"
+        if vision:
+            flags += " fuse-attention"
+            compute.append("-polynomial-approximate-math=ops=tanh")
+        else:
+            flags += f" packed-vector-size=32 matmul-shapes={','.join(shapes)}"
+        if decode:
+            # GEMV tiles are already parallel. Fold trivial loops before OpenMP.
+            parallel = []
+            before_openmp = ["-canonicalize", "-cse"]
+        compute.extend(
+            [
+                f"-lower-linalg-to-ime={flags}",
+                "-lower-ime=target=k3",
+                "-lower-vector-softmax-erf",
+            ]
+        )
+        if not vision:
+            compute.extend(
+                [
+                    f"-lower-strided-copies=vector-bits={A100_VLEN}",
+                    "-lower-linalg-to-vir=exp-only=true",
+                    "-lower-vir-to-vector=vector-width=32",
+                ]
+            )
+        compute.append("-approximate-vector-exp")
+
+    # Expand arithmetic before bufferization. Preserve the existing pass
+    # order and pass boundaries for both plain and prepacked graphs.
+    stages = [
+        ("buddy-opt", tosa),
+        ("mlir-opt", [f"-pass-pipeline={TOSA_PIPELINE}"]),
+        (
+            "buddy-opt",
+            [
+                *tensor,
+                "-arith-expand",
+                "-eliminate-empty-tensors",
+                "-convert-elementwise-to-linalg",
+                "-eliminate-large-zero-constants",
+                "-empty-tensor-to-alloc-tensor",
+                "-one-shot-bufferize=bufferize-function-boundaries",
+                "-expand-strided-metadata",
+                "-ownership-based-buffer-deallocation",
+                "-buffer-deallocation-simplification",
+                "-bufferization-lower-deallocations",
+                *compute,
+                "-expand-strided-metadata",
+            ],
+        ),
+    ]
+    if shapes and not vision:
+        stages.append(
+            (
+                "buddy-opt",
+                [
+                    "-pass-pipeline=builtin.module(func.func(convert-strided-memref-copy-to-linalg))"
+                ],
+            )
+        )
+    stages.append(
+        (
+            "buddy-opt",
+            [
+                "-matmul-vectorization-blis",
+                batch,
+                "-convert-linalg-to-affine-loops",
+                *parallel,
+                "-lower-affine",
+                *before_openmp,
+                f"-convert-scf-to-openmp=num-threads={threads}",
+                "-convert-linalg-to-loops",
+                "-convert-vector-to-scf",
+                "-expand-strided-metadata",
+                "-lower-affine",
+                "-cse",
+                "-convert-vector-to-llvm",
+                "-memref-expand",
+                *LLVM_CONVERSIONS,
+            ],
+        )
+    )
+    stages.append(translate)
+    if shapes:
+        stages.append(("opt", [*attrs, "-O2"]))
+    stages.append(("llc", [*attrs, *obj, "-O3"]))
+    return stages
 
 
 def build_stages(
@@ -620,42 +758,42 @@ def run_pipeline(
     llvm_dir: str,
 ) -> None:
     """Execute a multi-stage piped compilation pipeline."""
-    procs = []
-
-    for i, (tool_name, args) in enumerate(stages):
-        tool = _resolve_tool(tool_name, buddy_opt, llvm_dir)
-        is_first = i == 0
-        is_last = i == len(stages) - 1
-
-        cmd = [tool]
-        if is_first:
-            cmd.append(input_file)
-        cmd.extend(args)
-        if is_last:
-            cmd.extend(["-o", output_file])
-
-        stdin = None if is_first else procs[-1].stdout
-        stdout = None if is_last else subprocess.PIPE
-
-        p = subprocess.Popen(
-            cmd, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE
-        )
-        procs.append(p)
-
-        if not is_first:
-            procs[-2].stdout.close()
-
-    # Collect results
+    # A stage can fill stderr while its neighbours are blocked on stdin or
+    # stdout. Give each one an independent sink before waiting on any stage.
     errors = []
-    for i, p in enumerate(procs):
-        p.wait()
-        if p.returncode != 0:
-            stderr = (
-                p.stderr.read().decode(errors="replace") if p.stderr else ""
+    with ExitStack() as stack:
+        procs = []
+        for i, (name, args) in enumerate(stages):
+            cmd = [_resolve_tool(name, buddy_opt, llvm_dir)]
+            if i == 0:
+                cmd.append(input_file)
+            cmd.extend(args)
+            last = i == len(stages) - 1
+            if last:
+                cmd.extend(["-o", output_file])
+
+            stdin = procs[-1][0].stdout if procs else None
+            log = stack.enter_context(tempfile.TemporaryFile())
+            p = subprocess.Popen(
+                cmd,
+                stdin=stdin,
+                stdout=None if last else subprocess.PIPE,
+                stderr=log,
             )
-            errors.append(
-                f"Stage {i} ({stages[i][0]}) exit {p.returncode}:\n{stderr[:2000]}"
-            )
+            stack.enter_context(p)
+            # On startup failure, stop upstream writers before waiting for them.
+            stack.callback(p.kill)
+            if stdin is not None:
+                stdin.close()
+            procs.append((p, log))
+
+        for i, (p, log) in enumerate(procs):
+            if p.wait() != 0:
+                log.seek(0)
+                stderr = log.read(2000).decode(errors="replace")
+                errors.append(
+                    f"Stage {i} ({stages[i][0]}) exit {p.returncode}:\n{stderr}"
+                )
 
     if errors:
         raise RuntimeError(
@@ -1188,6 +1326,10 @@ def main():
 
     parser.add_argument("--output", help="Output .o file (single-file mode)")
     parser.add_argument(
+        "--stage-role",
+        help="Named forward/subgraph role for a single file compiled from a spec",
+    )
+    parser.add_argument(
         "--pipeline",
         choices=["standard", "forward", "subgraph", "subgraph_decode"],
         help="Pipeline type (single-file mode)",
@@ -1258,6 +1400,27 @@ def main():
 
     with open(args.config) as f:
         config = json.load(f)
+
+    if args.stage_role is not None:
+        from gen_config import derive_named_stage
+
+        if (
+            not args.input
+            or not args.output
+            or args.pipeline not in ("forward", "subgraph")
+        ):
+            parser.error(
+                "--stage-role requires a single named forward or subgraph"
+            )
+        stage = derive_named_stage(config, args.stage_role)
+        run_pipeline(
+            build_named_stages(stage, args.pipeline, args.llc_attrs),
+            args.input,
+            args.output,
+            args.buddy_opt,
+            args.llvm_tools_dir,
+        )
+        return
 
     if args.compile_all:
         if not args.mlir_dir or not args.output_dir:

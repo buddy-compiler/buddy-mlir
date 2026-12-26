@@ -93,8 +93,8 @@ def main() -> int:
         default=None,
         help="Local HuggingFace-format model directory for PyTorch import. "
         "For deepseek_r1, this sets BUDDY_DSR1_LOCAL_MODEL and may provide "
-        "config.json. For qwen3_vl and bge_m3, this is required and sets "
-        "BUDDY_QWEN3_VL_MODEL_PATH / BUDDY_BGE_M3_MODEL_PATH.",
+        "config.json. For qwen3_vl, smolvlm2 and bge_m3, this is required and sets "
+        "BUDDY_QWEN3_VL_MODEL_PATH / BUDDY_SMOLVLM2_MODEL_PATH / BUDDY_BGE_M3_MODEL_PATH.",
     )
     ap.add_argument(
         "--no-configure",
@@ -199,13 +199,14 @@ def main() -> int:
         "qwen3_vl_moe",
         "bge_m3",
         "proteinglm",
+        "smolvlm2",
         "paddleocr",
         "yolov8",
     }:
         print(
             "error: unsupported model_family in spec: "
             f"{model_family!r} (supported: deepseek_r1, qwen3, whisper, qwen3_vl, "
-            "qwen3_vl_moe, bge_m3, proteinglm, paddleocr, yolov8)",
+            "qwen3_vl_moe, bge_m3, proteinglm, smolvlm2, paddleocr, yolov8)",
             file=sys.stderr,
         )
         return 1
@@ -377,64 +378,31 @@ def main() -> int:
             auto_cfg = local_model / "config.json"
             if auto_cfg.is_file():
                 cmake_args.append(f"-DBUDDY_QWEN3_VL_MOE_HF_CONFIG={auto_cfg}")
-    elif model_family == "bge_m3":
+    elif model_family in {"bge_m3", "proteinglm", "smolvlm2", "paddleocr"}:
         if local_model is None:
+            snapshot = {
+                "bge_m3": "HuggingFace-format BGE-M3",
+                "proteinglm": "ProteinGLM HuggingFace",
+                "smolvlm2": "HuggingFace SmolVLM2-500M-Video-Instruct",
+                "paddleocr": "HuggingFace PaddleOCR-VL-0.9B",
+            }[model_family]
             print(
-                "error: model_family=bge_m3 requires --local-model "
-                "(local HuggingFace-format BGE-M3 snapshot)",
+                f"error: model_family={model_family} requires --local-model "
+                f"(local {snapshot} snapshot)",
                 file=sys.stderr,
             )
             return 1
+        name = model_family.upper()
         cmake_args.extend(
             [
-                f"-DBUDDY_BGE_M3_SPEC={spec}",
-                "-DBUDDY_BUILD_BGE_M3_MODEL=ON",
-                f"-DBUDDY_BGE_M3_MODEL_PATH={local_model}",
+                f"-DBUDDY_{name}_SPEC={spec}",
+                f"-DBUDDY_BUILD_{name}_MODEL=ON",
+                f"-DBUDDY_{name}_MODEL_PATH={local_model}",
             ]
         )
         if args.hf_config is not None:
             print(
-                "warning: --hf-config is ignored for model_family=bge_m3",
-                file=sys.stderr,
-            )
-    elif model_family == "proteinglm":
-        if local_model is None:
-            print(
-                "error: model_family=proteinglm requires --local-model "
-                "(local ProteinGLM HuggingFace snapshot)",
-                file=sys.stderr,
-            )
-            return 1
-        cmake_args.extend(
-            [
-                f"-DBUDDY_PROTEINGLM_SPEC={spec}",
-                "-DBUDDY_BUILD_PROTEINGLM_MODEL=ON",
-                f"-DBUDDY_PROTEINGLM_MODEL_PATH={local_model}",
-            ]
-        )
-        if args.hf_config is not None:
-            print(
-                "warning: --hf-config is ignored for model_family=proteinglm",
-                file=sys.stderr,
-            )
-    elif model_family == "paddleocr":
-        if local_model is None:
-            print(
-                "error: model_family=paddleocr requires --local-model "
-                "(local HuggingFace PaddleOCR-VL-0.9B snapshot)",
-                file=sys.stderr,
-            )
-            return 1
-        cmake_args.extend(
-            [
-                f"-DBUDDY_PADDLEOCR_SPEC={spec}",
-                "-DBUDDY_BUILD_PADDLEOCR_MODEL=ON",
-                f"-DBUDDY_PADDLEOCR_MODEL_PATH={local_model}",
-            ]
-        )
-        if args.hf_config is not None:
-            print(
-                "warning: --hf-config is ignored for model_family=paddleocr",
+                f"warning: --hf-config is ignored for model_family={model_family}",
                 file=sys.stderr,
             )
     elif model_family == "yolov8":

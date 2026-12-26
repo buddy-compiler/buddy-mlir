@@ -140,9 +140,9 @@ namespace {
 using mlir::ime_lowering::insertFP16IMECheck;
 
 // Establish dynamic strides once, before the output-tile loop. Static
-// incompatibilities are diagnosed by the GEMV op verifier. Preserve offsets.
-static Value checkGemvStrides(PatternRewriter &rewriter, Location loc,
-                              Value value) {
+// incompatibilities are checked separately. Preserve subview offsets.
+static Value checkPanelStrides(PatternRewriter &rewriter, Location loc,
+                               Value value) {
   auto type = cast<MemRefType>(value.getType());
   SmallVector<int64_t> strides;
   int64_t offset;
@@ -161,7 +161,7 @@ static Value checkGemvStrides(PatternRewriter &rewriter, Location loc,
     Value matches = arith::CmpIOp::create(
         rewriter, loc, arith::CmpIPredicate::eq, actual[dim], expected);
     cf::AssertOp::create(rewriter, loc, matches,
-                         "A100 GEMV requires contiguous operands");
+                         "A100 packed kernels require contiguous operands");
   }
   if (actual.empty())
     return value;
@@ -191,7 +191,8 @@ static bool isRowMajor2D(MemRefType ty, int64_t N) {
 // tails.
 static void emitA100FastGemmF16(PatternRewriter &rewriter, Location loc,
                                 Value A, Value B, Value C, int64_t M, int64_t K,
-                                int64_t N, bool transposeB, bool useParallel) {
+                                int64_t N, bool transposeB, bool useParallel,
+                                bool prepackedB = false) {
   auto AType = cast<MemRefType>(A.getType());
   auto BType = cast<MemRefType>(B.getType());
   auto CType = cast<MemRefType>(C.getType());
@@ -269,12 +270,25 @@ static void emitA100FastGemmF16(PatternRewriter &rewriter, Location loc,
     colVar = loop.getInductionVar();
     columnsOp = loop;
   }
-  Value packedB =
-      memref::AllocOp::create(rewriter, loc, MemRefType::get({K * 32}, elemTy));
-  if (!transposeB) {
+  // A prepacked RHS already has the exact panel order produced by pack_b.
+  // Collapse and slice so that the parent weight view's offset is preserved.
+  Value packedB;
+  if (prepackedB) {
+    Value flat = memref::CollapseShapeOp::create(
+        rewriter, loc, B, ArrayRef<ReassociationIndices>{{0, 1}});
+    Value panel = arith::MulIOp::create(rewriter, loc, colVar, index(K));
+    packedB = memref::SubViewOp::create(
+        rewriter, loc, flat, SmallVector<OpFoldResult>{panel},
+        SmallVector<OpFoldResult>{rewriter.getIndexAttr(K * 32)},
+        SmallVector<OpFoldResult>{rewriter.getIndexAttr(1)});
+  } else {
+    packedB = memref::AllocOp::create(rewriter, loc,
+                                      MemRefType::get({K * 32}, elemTy));
+  }
+  if (!prepackedB && !transposeB) {
     PackBF16Op::create(rewriter, loc, packedB, B, colVar,
                        rewriter.getI64IntegerAttr(K));
-  } else {
+  } else if (transposeB) {
     auto packBK = scf::ForOp::create(rewriter, loc, zero, boundK, eight);
     rewriter.setInsertionPointToStart(packBK.getBody());
     Value kbB = packBK.getInductionVar();
@@ -310,7 +324,8 @@ static void emitA100FastGemmF16(PatternRewriter &rewriter, Location loc,
                     colVar, rewriter.getI64IntegerAttr(K),
                     rewriter.getI64IntegerAttr(N));
   rewriter.setInsertionPointAfter(rows);
-  memref::DeallocOp::create(rewriter, loc, packedB);
+  if (!prepackedB)
+    memref::DeallocOp::create(rewriter, loc, packedB);
   rewriter.setInsertionPointAfter(columnsOp);
   memref::DeallocOp::create(rewriter, loc, packedA);
 
@@ -566,12 +581,24 @@ public:
       if (!llvm::is_contained(selected, StringRef(shape)))
         return failure();
     }
-    if (packedWidth && (M != 1 || N % packedWidth != 0))
+    // A single-row projection can read the same panels through GEMV.
+    bool sharedPanels = fastGemm && packedWidth;
+    bool useGemv = fastGemv || (sharedPanels && M == 1);
+    if (packedWidth && !fastGemm && (M != 1 || N % packedWidth != 0))
       return rewriter.notifyMatchFailure(
           matmulOp, "packed IME requires M=1 and N divisible by packed width");
     // PackBF16 and GemmF16 also require static B and C descriptors.
-    if (fastGemm &&
-        (!a100 || !isFloatMatmul || !CElemType.isF16() || packedWidth ||
+    if (sharedPanels && !useGemv) {
+      SmallVector<int64_t> strides;
+      int64_t offset;
+      if (failed(BType.getStridesAndOffset(strides, offset)) ||
+          (!ShapedType::isDynamic(strides[0]) && strides[0] != N) ||
+          (!ShapedType::isDynamic(strides[1]) && strides[1] != 1) || M % 8)
+        return rewriter.notifyMatchFailure(
+            matmulOp, "packed GEMM needs contiguous panels and full row tiles");
+    }
+    if (fastGemm && !useGemv &&
+        (!a100 || !isFloatMatmul || !CElemType.isF16() ||
          !canTileA100Gemm(M, K, N) || N % 32 ||
          !AType.getLayout().isIdentity() || BShape[0] != K ||
          !BType.isStrided() || CType.getShape() != ArrayRef<int64_t>{M, N} ||
@@ -583,14 +610,17 @@ public:
       insertFP16IMECheck(rewriter, loc, matmulOp->getParentOfType<ModuleOp>(),
                          a100, matmulOp->getParentOfType<func::FuncOp>());
 
-    if (fastGemm) {
+    if (fastGemm && !useGemv) {
+      if (sharedPanels)
+        B = checkPanelStrides(rewriter, loc, B);
       emitA100FastGemmF16(rewriter, loc, A, B, C, M, K, N,
-                          /*transposeB=*/false, /*useParallel=*/true);
+                          /*transposeB=*/false, /*useParallel=*/true,
+                          sharedPanels);
       rewriter.eraseOp(matmulOp);
       return success();
     }
 
-    if (fastGemv) {
+    if (useGemv) {
       if (!a100 || !isFloatMatmul || !CElemType.isF16() || M != 1 ||
           packedWidth < 8 || packedWidth > 32 || packedWidth % 8 || K % 8 ||
           N % packedWidth)
@@ -599,9 +629,9 @@ public:
       Value zero = arith::ConstantIndexOp::create(rewriter, loc, 0);
       Value bound = arith::ConstantIndexOp::create(rewriter, loc, N);
       Value step = arith::ConstantIndexOp::create(rewriter, loc, packedWidth);
-      A = checkGemvStrides(rewriter, loc, A);
-      B = checkGemvStrides(rewriter, loc, B);
-      C = checkGemvStrides(rewriter, loc, C);
+      A = checkPanelStrides(rewriter, loc, A);
+      B = checkPanelStrides(rewriter, loc, B);
+      C = checkPanelStrides(rewriter, loc, C);
       bool unroll = K % 16 == 0 && (N <= 256 || K == N);
       int64_t prefetch = N <= 256 ? 0 : (unroll ? 1024 : 512);
       auto loop = scf::ParallelOp::create(rewriter, loc, ValueRange{zero},
@@ -1801,7 +1831,8 @@ public:
       llvm::cl::init("")};
   Option<int64_t> packedVectorSize{
       *this, "packed-vector-size",
-      llvm::cl::desc("Consume panel-packed decode weights (0 means row-major)"),
+      llvm::cl::desc("Consume panel-packed weights (0 means row-major, A100 "
+                     "GEMM requires 32)"),
       llvm::cl::init(0)};
   Option<bool> parallelTiles{
       *this, "parallel-tiles",
@@ -2384,7 +2415,9 @@ void LowerLinalgToIMEPass::runOnOperation() {
     return signalPassFailure();
   }
   if ((a100FP16 && !k3) || (a100Gemv && a100Gemm) ||
-      ((a100Gemm || a100Gemv) && !a100FP16) || (a100Gemm && packedVectorSize)) {
+      ((a100Gemm || a100Gemv) && !a100FP16) ||
+      (a100Gemm && packedVectorSize &&
+       (packedVectorSize != 32 || matmulShapes.empty()))) {
     module.emitError(
         "A100 FP16 kernels require target=k3 and compatible kernel options");
     return signalPassFailure();
@@ -2398,7 +2431,7 @@ void LowerLinalgToIMEPass::runOnOperation() {
   patterns.add<MatmulToIMELowering>(context, k3, matmulShapes, packedVectorSize,
                                     parallelTiles, verifyFP16, a100FP16,
                                     a100Gemv, a100Gemm, gemmPanelWidth);
-  if (a100Gemm) {
+  if (a100Gemm && !packedVectorSize) {
     patterns.add<MatmulTransposeBFastGemmLowering>(context, matmulShapes,
                                                    verifyFP16);
     if (matmulShapes.empty()) {
@@ -2417,8 +2450,40 @@ void LowerLinalgToIMEPass::runOnOperation() {
     patterns.add<Conv2DNchwFchwToIMELowering>(context);
   }
 
-  if (failed(applyPatternsGreedily(module, std::move(patterns)))) {
-    signalPassFailure();
+  if (failed(applyPatternsGreedily(module, std::move(patterns))))
+    return signalPassFailure();
+
+  // A selected panel cannot fall through to row-major lowering. Check only
+  // this pass's shape group, leaving other widths for subsequent passes.
+  if ((a100Gemm || a100Gemv) && packedVectorSize) {
+    SmallVector<StringRef> selected;
+    StringRef(matmulShapes.getValue()).split(selected, ',', -1, false);
+    module.walk([&](linalg::MatmulOp op) {
+      auto rhs = cast<ShapedType>(op.getInputs()[1].getType());
+      if (rhs.getRank() != 2)
+        return;
+      // Use the physical RHS dimensions even for nonstandard indexing.
+      // With ordinary maps, recover missing dimensions from A and C.
+      // Otherwise an unknown size cannot rule out a packed panel.
+      int64_t k = rhs.getDimSize(0), n = rhs.getDimSize(1);
+      if (linalg::MatmulOp::isDefaultIndexingMaps(op.getIndexingMapsAttr())) {
+        if (ShapedType::isDynamic(k))
+          k = cast<ShapedType>(op.getInputs()[0].getType()).getDimSize(1);
+        if (ShapedType::isDynamic(n))
+          n = cast<ShapedType>(op.getOutputs()[0].getType()).getDimSize(1);
+      }
+      auto matches = [&](StringRef shape) {
+        auto [rows, cols] = shape.split('x');
+        return (ShapedType::isDynamic(k) || rows == std::to_string(k)) &&
+               (ShapedType::isDynamic(n) || cols == std::to_string(n));
+      };
+      // An omitted filter selects all shapes, including multi-row uses
+      // that a GEMV-only pass cannot handle.
+      if (selected.empty() || llvm::any_of(selected, matches)) {
+        op.emitError("cannot lower selected prepacked A100 matmul");
+        signalPassFailure();
+      }
+    });
   }
 }
 

@@ -720,24 +720,63 @@ def derive_decode_pack(hf: dict, spec: dict) -> dict:
     return packed
 
 
+def ime_shapes(spec: dict, key: str) -> list[str]:
+    value = spec.get(key, [])
+    if not isinstance(value, list) or any(
+        not isinstance(shape, str)
+        or len(shape.split("x")) != 2
+        or any(
+            not size.isdecimal() or int(size) <= 0 for size in shape.split("x")
+        )
+        for shape in value
+    ):
+        raise ValueError(f"{key} must contain positive KxN strings")
+    return value
+
+
+def derive_named_stage(spec: dict, role: str) -> dict:
+    """Validate a named stage using one weight buffer for both text phases.
+
+    Unlike separate decode files, these RHS panels must be readable by
+    both A100 GEMM and GEMV. Do not infer their layout from a GEMM tile size.
+    """
+    if role not in ("vision", "prefill", "decode", "decode_short"):
+        raise ValueError(f"Unknown stage role: {role}")
+    threads = spec["num_threads"]
+    if type(threads) is not int or threads <= 0:
+        raise ValueError("num_threads must be a positive integer")
+    shapes = ime_shapes(spec, "ime_decode_shapes")
+    enabled = spec["ime"]
+    if type(enabled) is not bool or enabled != bool(shapes):
+        raise ValueError("IME and shared projection packing must agree")
+    if enabled:
+        if spec["precision"] != "f16":
+            raise ValueError("Shared A100 panels require FP16")
+        for shape in shapes:
+            k, n = map(int, shape.split("x"))
+            if k % 8 or n % 32 or shape != f"{k}x{n}":
+                raise ValueError(f"Invalid shared A100 panel shape: {shape}")
+        # Prepacked GEMM cannot use the ordinary row-major tail loop.
+        for key in ("max_seq_len", "short_seq_len"):
+            if key in spec:
+                rows = spec[key]
+                if type(rows) is not int or rows <= 0 or rows % 8:
+                    raise ValueError(
+                        f"{key} must be a positive multiple of 8 for shared A100 panels"
+                    )
+        if role == "decode":
+            threads = spec.get("decode_num_threads", threads)
+            if type(threads) is not int or threads < 1:
+                raise ValueError(
+                    "decode_num_threads must be a positive integer"
+                )
+    return {"role": role, "num_threads": threads, "shared_shapes": shapes}
+
+
 def derive_fp16_optimizations(spec: dict, variant: str) -> dict:
     """Opt-in K3 FP16 kernels; leave other model configurations unchanged."""
 
-    def shapes(key):
-        value = spec.get(key, [])
-        if not isinstance(value, list) or any(
-            not isinstance(shape, str)
-            or len(shape.split("x")) != 2
-            or any(
-                not size.isdecimal() or int(size) <= 0
-                for size in shape.split("x")
-            )
-            for shape in value
-        ):
-            raise ValueError(f"{key} must contain positive KxN strings")
-        return value
-
-    decode_shapes = shapes("ime_decode_shapes")
+    decode_shapes = ime_shapes(spec, "ime_decode_shapes")
     has_packing = "ime_decode_packing" in spec
     if has_packing:
         if (
@@ -752,7 +791,7 @@ def derive_fp16_optimizations(spec: dict, variant: str) -> dict:
                 spec["ime_decode_packing"], "ime_decode_packing"
             )
         )
-    prefill_shapes = shapes("ime_prefill_shapes")
+    prefill_shapes = ime_shapes(spec, "ime_prefill_shapes")
     prefill_widths = None
     if "ime_prefill_packing" in spec:
         if "ime_prefill_shapes" in spec:
