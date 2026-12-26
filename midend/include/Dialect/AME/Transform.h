@@ -36,6 +36,14 @@ namespace ame {
 
 std::unique_ptr<mlir::Pass> createLegalizeForLLVMExportPass();
 
+/// Reports the first ZTT type nested in `root` that LLVM would reject.
+llvm::LogicalResult verifyZTTTypes(mlir::Operation *root);
+
+/// Checks that AME operations in `root` get registers with a usable datatype
+/// descriptor. Follows values through branches, regions and calls. A problem on
+/// every visible path is an error and a problem on some paths is a warning.
+llvm::LogicalResult verifyDescriptors(mlir::Operation *root);
+
 } // namespace ame
 } // namespace buddy
 

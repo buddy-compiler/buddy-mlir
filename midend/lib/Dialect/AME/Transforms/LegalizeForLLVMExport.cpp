@@ -19,6 +19,7 @@
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "llvm/Support/RISCVXAME.h"
 
 using namespace mlir;
 using namespace buddy::ame;
@@ -86,9 +87,28 @@ public:
   }
 };
 
+/// Check one AME type against the profile selected for lowering.
+static LogicalResult verifyProfile(Operation *op, Type type, StringRef target,
+                                   const llvm::RISCV::XAMEProfile &profile) {
+  auto ztt = dyn_cast<LLVM::LLVMTargetExtType>(type);
+  if (!ztt || !(isValidZTTType(ztt, "riscv.ztt.matrix") ||
+                isValidZTTType(ztt, "riscv.ztt.acc")))
+    return success();
+  unsigned side = ztt.getIntParams()[0];
+  if (side != profile.TileSide)
+    return op->emitOpError("uses an AME type of shape ")
+           << side << "x" << side << ", but the " << target
+           << " profile requires " << profile.TileSide << "x"
+           << profile.TileSide;
+  return success();
+}
+
 struct LegalizeAMEForLLVMExport
     : public PassWrapper<LegalizeAMEForLLVMExport, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LegalizeAMEForLLVMExport)
+  LegalizeAMEForLLVMExport() = default;
+  LegalizeAMEForLLVMExport(const LegalizeAMEForLLVMExport &other)
+      : PassWrapper(other) {}
 
   StringRef getArgument() const final { return "lower-ame"; }
   StringRef getDescription() const final {
@@ -100,6 +120,9 @@ struct LegalizeAMEForLLVMExport
   }
 
   void runOnOperation() override {
+    if (failed(verifyInput()))
+      return signalPassFailure();
+
     LLVMConversionTarget target(getContext());
     configureAMELegalizeForExportTarget(target);
     // Other dialects are lowered by their own passes. Every AME operation
@@ -113,6 +136,40 @@ struct LegalizeAMEForLLVMExport
                                       std::move(patterns))))
       signalPassFailure();
   }
+
+private:
+  /// These checks depend on the profile or on other operations, so they do not
+  /// belong in the operation verifiers.
+  LogicalResult verifyInput() {
+    if (!target.getValue().empty() && target != "generic" && target != "gem5")
+      return getOperation().emitError("unsupported AME target: ")
+             << target << "; expected generic or gem5";
+
+    if (failed(verifyZTTTypes(getOperation())))
+      return failure();
+
+    bool valid = true;
+    if (!target.getValue().empty()) {
+      const auto profile = llvm::RISCV::getXAMEProfile(target == "gem5");
+      getOperation().walk([&](Operation *op) {
+        if (!isa_and_nonnull<AMEDialect>(op->getDialect()))
+          return;
+        SmallVector<Type> types(op->getOperandTypes());
+        llvm::append_range(types, op->getResultTypes());
+        for (Type type : types)
+          if (failed(verifyProfile(op, type, target.getValue(), profile))) {
+            valid = false;
+            return;
+          }
+      });
+    }
+    return success(succeeded(verifyDescriptors(getOperation())) && valid);
+  }
+
+  Option<std::string> target{
+      *this, "target",
+      llvm::cl::desc("Check AME types against an XAME profile: generic (8x8) "
+                     "or gem5 (4x4). By default no profile is checked")};
 };
 
 } // namespace
