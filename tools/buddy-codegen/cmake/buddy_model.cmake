@@ -749,11 +749,20 @@ function(buddy_add_model)
         "${MDL_LOCAL_MODEL_ENV}=${MDL_LOCAL_MODEL}")
     endif()
 
+    # and the HuggingFace config it reads, so that an edited one is read
+    # again (the import depends on the config generated from it)
+    set(_gen_config_deps "${MDL_SPEC}" "${BUDDY_CODEGEN_DIR}/gen_config.py")
+    if(MDL_HF_CONFIG)
+      list(APPEND _gen_config_deps "${MDL_HF_CONFIG}")
+    elseif(MDL_LOCAL_MODEL AND EXISTS "${MDL_LOCAL_MODEL}/config.json")
+      list(APPEND _gen_config_deps "${MDL_LOCAL_MODEL}/config.json")
+    endif()
+
     add_custom_command(
       OUTPUT  "${GEN_CONFIG}"
       COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}"
       COMMAND ${GEN_CONFIG_CMD}
-      DEPENDS "${MDL_SPEC}" "${BUDDY_CODEGEN_DIR}/gen_config.py"
+      DEPENDS ${_gen_config_deps}
       COMMENT "[${MDL_NAME}] Generating config.json from ${MDL_SPEC}"
       VERBATIM
     )
