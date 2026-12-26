@@ -1481,13 +1481,15 @@ lowerBatchMatmulLikeToVIR(Operation *op, PatternRewriter &rewriter, Value a,
     return rewriter.notifyMatchFailure(
         op, "expected matching floating-point element types");
 
+  // Like rank-2 matmul, keep dynamic loop bounds outside vir.set_vl so
+  // they remain available when the vector lowering rewrites the region.
   Value n = dimOrConstant(rewriter, loc, c, 2);
-  buddy::vir::SetVLOp setVl = createSetVLRegion(rewriter, loc, n);
-  Value c0 = arith::ConstantIndexOp::create(rewriter, loc, 0);
   Value batchVal = dimOrConstant(rewriter, loc, c, 0);
   Value mVal = dimOrConstant(rewriter, loc, c, 1);
   Value kVal = dimOrConstant(rewriter, loc, a, transposeA ? 1 : 2);
 
+  buddy::vir::SetVLOp setVl = createSetVLRegion(rewriter, loc, n);
+  Value c0 = arith::ConstantIndexOp::create(rewriter, loc, 0);
   Value bForLoad = b;
   if (transposeB) {
     SmallVector<int64_t> permutation = {0, 2, 1};
@@ -3105,24 +3107,21 @@ struct LinalgContractionNamedToVIRPattern : public RewritePattern {
                                        matmul.getOutputs()[0],
                                        /*transposeA=*/false,
                                        /*transposeB=*/true);
-    if (auto batch = dyn_cast<linalg::BatchMatmulOp>(op))
-      return lowerBatchMatmulLikeToVIR(op, rewriter, batch.getInputs()[0],
-                                       batch.getInputs()[1],
-                                       batch.getOutputs()[0],
-                                       /*transposeA=*/false,
-                                       /*transposeB=*/false);
-    if (auto batch = dyn_cast<linalg::BatchMatmulTransposeAOp>(op))
-      return lowerBatchMatmulLikeToVIR(op, rewriter, batch.getInputs()[0],
-                                       batch.getInputs()[1],
-                                       batch.getOutputs()[0],
-                                       /*transposeA=*/true,
-                                       /*transposeB=*/false);
-    if (auto batch = dyn_cast<linalg::BatchMatmulTransposeBOp>(op))
-      return lowerBatchMatmulLikeToVIR(op, rewriter, batch.getInputs()[0],
-                                       batch.getInputs()[1],
-                                       batch.getOutputs()[0],
-                                       /*transposeA=*/false,
-                                       /*transposeB=*/true);
+    if (auto batch = dyn_cast<linalg::BatchMatmulOp>(op)) {
+      // Transposed batch matmuls share the same op. Either input may
+      // interchange its last two dimensions, leaving the batch axis intact.
+      auto maps = batch.getIndexingMapsArray();
+      auto defaults =
+          linalg::BatchMatmulOp::getDefaultIndexingMaps(rewriter.getContext());
+      bool transposeA = maps[0] == defaults[0].getSubMap({0, 2, 1});
+      bool transposeB = maps[1] == defaults[1].getSubMap({0, 2, 1});
+      if ((!transposeA && maps[0] != defaults[0]) ||
+          (!transposeB && maps[1] != defaults[1]) || maps[2] != defaults[2])
+        return rewriter.notifyMatchFailure(op, "unsupported batch matmul maps");
+      return lowerBatchMatmulLikeToVIR(
+          op, rewriter, batch.getInputs()[0], batch.getInputs()[1],
+          batch.getOutputs()[0], transposeA, transposeB);
+    }
     if (auto contract = dyn_cast<linalg::ContractOp>(op))
       return lowerBatchMatmulLikeToVIR(op, rewriter, contract.getInputs()[0],
                                        contract.getInputs()[1],

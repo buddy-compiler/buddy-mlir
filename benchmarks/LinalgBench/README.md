@@ -51,6 +51,13 @@ elementwise-style ops.  Convolution, pooling, and quantized generic reductions
 currently lower through scalar loops with an explicit VIR output touch; the
 matmul-like named ops use coarse-grained VIR vector lowering.
 
+The `batch_matmul_transpose_a` and `batch_matmul_transpose_b` cases use
+`linalg.batch_matmul` with explicit indexing maps.  The first reads
+`A[batch, k, m]` and the second reads `B[batch, n, k]`.  The benchmark fills
+each input with a constant, so the first output alone cannot confirm the
+transpose.  The [VIR regression test](../../tests/Conversion/LinalgToVIR/linalg-batch-matmul-transpose-to-vir.mlir)
+checks all four layouts with distinct rows in two batches.
+
 ## Layout
 
 ```text
