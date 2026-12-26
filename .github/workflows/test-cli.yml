@@ -31,20 +31,12 @@ env:
 jobs:
   run:
     name: Build and run the models (${{ matrix.arch }})
-    runs-on:
-      - self-hosted
-      - ${{ matrix.arch }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: x64
-            llvm_src: "$HOME/actions-runner/workspace/llvm-project"
-            llvm_build_root: "$HOME/actions-runner/workspace/llvm-cache"
-          - arch: riscv64
-            llvm_src: "$HOME/src/llvm-project"
-            llvm_build_root: "$HOME/llvm-cache"
+        arch: [x64, riscv64]
+    runs-on: ${{ matrix.arch == 'riscv64' && fromJSON('["rva23", "xlarge"]') || fromJSON(format('["self-hosted", "{0}"]', matrix.arch)) }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -52,11 +44,11 @@ jobs:
           fetch-depth: 300
 
       - uses: ./.github/actions/checkout_llvm
-        with:
-          llvm-src: ${{ matrix.llvm_src }}
 
-      - uses: astral-sh/setup-uv@f98e06938123ccabd21905ea5d0069192241f9f1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: latest-known
+          require-checksums: "true"
           python-version: "3.12"
           activate-environment: "true"
           no-project: "true"
@@ -67,8 +59,6 @@ jobs:
         uses: ./.github/actions/ci-common
         with:
           arch: ${{ matrix.arch }}
-          llvm-src: ${{ matrix.llvm_src }}
-          llvm-build-root: ${{ matrix.llvm_build_root }}
 
       - name: check bge_m3
         run: |

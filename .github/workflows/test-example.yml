@@ -3,8 +3,46 @@ name: test-examples
 on:
   push:
     branches: [ main ]
+    paths:
+      - "examples/**"
+      - "frontend/**"
+      - "midend/**"
+      - "models/**"
+      - "runtime/**"
+      - "thirdparty/**"
+      - "tools/**"
+      - "cmake/**"
+      - "patches/**"
+      - "scripts/**"
+      - ".github/actions/**"
+      - ".github/scripts/test_examples.sh"
+      - ".github/workflows/test-example.yml"
+      - "CMakeLists.txt"
+      - "pyproject.toml"
+      - "requirements.txt"
+      - "setup.py"
+      - "llvm"
   pull_request:
     branches: [ main ]
+    paths:
+      - "examples/**"
+      - "frontend/**"
+      - "midend/**"
+      - "models/**"
+      - "runtime/**"
+      - "thirdparty/**"
+      - "tools/**"
+      - "cmake/**"
+      - "patches/**"
+      - "scripts/**"
+      - ".github/actions/**"
+      - ".github/scripts/test_examples.sh"
+      - ".github/workflows/test-example.yml"
+      - "CMakeLists.txt"
+      - "pyproject.toml"
+      - "requirements.txt"
+      - "setup.py"
+      - "llvm"
   workflow_dispatch:
 
 permissions:
@@ -12,14 +50,14 @@ permissions:
 
 jobs:
   test:
-    name: Example Test (${{ matrix.os }}-${{ matrix.arch }}-py${{ matrix.python }})
+    name: Example Test (${{ matrix.arch == 'arm64' && 'macos' || 'linux' }}-${{ matrix.arch }}-py${{ matrix.python }})
     timeout-minutes: 360
     env:
       # Speedup hf download
       HF_ENDPOINT: https://hf-mirror.com
 
     concurrency:
-      group: ${{ github.workflow }}-${{ github.event.number || github.ref }}-${{ matrix.os }}-${{ matrix.arch }}-py${{ matrix.python }}
+      group: ${{ github.workflow }}-${{ github.event.number || github.ref }}-${{ matrix.arch }}-py${{ matrix.python }}
       cancel-in-progress: true
 
     strategy:
@@ -27,23 +65,8 @@ jobs:
       matrix:
         arch: [x64, arm64, riscv64]
         python: ["3.12"]
-        include:
-          - arch: x64
-            os: linux
-            llvm_src: "$HOME/actions-runner/workspace/llvm-project"
-            llvm_build_root: "$HOME/actions-runner/workspace/llvm-cache"
-          - arch: arm64
-            os: macos
-            llvm_src: "$HOME/actions-runner/workspace/llvm-project"
-            llvm_build_root: "$HOME/actions-runner/workspace/llvm-cache"
-          - arch: riscv64
-            os: linux
-            llvm_src: "$HOME/src/llvm-project"
-            llvm_build_root: "$HOME/llvm-cache"
 
-    runs-on:
-      - self-hosted
-      - ${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'riscv64' && fromJSON('["rva23", "xlarge"]') || fromJSON(format('["self-hosted", "{0}"]', matrix.arch)) }}
 
     steps:
       - name: Print target
@@ -61,12 +84,12 @@ jobs:
 
       - name: Checkout LLVM submodule
         uses: ./.github/actions/checkout_llvm
-        with:
-          llvm-src: ${{ matrix.llvm_src }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@f98e06938123ccabd21905ea5d0069192241f9f1
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: latest-known
+          require-checksums: "true"
           python-version: ${{ matrix.python }}
           activate-environment: "true"
           no-project: "true"
@@ -78,8 +101,6 @@ jobs:
         uses: ./.github/actions/ci-common
         with:
           arch: ${{ matrix.arch }}
-          llvm-src: ${{ matrix.llvm_src }}
-          llvm-build-root: ${{ matrix.llvm_build_root }}
 
       - name: Run example tests
         continue-on-error: ${{ matrix.arch == 'arm64' }}

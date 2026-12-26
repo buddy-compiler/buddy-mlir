@@ -122,7 +122,7 @@ if [ -z "${IN_DOCKER:-}" ]; then
   git -C "${HOST_LLVM_SRC}" checkout -f "${LLVM_COMMIT}"
   git -C "${HOST_LLVM_SRC}" reset --hard HEAD
   git -C "${HOST_LLVM_SRC}" clean -fdx
-  "${REPO_ROOT}/scripts/apply_llvm_patches.sh" "${HOST_LLVM_SRC}"
+  "${REPO_ROOT}/scripts/_apply_llvm_patches.sh" "${HOST_LLVM_SRC}"
 
   # Containers on the default bridge cannot resolve mirrors.almalinux.org
   # (dnf fails with "Couldn't resolve host name"): on the x64 runner host,
@@ -190,6 +190,7 @@ if [ -z "${IN_DOCKER:-}" ]; then
     -e PY_TAG="${PY_TAG}" \
     -e BUDDY_PACKAGE_VERSION="${VERSION}" \
     -e LLVM_CACHE_MODE="${LLVM_CACHE_MODE}" \
+    -e SKIP_ARCHIVE="${SKIP_ARCHIVE:-0}" \
     -e BUDDY_HASH="${BUDDY_HASH}" \
     -e LLVM_HASH="${LLVM_HASH}" \
     -e MANYLINUX_TAG="${MANYLINUX_TAG}" \
@@ -379,106 +380,24 @@ else
   # LLVM configure/build/install
   # ---------------------------------------------------------------------------
 
-
-  # necessary for triton-riscv
-  install_llvm_lit() {
-    local prefix="$1"
-    local lit_src="${WORKSPACE_LLVM_SRC}/llvm/utils/lit"
-    local lit_build_src="/tmp/llvm-lit-src"
-    local lit_packages="${prefix}/python-packages"
-
-    mkdir -p "${prefix}/bin"
-    test -d "${lit_src}" || {
-      echo "error: LLVM lit source package not found: ${lit_src}" >&2
-      exit 1
-    }
-    rm -rf "${lit_packages}"
-    rm -rf "${lit_build_src}"
-    cp -a "${lit_src}" "${lit_build_src}"
-    "$PYBIN" -m pip install --no-deps --no-compile --target "${lit_packages}" "${lit_build_src}"
-    test -d "${lit_packages}/lit" || {
-      echo "error: installed lit package not found: ${lit_packages}/lit" >&2
-      exit 1
-    }
-    cat > "${prefix}/bin/lit" <<'EOF'
-#!/usr/bin/env python3
-import os
-import sys
-
-prefix = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(prefix, "python-packages"))
-
-from lit.main import main
-
-main()
-EOF
-    chmod +x "${prefix}/bin/lit"
-    cp -a "${prefix}/bin/lit" "${prefix}/bin/llvm-lit"
-  }
-
-  # The install is packaged and downloaded by every downstream, and most of it
-  # is developer tooling nobody links against. Drop those and strip the rest so
-  # the tarball fits in one release asset: unstripped, the riscv64 one is over
-  # GitHub's 2 GiB limit. Keep every tool the build or the tests reach for.
-  # Downstream links against the libraries and headers, so the archive only
-  # needs the gathered binaries stripped and the MLIR Python bindings left out.
-  # Work on a copy: the install directory is cached across runs, and stripping it
-  # in place makes the next run's RPATH install step fail on the stripped files.
-  slim_llvm_copy() {
-    local staging="$1"
-    rm -rf "${staging}"
-    cp -a "${LLVM_INSTALL_DIR}" "${staging}"
-    find "${staging}/bin" -type f -perm -u+x \
-      -exec strip --strip-all {} + 2>/dev/null || true
-    find "${staging}/lib" -maxdepth 1 -name "*.so*" -type f \
-      -exec strip --strip-unneeded {} + 2>/dev/null || true
-    rm -rf "${staging}/python_packages"
-  }
-
-  package_llvm_install() {
-    LLVM_VERSION_FILE="$(find "${LLVM_INSTALL_DIR}" -path '*/cmake/llvm/LLVMConfigVersion.cmake' | head -n 1)"
-    LLVM_PACKAGE_VERSION="$(sed -nE 's/^[[:space:]]*set\(PACKAGE_VERSION[[:space:]]+"([^"]+)".*/\1/p' "${LLVM_VERSION_FILE}" | head -n 1)"
-    LLVM_PACKAGE_VERSION="${LLVM_PACKAGE_VERSION:-unknown}"
-    LLVM_TAR_NAME="llvm-${LLVM_PACKAGE_VERSION}-${ARTIFACT_SUFFIX}.tar.zst"
-    LLVM_TAR_TMP="${BUDDY_BUILD_DIR}/${LLVM_TAR_NAME}"
-    slim_llvm_copy "${LLVM_BUILD_DIR}/dist-slim"
-    tar -C "${LLVM_BUILD_DIR}/dist-slim" -cf - . \
-      | zstd -q -19 --long=27 -T0 -o "${LLVM_TAR_TMP}"
-    rm -rf "${LLVM_BUILD_DIR}/dist-slim"
-    mv -f "${LLVM_TAR_TMP}" "${ARTIFACT_DIR}/${LLVM_TAR_NAME}"
-  }
-
   stage_llvm_runtime_libs_for_tests() {
     mkdir -p "${LLVM_BUILD_DIR}/lib"
     cp -a "${LLVM_INSTALL_DIR}/lib/${LLVM_RUNTIME_LIBDIR}"/libomp*.so* "${LLVM_BUILD_DIR}/lib/"
   }
 
+  # The LLVM build/install/slim/package recipe is shared with ci-common's
+  # ephemeral LLVM cache via scripts/_build_llvm.sh.
   build_llvm() {
-    LLVM_RUNTIMES_CMAKE_ARGS=()
-    if [ -n "${LLVM_RUNTIMES_CMAKE_ARGS_VALUE}" ]; then
-      LLVM_RUNTIMES_CMAKE_ARGS+=("-DRUNTIMES_CMAKE_ARGS=${LLVM_RUNTIMES_CMAKE_ARGS_VALUE}")
-    fi
-    cmake -G Ninja -S "${WORKSPACE_LLVM_SRC}/llvm" -B "${LLVM_BUILD_DIR}" \
-      -DLLVM_ENABLE_PROJECTS="${LLVM_PROJECTS}" \
-      -DLLVM_ENABLE_RUNTIMES="${LLVM_RUNTIMES}" \
-      "${LLVM_RUNTIMES_CMAKE_ARGS[@]}" \
-      -DLLVM_TARGETS_TO_BUILD="${LLVM_TARGETS}" \
-      -DLLVM_ENABLE_ASSERTIONS=OFF \
-      -DLLVM_ENABLE_DUMP=ON \
-      -DCMAKE_BUILD_TYPE=RELEASE \
-      -DMLIR_ENABLE_BINDINGS_PYTHON=ON \
-      -DMLIR_ENABLE_PYTHON_STABLE_ABI=ON \
-      -DLLVM_INSTALL_UTILS=ON \
-      -DPython3_EXECUTABLE="$PYBIN" \
-      -DPython_EXECUTABLE="$PYBIN" \
-      -DCMAKE_INSTALL_PREFIX="${LLVM_INSTALL_DIR}"
-    ccache -z || true
-    ninja -C "${LLVM_BUILD_DIR}" check-clang check-mlir check-openmp || true
-    ccache -s || true
-    cmake --build "${LLVM_BUILD_DIR}" --target install -j
-    install_llvm_lit "${LLVM_INSTALL_DIR}"
-    package_llvm_install
-    printf 'ready\n' > "${LLVM_STAMP_FILE}"
+    LLVM_SRC="${WORKSPACE_LLVM_SRC}" \
+    LLVM_BUILD_TREE="${LLVM_BUILD_DIR}" \
+    LLVM_INSTALL_DIR="${LLVM_INSTALL_DIR}" \
+    PYTHON="${PYBIN}" \
+    LLVM_RUNTIMES_CMAKE_ARGS="${LLVM_RUNTIMES_CMAKE_ARGS_VALUE}" \
+    LLVM_CHECK_REQUIRED=0 \
+    SKIP_ARCHIVE="${SKIP_ARCHIVE:-0}" \
+    LLVM_ARCHIVE_DIR="${ARTIFACT_DIR}" \
+    LLVM_ARTIFACT_SUFFIX="${ARTIFACT_SUFFIX}" \
+      bash "${WORKSPACE}/scripts/_build_llvm.sh"
   }
 
   case "${LLVM_CACHE_MODE}" in
@@ -561,10 +480,14 @@ EOF
   "$PYBIN" -m build --wheel --outdir "${ARTIFACT_DIR}" $PWD
   auditwheel repair "${ARTIFACT_DIR}"/buddy-${BUDDY_PACKAGE_VERSION}-${PYTHON_WHEEL_TAG}-linux_*.whl -w "${ARTIFACT_DIR}"
 
-  BUDDY_TAR_NAME="buddy-${BUDDY_PACKAGE_VERSION}-${ARTIFACT_SUFFIX}.tar.zst"
-  BUDDY_TAR_TMP="${BUDDY_BUILD_DIR}/${BUDDY_TAR_NAME}"
-  tar -C "${BUDDY_INSTALL_DIR}" -cf - . | zstd -q -19 --long=27 -T0 -o "${BUDDY_TAR_TMP}"
-  mv -f "${BUDDY_TAR_TMP}" "${ARTIFACT_DIR}/${BUDDY_TAR_NAME}"
+  if [ "${SKIP_ARCHIVE:-0}" = "1" ]; then
+    echo "Skipping Buddy archive packaging (SKIP_ARCHIVE=1)"
+  else
+    BUDDY_TAR_NAME="buddy-${BUDDY_PACKAGE_VERSION}-${ARTIFACT_SUFFIX}.tar.zst"
+    BUDDY_TAR_TMP="${BUDDY_BUILD_DIR}/${BUDDY_TAR_NAME}"
+    tar -C "${BUDDY_INSTALL_DIR}" -cf - . | zstd -q -19 --long=27 -T0 -o "${BUDDY_TAR_TMP}"
+    mv -f "${BUDDY_TAR_TMP}" "${ARTIFACT_DIR}/${BUDDY_TAR_NAME}"
+  fi
 
   # ---------------------------------------------------------------------------
   # Cache pruning and final summary

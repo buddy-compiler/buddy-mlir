@@ -45,7 +45,7 @@ jobs:
         # the `llvm` symlink `make host` reads must be created after it.
         run: |
           set -euo pipefail
-          src="$HOME/actions-runner/workspace/llvm-project"
+          src="$HOME/src/llvm-project"
           mkdir -p "$HOME/buddy-cross-cache" "$(dirname "$src")"
           echo "CACHE_ROOT=$HOME/buddy-cross-cache" >> "$GITHUB_ENV"
           echo "LLVM_SRC=$src" >> "$GITHUB_ENV"
@@ -56,8 +56,6 @@ jobs:
           fetch-depth: 300
 
       - uses: ./.github/actions/checkout_llvm
-        with:
-          llvm-src: ${{ env.LLVM_SRC }}
 
       - name: Link the cached LLVM source
         run: |
@@ -65,8 +63,10 @@ jobs:
           rm -rf llvm
           ln -s "$LLVM_SRC" llvm
 
-      - uses: astral-sh/setup-uv@f98e06938123ccabd21905ea5d0069192241f9f1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: latest-known
+          require-checksums: "true"
           python-version: "3.12"
           activate-environment: "true"
           no-project: "true"
@@ -117,7 +117,7 @@ jobs:
   run:
     name: Run the cross-compiled packages
     needs: cross
-    runs-on: [ self-hosted, riscv64 ]
+    runs-on: [rva23, xlarge]
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v6
@@ -126,11 +126,11 @@ jobs:
           fetch-depth: 300
 
       - uses: ./.github/actions/checkout_llvm
-        with:
-          llvm-src: $HOME/src/llvm-project
 
-      - uses: astral-sh/setup-uv@f98e06938123ccabd21905ea5d0069192241f9f1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: latest-known
+          require-checksums: "true"
           python-version: "3.12"
           activate-environment: "true"
           no-project: "true"
@@ -142,8 +142,6 @@ jobs:
         uses: ./.github/actions/ci-common
         with:
           arch: riscv64
-          llvm-src: $HOME/src/llvm-project
-          llvm-build-root: $HOME/llvm-cache
 
       - uses: actions/download-artifact@v4
         with:
