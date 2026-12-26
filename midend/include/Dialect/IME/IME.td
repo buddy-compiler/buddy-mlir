@@ -125,10 +125,12 @@ def GemmF16Op : IME_Op<"gemm_f16"> {
   let description = [{
     Computes an 8x32 block of C += A*B. A is packed as [M/8][K/8][8][8],
     B is a single [K/8][4][8][8] panel, and C is contiguous row-major F16.
+    For a blocked reduction, a 4x64 F32 destination with n=32 and
+    row=column=0 holds the four 8x8 partial sums in register order.
     Four 8x8 FP32 accumulators remain in registers across the K reduction.
-    Requires A100 VLEN=1024, M%8=0, K%8=0 and N%32=0.
+    Requires A100 VLEN=1024, K%8=0 and a complete 8x32 output tile.
   }];
-  let arguments = (ins MemRefRankOf<[F16], [2]>:$vd,
+  let arguments = (ins MemRefRankOf<[F16, F32], [2]>:$vd,
                        MemRefRankOf<[F16], [1]>:$vs1,
                        MemRefRankOf<[F16], [1]>:$vs2,
                        Index:$row, Index:$column, I64Attr:$k, I64Attr:$n);

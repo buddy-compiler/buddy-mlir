@@ -49,8 +49,10 @@
 //===----------------------------------------------------------------------===//
 
 #define _GNU_SOURCE
+#include "BuddySpacemitPanels.h"
 #include <fcntl.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,6 +84,12 @@ typedef struct {
 
 static char *regionBase[MAX_REGIONS];
 static size_t regionBytes[MAX_REGIONS];
+// A region borrowed by the legacy model-lifetime API stays reserved (-1).
+// Transient scratch users can independently lease either half of a region.
+// Once used for scratch, a region cannot later appear to a legacy reader
+// whose earlier attempt to initialize the region returned zero.
+enum { ScratchMode = 4, BusyHalves = 3 };
+static atomic_int regionUse[MAX_REGIONS];
 static int numRegions;
 static int cpuRegion[MAX_CPUS]; // -1: no TCM for this CPU
 // The open /dev/tcm (it holds the lock) and its mapping, while in use.
@@ -171,6 +179,10 @@ API int64_t _mlir_ciface_buddy_spacemit_tcm_pair(int64_t region,
   if (region < 0 || region >= numRegions || region >= regions ||
       (size_t)bytes > regionBytes[region])
     return 0;
+  int expected = 0;
+  if (!atomic_compare_exchange_strong(&regionUse[region], &expected, -1) &&
+      expected != -1)
+    return 0;
   return (int64_t)(intptr_t)regionBase[region];
 }
 
@@ -181,4 +193,52 @@ API int64_t _mlir_ciface_buddy_spacemit_tcm_here(int64_t regions,
   if (cpu < 0 || cpu >= MAX_CPUS)
     return 0;
   return _mlir_ciface_buddy_spacemit_tcm_pair(cpuRegion[cpu], regions, bytes);
+}
+
+static int currentRegion(void) {
+  int cpu = sched_getcpu();
+  return cpu >= 0 && cpu < MAX_CPUS ? cpuRegion[cpu] : -1;
+}
+
+// Return contiguous scratch for one or more equal-sized panel slots. The
+// caller owns them until release, even if the OS migrates the calling thread.
+API void _mlir_ciface_buddy_spacemit_acquire_panels(ByteBuffer *out,
+                                                    int64_t slotBytes,
+                                                    int64_t slots) {
+  if (slotBytes <= 0 || slots <= 0 || slotBytes > INT64_MAX / slots ||
+      (uint64_t)(slotBytes * slots) > SIZE_MAX)
+    abort();
+  size_t bytes = (size_t)(slotBytes * slots);
+  char *data = NULL;
+  int region = currentRegion();
+  if (region >= 0 && bytes <= regionBytes[region] / 2) {
+    int use = atomic_load(&regionUse[region]);
+    while (use >= 0 && (use & BusyHalves) != BusyHalves) {
+      int half = (use & 1) ? 1 : 0;
+      if (atomic_compare_exchange_weak(&regionUse[region], &use,
+                                       use | ScratchMode | (1 << half))) {
+        data = regionBase[region] + half * (regionBytes[region] / 2);
+        break;
+      }
+    }
+  }
+  if (!data) {
+    void *heap;
+    if (posix_memalign(&heap, 64, bytes))
+      abort();
+    data = heap;
+  }
+  *out = (ByteBuffer){data, data, 0, (int64_t)bytes, 1};
+}
+
+API void _mlir_ciface_buddy_spacemit_release_panels(ByteBuffer *buffer) {
+  char *data = buffer->allocated;
+  for (int r = 0; r < numRegions; ++r) {
+    for (int half = 0; half < 2; ++half)
+      if (data == regionBase[r] + half * (regionBytes[r] / 2)) {
+        atomic_fetch_and(&regionUse[r], ~(1 << half));
+        return;
+      }
+  }
+  free(data);
 }
