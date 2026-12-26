@@ -18,7 +18,20 @@
 #define AME_AMEDIALECT_H
 
 #include "mlir/IR/Dialect.h"
+#include "mlir/IR/Operation.h"
 
 #include "AME/AMEDialect.h.inc"
+
+namespace buddy::ame {
+
+/// Returns true if `type` is the ZTT target-extension type called `name` and
+/// its parameters are accepted by LLVM for at least one XAME profile.
+bool isValidZTTType(mlir::Type type, llvm::StringRef name);
+
+/// Checks the operand types of mcolgather.ew and mrowgather.ew. Also used for
+/// the `ame.intr` forms, whose operand types are not constrained by ODS.
+llvm::LogicalResult verifyGatherTypes(mlir::Operation *op);
+
+} // namespace buddy::ame
 
 #endif // AME_AMEDIALECT_H

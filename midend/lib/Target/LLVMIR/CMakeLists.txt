@@ -5,6 +5,7 @@ set(LLVM_OPTIONAL_SOURCES
   )
 
 set(LinkedLibs
+  BuddyAMETransforms
   BuddyRVVToLLVMIRTranslation
   BuddyGemminiToLLVMIRTranslation
   MLIRIMEToLLVMIRTranslation

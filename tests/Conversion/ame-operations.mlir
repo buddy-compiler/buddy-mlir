@@ -1946,10 +1946,11 @@ llvm.func @mzero_2d_m(%arg0: !m) -> !m {
 // PARSE-LABEL: llvm.func @mzero_2d_m(
 // PARSE: ame.mzero.2d.m %{{.*}} : (
 
-// Independent source overloads are valid; only the passthrough destination and
-// result must match. Narrow scalar overloads retain their LLVM IR signatures.
+// Independent source overloads are valid unless an operation requires matching
+// types. Narrow scalar overloads retain their LLVM IR signatures.
 !m8 = !llvm.target<"riscv.ztt.matrix", i8, 8, 8>
 !m16 = !llvm.target<"riscv.ztt.matrix", i16, 8, 8>
+!m64 = !llvm.target<"riscv.ztt.matrix", i64, 8, 8>
 
 llvm.func @mconv_mixed(%dst: !m, %src: !m8) -> !m {
   %result = ame.mconv.ew %dst, %src : (!m, !m8) -> !m
@@ -1959,6 +1960,12 @@ llvm.func @mconv_mixed(%dst: !m, %src: !m8) -> !m {
 llvm.func @mmulacc_mixed(%dst: !a, %lhs: !m8, %rhs: !m16) -> !a {
   %result = ame.mmulacc.2d %dst, %lhs, %rhs : (!a, !m8, !m16) -> !a
   llvm.return %result : !a
+}
+
+// The index matrix may have a different integer element type.
+llvm.func @mcolgather_mixed_index(%dst: !m, %src: !m, %index: !m64) -> !m {
+  %result = ame.mcolgather.ew %dst, %src, %index : (!m, !m, !m64) -> !m
+  llvm.return %result : !m
 }
 
 llvm.func @acquire_i8(%request: i8) -> i8 {
@@ -1980,6 +1987,8 @@ llvm.func @acquire_i32(%request: i32) -> i32 {
 // PARSE: ame.mconv.ew %{{.*}} : (
 // PARSE-LABEL: llvm.func @mmulacc_mixed(
 // PARSE: ame.mmulacc.2d %{{.*}} : (
+// PARSE-LABEL: llvm.func @mcolgather_mixed_index(
+// PARSE: ame.mcolgather.ew %{{.*}} : (
 // PARSE-LABEL: llvm.func @acquire_i8(
 // PARSE: ame.acquire %{{.*}} : (i8) -> i8
 // PARSE-LABEL: llvm.func @acquire_i16(
@@ -1991,6 +2000,8 @@ llvm.func @acquire_i32(%request: i32) -> i32 {
 // LOWER: llvm.call_intrinsic "llvm.riscv.ztt.mconv.ew"
 // LOWER-LABEL: llvm.func @mmulacc_mixed(
 // LOWER: llvm.call_intrinsic "llvm.riscv.ztt.mmulacc.2d"
+// LOWER-LABEL: llvm.func @mcolgather_mixed_index(
+// LOWER: llvm.call_intrinsic "llvm.riscv.ztt.mcolgather.ew"
 // LOWER-LABEL: llvm.func @acquire_i8(
 // LOWER: llvm.call_intrinsic "llvm.riscv.ztt.ame.acquire"
 // LOWER-LABEL: llvm.func @acquire_i16(
@@ -2002,6 +2013,8 @@ llvm.func @acquire_i32(%request: i32) -> i32 {
 // LLVM: call target("riscv.ztt.matrix", i32, 8, 8) @llvm.riscv.ztt.mconv.ew.triscv.ztt.matrix_i32_8_8t.triscv.ztt.matrix_i8_8_8t(
 // LLVM-LABEL: define target("riscv.ztt.acc", i32, 8, 8) @mmulacc_mixed(
 // LLVM: call target("riscv.ztt.acc", i32, 8, 8) @llvm.riscv.ztt.mmulacc.2d.triscv.ztt.acc_i32_8_8t.triscv.ztt.matrix_i8_8_8t.triscv.ztt.matrix_i16_8_8t(
+// LLVM-LABEL: define target("riscv.ztt.matrix", i32, 8, 8) @mcolgather_mixed_index(
+// LLVM: call target("riscv.ztt.matrix", i32, 8, 8) @llvm.riscv.ztt.mcolgather.ew.triscv.ztt.matrix_i32_8_8t.triscv.ztt.matrix_i32_8_8t.triscv.ztt.matrix_i64_8_8t(
 // LLVM-LABEL: define i8 @acquire_i8(
 // LLVM: call i8 @llvm.riscv.ztt.ame.acquire.i8(
 // LLVM-LABEL: define i16 @acquire_i16(
@@ -2013,6 +2026,8 @@ llvm.func @acquire_i32(%request: i32) -> i32 {
 // ASM: mconv.ew
 // ASM-LABEL: mmulacc_mixed:
 // ASM: mmulacc.2d
+// ASM-LABEL: mcolgather_mixed_index:
+// ASM: mcolgather.ew
 // ASM-LABEL: acquire_i8:
 // ASM: ame.acquire
 // ASM-LABEL: acquire_i16:

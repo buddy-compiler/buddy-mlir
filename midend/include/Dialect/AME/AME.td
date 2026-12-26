@@ -56,17 +56,17 @@ def AME_Dialect : Dialect {
 // AME Types and Operation Base Class
 //===----------------------------------------------------------------------===//
 
+// Match the shapes, element widths and register groups accepted by LLVM. Which
+// profile (8x8 or 4x4) is in use is only known when lowering.
 def AME_Matrix : Type<
-  And<[LLVM_AnyTargetExt.predicate,
-       CPred<"::llvm::cast<::mlir::LLVM::LLVMTargetExtType>($_self)"
-             ".getExtTypeName() == \"riscv.ztt.matrix\"">]>,
-  "AME matrix target-extension type">;
+  CPred<"::buddy::ame::isValidZTTType($_self, \"riscv.ztt.matrix\")">,
+  "AME matrix target-extension type with a valid 4x4 or 8x8 shape and element "
+  "width">;
 
 def AME_Accumulator : Type<
-  And<[LLVM_AnyTargetExt.predicate,
-       CPred<"::llvm::cast<::mlir::LLVM::LLVMTargetExtType>($_self)"
-             ".getExtTypeName() == \"riscv.ztt.acc\"">]>,
-  "AME accumulator target-extension type">;
+  CPred<"::buddy::ame::isValidZTTType($_self, \"riscv.ztt.acc\")">,
+  "AME accumulator target-extension type with a valid 4x4 or 8x8 shape and "
+  "element width">;
 
 // The backend legalizes these integer widths to architectural XLEN operands.
 def AME_Scalar : AnyTypeOf<[I8, I16, I32, I64]>;
@@ -79,8 +79,9 @@ class AME_Op<string mnemonic, list<Trait> traits = []> :
 //===----------------------------------------------------------------------===//
 // AME Instruction Operations (ZTT v0.6)
 //
-// Operand order and overloads follow IntrinsicsRISCVXAME.td. Only a destination
-// passthrough must match its result; independently overloaded sources may differ.
+// Operand order and overloads follow IntrinsicsRISCVXAME.td. A destination
+// passthrough must match its result. Independently overloaded sources may differ
+// unless an operation requires otherwise.
 // Zip/unzip pairs are represented by a single, literal LLVM struct result.
 //===----------------------------------------------------------------------===//
 
@@ -473,7 +474,7 @@ def AME_McolbcastEwXOp : AME_Op<"mcolbcast.ew.x", [AllTypesMatch<["md_in", "res"
     "$md_in `,` $rs1 `,` $ms1 attr-dict `:` functional-type(operands, results)";
 }
 
-def AME_McolgatherEwOp : AME_Op<"mcolgather.ew", [AllTypesMatch<["md_in", "res"]>]> {
+def AME_McolgatherEwOp : AME_Op<"mcolgather.ew", [AllTypesMatch<["md_in", "ms1", "res"]>]> {
   let summary = "AME element-wise column gather";
   let description = [{
     Selects the ZTT v0.6 `mcolgather.ew` instruction and returns the updated M
@@ -483,11 +484,17 @@ def AME_McolgatherEwOp : AME_Op<"mcolgather.ew", [AllTypesMatch<["md_in", "res"]
     agree with the static matrix or accumulator types; signedness, rounding,
     saturation and operation availability remain architectural runtime
     properties.
+
+    The source `ms1` must have the same type as the destination. The index
+    matrix `ms2` must have an integer element type, which may differ from the
+    data element type. Each matrix holds exactly one square, so packed element
+    types are rejected.
   }];
   let arguments = (ins AME_Matrix:$md_in, AME_Matrix:$ms1, AME_Matrix:$ms2);
   let results = (outs AME_Matrix:$res);
   let assemblyFormat =
     "$md_in `,` $ms1 `,` $ms2 attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
 }
 
 def AME_McolidEwOp : AME_Op<"mcolid.ew", [AllTypesMatch<["md_in", "res"]>]> {
@@ -2057,7 +2064,7 @@ def AME_MrowbcastEwXOp : AME_Op<"mrowbcast.ew.x", [AllTypesMatch<["md_in", "res"
     "$md_in `,` $rs1 `,` $ms1 attr-dict `:` functional-type(operands, results)";
 }
 
-def AME_MrowgatherEwOp : AME_Op<"mrowgather.ew", [AllTypesMatch<["md_in", "res"]>]> {
+def AME_MrowgatherEwOp : AME_Op<"mrowgather.ew", [AllTypesMatch<["md_in", "ms1", "res"]>]> {
   let summary = "AME element-wise row gather";
   let description = [{
     Selects the ZTT v0.6 `mrowgather.ew` instruction and returns the updated M
@@ -2067,11 +2074,17 @@ def AME_MrowgatherEwOp : AME_Op<"mrowgather.ew", [AllTypesMatch<["md_in", "res"]
     agree with the static matrix or accumulator types; signedness, rounding,
     saturation and operation availability remain architectural runtime
     properties.
+
+    The source `ms1` must have the same type as the destination. The index
+    matrix `ms2` must have an integer element type, which may differ from the
+    data element type. Each matrix holds exactly one square, so packed element
+    types are rejected.
   }];
   let arguments = (ins AME_Matrix:$md_in, AME_Matrix:$ms1, AME_Matrix:$ms2);
   let results = (outs AME_Matrix:$res);
   let assemblyFormat =
     "$md_in `,` $ms1 `,` $ms2 attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
 }
 
 def AME_MrowidEwOp : AME_Op<"mrowid.ew", [AllTypesMatch<["md_in", "res"]>]> {

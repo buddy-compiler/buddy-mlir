@@ -27,6 +27,7 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 
+#include "Dialect/AME/Transform.h"
 #include "Target/LLVMIR/Dialect/AME/AMEToLLVMIRTranslation.h"
 #include "Target/LLVMIR/Dialect/BOSCAME/BOSCAMEToLLVMIRTranslation.h"
 #ifdef BUDDY_EXTERNAL_DIALECTS
@@ -45,6 +46,12 @@ void registerBuddyToLLVMIRTranslation() {
   TranslateFromMLIRRegistration registration(
       "buddy-to-llvmir", "translate MLIR from buddy toolchain to LLVM IR",
       [](Operation *op, raw_ostream &output) {
+        // LLVM aborts on an invalid ZTT type, and `ame.intr` operations can get
+        // here without going through --lower-ame.
+        if (failed(buddy::ame::verifyZTTTypes(op)) ||
+            failed(buddy::ame::verifyDescriptors(op)))
+          return failure();
+
         llvm::LLVMContext llvmContext;
         auto llvmModule = translateModuleToLLVMIR(op, llvmContext);
         if (!llvmModule)
