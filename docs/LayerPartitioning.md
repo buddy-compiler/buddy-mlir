@@ -213,3 +213,32 @@ On the f32 DeepSeek R1 Distill Qwen 1.5B experiment:
 
 These numbers are machine- and job-count-dependent, but they show the expected
 benefit of compiling smaller graph fragments in parallel.
+
+## Planning contiguous inference stages
+
+Use `python3 tools/buddy-codegen/plan_pipeline_layers.py profile.json` to
+choose layer boundaries before exporting stages. This offline tool does not
+change compile-time graph partitioning. For example, save this JSON profile:
+
+```json
+{
+  "layer_bytes": [400, 400, 400, 400],
+  "budgets": [600, 1600],
+  "layer_costs": [1, 1, 1, 1],
+  "speeds": [1, 2]
+}
+```
+
+The result is `0:1,1:4`. Equal halves would exceed the first device's budget.
+Intervals are half-open, in device order. Count weights and KV storage in
+each layer. Subtract runtime reserves, embeddings on the first device and
+the output head on the last device from each applicable budget.
+
+Optional layer costs default to bytes. With measured layer times in ms on a
+reference device, supply relative device speeds (default 1) and fixed
+per-stage link costs in ms via `link_costs` (default 0). Set `min_first`
+when a prefix must share the embedding device. The dynamic program minimizes
+the largest stage cost (sum of layer costs divided by device speed plus link
+cost). It assumes additive costs and fixed device order. For D devices and L
+layers it takes O(D L²) time and O(D L) space. An infeasible profile fails
+without emitting a partial plan.
