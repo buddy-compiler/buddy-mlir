@@ -929,6 +929,11 @@ def derive_fp16_optimizations(spec: dict, variant: str) -> dict:
                 "A100 Prefill packing only supports 32-column panels"
             )
         prefill_shapes = list(prefill_widths)
+    tile_m = spec.get("ime_prefill_tile_m", 8)
+    if type(tile_m) is not int or tile_m not in (8, 16):
+        raise ValueError("ime_prefill_tile_m must be 8 or 16")
+    if tile_m == 16 and not prefill_shapes:
+        raise ValueError("ime_prefill_tile_m=16 requires A100 FP16 Prefill")
     kernel = spec.get("ime_decode_kernel", "gemv" if has_packing else "generic")
     vlen = spec.get("prefill_rvv_vlen_bits", 0)
     width = spec.get("prefill_rvv_vector_size", 0)
@@ -987,6 +992,8 @@ def derive_fp16_optimizations(spec: dict, variant: str) -> dict:
         }
     if prefill_widths is not None:
         result["prefill"]["ime_widths"] = prefill_widths
+    if tile_m == 16:
+        result["prefill"]["ime_tile_m"] = tile_m
     return result
 
 
