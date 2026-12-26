@@ -3,6 +3,7 @@
 import os
 import platform
 import re
+import subprocess
 
 import lit.formats
 import lit.util
@@ -135,6 +136,19 @@ tools.extend(
         ToolSubst("%PYTHON", python_executable, unresolved="ignore"),
     ]
 )
+
+# transformers with the Qwen4-MoE models (5.26 or later), which the Qwen4
+# tests trace: tests/Python/test_qwen4_moe*.py.
+try:
+    subprocess.run(
+        [python_executable, "-c", "import transformers.models.qwen4_moe"],
+        check=True,
+        capture_output=True,
+        timeout=120,
+    )
+    config.available_features.add("transformers-qwen4")
+except (OSError, subprocess.SubprocessError):
+    pass
 
 # Add the python path for both upstream MLIR and Buddy Compiler python packages.
 if config.buddy_mlir_enable_python_packages:

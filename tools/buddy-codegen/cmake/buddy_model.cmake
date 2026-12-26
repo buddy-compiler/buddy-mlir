@@ -224,9 +224,9 @@ endfunction()
 #   [RISCV_RUNTIME_LINK_LIBS <list>]        cross-plugin-only static library targets
 #   [TEMPLATE_PARTITION_CAPABLE ON|OFF]     supports template partitioning
 #   [SINGLE_FORWARD_STAGES <list>]          named forward/subgraph pairs
-#   [IMPORT_PAYLOADS <list>]                extra files produced by single_forward import for packaging
+#   [IMPORT_PAYLOADS <list>]                extra files the import writes into the model directory, for packaging
 #   [IMPORT_ABI <filename>]                 metadata emitted for the manifest
-#   [IMPORT_DEPS <list>]                    extra single-forward import inputs
+#   [IMPORT_DEPS <list>]                    extra import inputs
 #   [LOWER_ENV <list>]                      model-specific lowering environment
 # )
 # ──────────────────────────────────────────────────────────────────────────────
@@ -388,12 +388,33 @@ macro(_buddy_pack_runtime_deps)
   list(APPEND MDL_EXTRA_STAGE4_DEPS ${_packed})
 endmacro()
 
+# The files of a local checkpoint directory that an import reads (config,
+# weights and their index, tokenizer): an import depends on them, so that
+# a checkpoint updated in place is imported again (import_model.py then
+# decides from the weight manifest whether its weights can be reused).
+# Re-globbed at build time, so added or removed files are seen as well.
+function(_buddy_local_model_deps out_var model_dir)
+  set(_deps)
+  if(model_dir AND IS_DIRECTORY "${model_dir}")
+    file(GLOB _deps CONFIGURE_DEPENDS
+      "${model_dir}/config.json"
+      "${model_dir}/*.safetensors"
+      "${model_dir}/*.safetensors.index.json"
+      "${model_dir}/pytorch_model*.bin"
+      "${model_dir}/pytorch_model.bin.index.json"
+      "${model_dir}/tokenizer.json"
+      "${model_dir}/*/tokenizer.json" # Qwen4: tokenizer-compat/
+      "${model_dir}/tokenizer_config.json")
+  endif()
+  set(${out_var} ${_deps} PARENT_SCOPE)
+endfunction()
+
 function(buddy_add_model)
   cmake_parse_arguments(
     MDL                                      # prefix
     ""                                       # flags
-    "NAME;SPEC;RUNNER_SRC;RUNNER_PLUGIN_SRC;RUNNER_HDR;MODEL_PLUGIN_SRC;MODEL_PLUGIN_LIBRARY;HF_CONFIG;LOCAL_MODEL;BUILD_DIR;MLIR_DIR;NUM_THREADS;LLC_ATTRS;COMPILE_JOBS;TIERED_KV_CACHE;MODEL_KIND;IMPORT_SCRIPT;LOWER_SCRIPT;MANIFEST_SCRIPT;LOCAL_MODEL_ENV;MODEL_SO_NAME;TEMPLATE_PARTITION_CAPABLE;IMPORT_ABI"
-    "EXTRA_SRCS;TIERED_CACHE_SIZES;ASSET_FILES;RUNTIME_LINK_LIBS;RISCV_RUNTIME_LINK_LIBS;SINGLE_FORWARD_STAGES;LOWER_ENV;IMPORT_PAYLOADS;IMPORT_DEPS" # multi-value
+    "NAME;SPEC;RUNNER_SRC;RUNNER_PLUGIN_SRC;RUNNER_HDR;MODEL_PLUGIN_SRC;MODEL_PLUGIN_LIBRARY;HF_CONFIG;LOCAL_MODEL;BUILD_DIR;MLIR_DIR;NUM_THREADS;LLC_ATTRS;COMPILE_JOBS;TIERED_KV_CACHE;MODEL_KIND;IMPORT_SCRIPT;LOWER_SCRIPT;MANIFEST_SCRIPT;LOCAL_MODEL_ENV;MODEL_SO_NAME;TEMPLATE_PARTITION_CAPABLE;IMPORT_ABI;SESSION_SCRIPT"
+    "EXTRA_SRCS;TIERED_CACHE_SIZES;ASSET_FILES;RUNTIME_LINK_LIBS;RISCV_RUNTIME_LINK_LIBS;SINGLE_FORWARD_STAGES;LOWER_ENV;IMPORT_PAYLOADS;IMPORT_DEPS;SESSION_ARGS" # multi-value
     ${ARGN}
   )
 
@@ -728,18 +749,44 @@ function(buddy_add_model)
         "${MDL_LOCAL_MODEL_ENV}=${MDL_LOCAL_MODEL}")
     endif()
 
+    # and the HuggingFace config it reads, so that an edited one is read
+    # again (the import depends on the config generated from it)
+    set(_gen_config_deps "${MDL_SPEC}" "${BUDDY_CODEGEN_DIR}/gen_config.py")
+    if(MDL_HF_CONFIG)
+      list(APPEND _gen_config_deps "${MDL_HF_CONFIG}")
+    elseif(MDL_LOCAL_MODEL AND EXISTS "${MDL_LOCAL_MODEL}/config.json")
+      list(APPEND _gen_config_deps "${MDL_LOCAL_MODEL}/config.json")
+    endif()
+
     add_custom_command(
       OUTPUT  "${GEN_CONFIG}"
       COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}"
       COMMAND ${GEN_CONFIG_CMD}
-      DEPENDS "${MDL_SPEC}" "${BUDDY_CODEGEN_DIR}/gen_config.py"
+      DEPENDS ${_gen_config_deps}
       COMMENT "[${MDL_NAME}] Generating config.json from ${MDL_SPEC}"
       VERBATIM
     )
   endif()
 
   # ── gen_session.py ────────────────────────────────────────────────────────
-  if(NOT MDL_MODEL_KIND STREQUAL "single_forward" AND NOT MDL_CUSTOM_QWEN3_VL)
+  # SESSION_SCRIPT: a model's own session generator (models/qwen4_moe), run
+  # after the import, whose outputs (SESSION_ARGS) it may read.
+  if(MDL_SESSION_SCRIPT)
+    if(NOT MDL_MODEL_KIND STREQUAL "llm_prefill_decode")
+      message(FATAL_ERROR
+        "buddy_add_model (${MDL_NAME}): SESSION_SCRIPT needs MODEL_KIND "
+        "llm_prefill_decode")
+    endif()
+    add_custom_command(
+      OUTPUT  "${GEN_SESS_H}" "${GEN_SESS_CC}"
+      COMMAND "${Python3_EXECUTABLE}" "${MDL_SESSION_SCRIPT}"
+              --config "${GEN_CONFIG}" --output-dir "${GEN_DIR}"
+              ${MDL_SESSION_ARGS}
+      DEPENDS "${GEN_CONFIG}" "${MDL_SESSION_SCRIPT}" "${IMPORT_STAMP}"
+      COMMENT "[${MDL_NAME}] Generating ModelSession.{h,cpp} (${MDL_SESSION_SCRIPT})"
+      VERBATIM
+    )
+  elseif(NOT MDL_MODEL_KIND STREQUAL "single_forward" AND NOT MDL_CUSTOM_QWEN3_VL)
     add_custom_command(
       OUTPUT  "${GEN_SESS_H}" "${GEN_SESS_CC}"
       COMMAND "${Python3_EXECUTABLE}" "${BUDDY_CODEGEN_DIR}/gen_session.py"
@@ -1136,6 +1183,8 @@ function(buddy_add_model)
         "${BUDDY_PY_PKG_ROOT}:${BUDDY_MLIR_BUILD_DIR}/python_packages")
     endif()
     set(IMPORT_DEPS "${GEN_CONFIG}" "${MDL_IMPORT_SCRIPT}" ${MDL_IMPORT_DEPS})
+    _buddy_local_model_deps(_local_model_deps "${MDL_LOCAL_MODEL}")
+    list(APPEND IMPORT_DEPS ${_local_model_deps})
     if(TARGET python-package-buddy)
       list(APPEND IMPORT_DEPS python-package-buddy)
     endif()
@@ -1355,6 +1404,8 @@ function(buddy_add_model)
           "${BUDDY_PY_PKG_ROOT}:${BUDDY_MLIR_BUILD_DIR}/python_packages")
       endif()
       set(IMPORT_DEPS "${GEN_CONFIG}" "${BUDDY_CODEGEN_DIR}/import_model.py")
+      _buddy_local_model_deps(_local_model_deps "${MDL_LOCAL_MODEL}")
+      list(APPEND IMPORT_DEPS ${_local_model_deps})
       # BUDDY_MLIR_ENABLE_PYTHON_PACKAGES is required above; target is always defined.
       if(TARGET python-package-buddy)
         list(APPEND IMPORT_DEPS python-package-buddy)
@@ -1397,14 +1448,20 @@ function(buddy_add_model)
       if(BUDDY_MODEL_REUSE_WEIGHTS)
         list(APPEND _IMPORT_MODEL_EXTRA_ARGS --reuse-existing-weights)
       endif()
+      set(_IMPORT_PAYLOAD_FILES)
+      foreach(_payload IN LISTS MDL_IMPORT_PAYLOADS)
+        list(APPEND _IMPORT_PAYLOAD_FILES "${BIN}/${_payload}")
+        list(APPEND MDL_EXTRA_STAGE4_DEPS "${BIN}/${_payload}")
+      endforeach()
       add_custom_command(
         OUTPUT "${IMPORT_STAMP}"
+        BYPRODUCTS ${_IMPORT_PAYLOAD_FILES}
         COMMAND ${_IMPORT_ENV}
                 "${Python3_EXECUTABLE}" "${BUDDY_CODEGEN_DIR}/import_model.py"
                 --config "${GEN_CONFIG}" --output-dir "${BIN}"
                 ${_IMPORT_MODEL_EXTRA_ARGS}
         COMMAND "${CMAKE_COMMAND}" -E touch "${IMPORT_STAMP}"
-        DEPENDS ${IMPORT_DEPS}
+        DEPENDS ${IMPORT_DEPS} ${MDL_IMPORT_DEPS}
         COMMENT "[${MDL_NAME}] Stage 1: importing model → MLIR + weights"
         VERBATIM
       )
@@ -1649,6 +1706,11 @@ function(buddy_add_model)
     foreach(_asset_src ${MDL_ASSET_FILES})
       get_filename_component(_asset_name "${_asset_src}" NAME)
       set(_asset_dst "${BIN}/${_asset_name}")
+      if(_asset_src STREQUAL _asset_dst)
+        # written into the model's directory by the import (IMPORT_PAYLOADS)
+        list(APPEND MDL_ASSET_DSTS "${_asset_dst}" "${IMPORT_STAMP}")
+        continue()
+      endif()
       add_custom_command(
         OUTPUT "${_asset_dst}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
