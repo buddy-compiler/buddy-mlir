@@ -192,17 +192,22 @@ template <typename T, int N> size_t numElements(const Desc<T, N> &d) {
   return n;
 }
 
-// Aligned, zeroed, owned buffer.
+// Aligned, zeroed, owned buffer; allocate() again replaces it.
 template <typename T> struct Buffer {
   T *data = nullptr;
   size_t count = 0;
+  Buffer() = default;
+  Buffer(const Buffer &) = delete;
+  Buffer &operator=(const Buffer &) = delete;
   void allocate(size_t n) {
-    count = n;
     const size_t bytes = std::max<size_t>(64, (n * sizeof(T) + 63) / 64 * 64);
-    data = static_cast<T *>(std::aligned_alloc(64, bytes));
-    if (!data)
+    T *fresh = static_cast<T *>(std::aligned_alloc(64, bytes));
+    if (!fresh)
       throw std::bad_alloc();
-    std::memset(data, 0, bytes);
+    std::memset(fresh, 0, bytes);
+    std::free(data);
+    data = fresh;
+    count = n;
   }
   ~Buffer() { std::free(data); }
 };
@@ -277,10 +282,15 @@ struct NGramTable {
   void *map = nullptr;
   size_t mapBytes = 0;
 
+  NGramTable() = default;
+  NGramTable(const NGramTable &) = delete;
+  NGramTable &operator=(const NGramTable &) = delete;
   ~NGramTable() {
     if (map)
       munmap(map, mapBytes);
   }
+
+  // Maps the table at `path`; open() again replaces the mapping.
 
   void open(const std::string &path) {
     const int fd = ::open(path.c_str(), O_RDONLY);
@@ -295,13 +305,14 @@ struct NGramTable {
                                std::to_string((size_t)st.st_size) +
                                " bytes, expected " + std::to_string(want));
     }
-    mapBytes = want;
-    map = mmap(nullptr, mapBytes, PROT_READ, MAP_SHARED, fd, 0);
+    void *fresh = mmap(nullptr, want, PROT_READ, MAP_SHARED, fd, 0);
     ::close(fd);
-    if (map == MAP_FAILED) {
-      map = nullptr;
+    if (fresh == MAP_FAILED)
       throw std::runtime_error("[Qwen4] cannot map the n-gram table " + path);
-    }
+    if (map)
+      munmap(map, mapBytes);
+    map = fresh;
+    mapBytes = want;
     // a few random rows per token
     madvise(map, mapBytes, MADV_RANDOM);
     rows = static_cast<const int8_t *>(map);

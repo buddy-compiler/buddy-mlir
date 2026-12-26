@@ -464,28 +464,73 @@ def write_qwen4_abi(graph_prefill, graph_decode, model, config, output_dir):
     print("[import] Written: qwen4_abi.json", file=sys.stderr)
 
 
-def export_qwen4_ngram(model, config: dict, output_dir: str):
-    """The n-gram table file and its description (qwen4_ngram.json), unless
-    a table of the same size and description is there already."""
+def export_qwen4_ngram(
+    model, config: dict, output_dir: str, reuse: bool = False
+):
+    """The n-gram table file and its description (qwen4_ngram.json). With
+    `reuse` (as the weights: --reuse-existing-weights), a table written
+    from the same checkpoint files with the same description is kept."""
     import qwen4_moe
 
     file_name = config.get("qwen4", {}).get("ngram_file", "ngram-q8.data")
     desc_path = os.path.join(output_dir, "qwen4_ngram.json")
     data_path = os.path.join(output_dir, file_name)
+    stamp_path = os.path.join(output_dir, ".qwen4_ngram_source.json")
     tables = qwen4_moe.ngram_tables(model)
+    stamp = {
+        "table": {**tables, "file": file_name},
+        "source": _qwen4_ngram_source(config),
+    }
     size = tables["rows"] * (tables["dim"] + 4)
-    if os.path.exists(desc_path) and os.path.exists(data_path):
-        with open(desc_path) as f:
-            old = json.load(f)
-        if old == {**tables, "file": file_name} and (
-            os.path.getsize(data_path) == size
-        ):
+    if reuse and _qwen4_ngram_reusable(stamp, stamp_path, desc_path, data_path):
+        if os.path.getsize(data_path) == size:
             print("[import] Reusing the n-gram table.", file=sys.stderr)
             return
+    # no stamp while the table is written: an interrupted import leaves
+    # nothing to reuse
+    if os.path.exists(stamp_path):
+        os.remove(stamp_path)
     desc = export_qwen4_ngram_table(model, output_dir, file_name)
     with open(desc_path, "w") as f:
         json.dump(desc, f, indent=1)
+    with open(stamp_path, "w") as f:
+        json.dump(stamp, f, indent=1)
     print("[import] Written: qwen4_ngram.json", file=sys.stderr)
+
+
+def _qwen4_ngram_source(config: dict) -> dict:
+    """The checkpoint the n-gram table comes from: its path, and the name,
+    size and modification time of each of its files with n-gram weights."""
+    model_path = resolve_model_path(config)
+    files = []
+    index = os.path.join(model_path, "model.safetensors.index.json")
+    if os.path.exists(index):
+        with open(index) as f:
+            weight_map = json.load(f)["weight_map"]
+        names = sorted(
+            {v for k, v in weight_map.items() if "ngram_embedding" in k}
+        )
+    else:
+        names = ["model.safetensors"]
+    for name in names:
+        path = os.path.join(model_path, name)
+        if os.path.exists(path):
+            st = os.stat(path)
+            files.append([name, st.st_size, st.st_mtime_ns])
+    return {"model_path": model_path, "files": files}
+
+
+def _qwen4_ngram_reusable(stamp, stamp_path, desc_path, data_path) -> bool:
+    if not all(map(os.path.exists, (stamp_path, desc_path, data_path))):
+        return False
+    try:
+        with open(stamp_path) as f:
+            old = json.load(f)
+        with open(desc_path) as f:
+            desc = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return False
+    return old == stamp and desc == stamp["table"]
 
 
 def write_qwen4_vocab(config: dict, output_dir: str) -> None:
@@ -1754,6 +1799,11 @@ def expected_weight_entries(config: dict, output_dir: str) -> list[dict]:
     return entries
 
 
+# The config options of apply_k3_w4 that change the w4g32 weight files
+# (weights_manifest_payload).
+W4G32_LAYOUT_OPTIONS = ("prefill_ime", "moe_ime", "router_bf16", "merge_pairs")
+
+
 def w4g32_layout(config: dict) -> str:
     """The kernel collection of a w4g32 model and the version of its weight
     layout: the W4G32_LAYOUT_VERSION that graph/transform/<kernels>_w4.py
@@ -1796,6 +1846,13 @@ def weights_manifest_payload(config: dict, output_dir: str) -> dict:
     # (the comparison is exact) and their weights are still reused.
     if config.get("variant") == "w4g32":
         payload["w4g32_layout"] = w4g32_layout(config)
+        # and the options of apply_k3_w4 that decide which bytes go where at
+        # the same sizes ("moe_ime": the experts in the IME layout instead of
+        # the RVV one). Only the options that are on, so that the manifests
+        # of builds without them stay as they were.
+        options = [k for k in W4G32_LAYOUT_OPTIONS if config.get(k)]
+        if options:
+            payload["w4g32_options"] = options
     # Qwen4: the parameters of the traced step (qwen4_moe.QWEN4_STEP_VERSION)
     if config.get("architecture") == "Qwen4MoeForCausalLM":
         import qwen4_moe
@@ -1945,7 +2002,9 @@ def import_model(
         # the n-gram table first, then freed: the rest of the import does
         # not hold it (82 GB as f32, 41 GB as bf16 for Qwen4-35B-A3B)
         with timed_import_step("export_ngram_table"):
-            export_qwen4_ngram(model, config, output_dir)
+            export_qwen4_ngram(
+                model, config, output_dir, reuse=reuse_existing_weights
+            )
         release_qwen4_ngram(model)
     with timed_import_step("compile_graphs"):
         if qwen4:

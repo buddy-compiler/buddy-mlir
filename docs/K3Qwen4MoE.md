@@ -48,8 +48,10 @@ sh -c 'echo 0 > /proc/set_ai_thread && exec buddy-cli --model qwen4_moe.rax --pr
 
 The prompt gets the Qwen4 chat scaffold (`Text::tokenizeQwen4`), with the
 reasoning effort of `BUDDY_QWEN4_REASONING`: `off` (the default, the
-answer without a reasoning block), `low`, `high` or `xhigh`. The context is
-2048 tokens, prefilled in chunks of 512.
+answer without a reasoning block), `low`, `high` or `xhigh`. One prompt
+per run: `--chat-template` and `--interactive` are refused (the scaffold
+would wrap a template's output a second time). The context is 2048
+tokens, prefilled in chunks of 512.
 
 The `.rax` is ~43.6 GB, most of it the int4 weights (20.4 GB, read into
 memory) and the n-gram table (21.1 GB, mapped: the rows of each token read

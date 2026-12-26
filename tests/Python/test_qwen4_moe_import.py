@@ -14,6 +14,8 @@
 #   the weights have the sizes gen_config.py computed, and the arguments and
 #   results of the exported functions are those of qwen4_abi.json.
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -285,3 +287,51 @@ for fn in ("forward_prefill", "forward_decode"):
     )
 # CHECK: forward_prefill: 9 states in and out: True ['cache_position', 'input_ids', 'n_valid', 'ngram']
 # CHECK-NEXT: forward_decode: 9 states in and out: True ['cache_position', 'input_ids', 'n_valid', 'ngram']
+
+# The reuse of earlier files in the build directory. The weight manifest
+# records the options that move bytes at the same sizes: "moe_ime" packs
+# the experts in the IME layout instead of the RVV one.
+pi_cfg = {**ime_cfg, "moe_ime": False}
+print(
+    "manifest sees moe_ime:",
+    import_model.weights_manifest_payload(pi_cfg, work)
+    != import_model.weights_manifest_payload(ime_cfg, work),
+)
+# CHECK: manifest sees moe_ime: True
+
+# The n-gram table is kept only with reuse on and from the same checkpoint
+# files (path, sizes, modification times).
+ckpt = tempfile.mkdtemp()
+with open(os.path.join(ckpt, "model.safetensors"), "wb") as f:
+    f.write(b"A")
+ng_cfg = {**cfg, "hf_model_path": ckpt}
+ng_dir = tempfile.mkdtemp()
+
+
+def ngram_reused(reuse, c=ng_cfg):
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        import_model.export_qwen4_ngram(model, c, ng_dir, reuse=reuse)
+    return "Reusing the n-gram table" in buf.getvalue()
+
+
+first = ngram_reused(True)
+again = ngram_reused(True)
+off = ngram_reused(False)
+with open(os.path.join(ckpt, "model.safetensors"), "wb") as f:
+    f.write(b"BB")
+changed = ngram_reused(True)
+other = ngram_reused(True, {**cfg, "hf_model_path": tempfile.mkdtemp()})
+print(
+    "n-gram reused: first",
+    first,
+    "again",
+    again,
+    "reuse off",
+    off,
+    "checkpoint changed",
+    changed,
+    "other checkpoint",
+    other,
+)
+# CHECK: n-gram reused: first False again True reuse off False checkpoint changed False other checkpoint False

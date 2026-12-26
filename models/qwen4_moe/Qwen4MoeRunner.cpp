@@ -16,8 +16,7 @@
 //
 // Implements Qwen4MoeRunner::run() for the text decoder of a Qwen4-MoE model
 // (Qwen/Qwen4-35B-A3B, text-only prompts): weight loading, the Qwen4
-// tokenizer and chat scaffold, perplexity, interactive and single-shot
-// generation.
+// tokenizer and chat scaffold, perplexity and single-shot generation.
 //
 // The reasoning effort of the chat scaffold (Text::tokenizeQwen4) is that of
 // the environment variable BUDDY_QWEN4_REASONING: off (the default: the
@@ -26,11 +25,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "buddy/runtime/models/Qwen4MoeRunner.h"
-#include "buddy/LLM/ChatTemplate.h"
-#include "buddy/LLM/ConversationManager.h"
 #include "buddy/LLM/TextContainer.h"
 #include "buddy/runtime/core/ModelManifest.h"
-#include "buddy/runtime/llm/InteractiveSession.h"
 #include "buddy/runtime/llm/Perplexity.h"
 #include "buddy/runtime/llm/TextGeneration.h"
 #include "buddy/runtime/models/ModelSession.h"
@@ -39,7 +35,6 @@
 
 using buddy::Text;
 
-#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -66,17 +61,14 @@ void Qwen4MoeRunner::run(const RunConfig &cfgIn) {
     std::cerr << "\033[33;1mQwen4-MoE Inference (buddy-cli / "
                  "BuddyRuntime)\033[0m\n";
 
-  std::vector<long long> stopTokenIds = {kImEnd, kEndOfText};
-  std::unique_ptr<buddy::ChatTemplate> chatTmpl;
-  if (!cfg.chatTemplatePath.empty()) {
-    chatTmpl = std::make_unique<buddy::ChatTemplate>(
-        buddy::ChatTemplate::fromFile(cfg.chatTemplatePath));
-    for (int id : chatTmpl->stopTokenIds())
-      if (std::find(stopTokenIds.begin(), stopTokenIds.end(), id) ==
-          stopTokenIds.end())
-        stopTokenIds.push_back(static_cast<long long>(id));
-    printLog("Chat template loaded: " + cfg.chatTemplatePath, suppress);
-  }
+  // tokenizeQwen4 wraps the prompt in the Qwen4 chat scaffold itself (and
+  // encodes no special tokens in the text): a chat template's output would
+  // be wrapped twice.
+  if (cfg.interactive || !cfg.chatTemplatePath.empty())
+    throw std::runtime_error("Qwen4 accepts a single prompt with its built-in "
+                             "chat scaffold (no --chat-template or "
+                             "--interactive)");
+  const std::vector<long long> stopTokenIds = {kImEnd, kEndOfText};
 
   if (cfg.raxPath.empty())
     throw std::runtime_error("Qwen4-MoE needs a .rax model (--model).");
@@ -116,8 +108,7 @@ void Qwen4MoeRunner::run(const RunConfig &cfgIn) {
                " tokens, reasoning effort " + effort,
            suppress);
 
-  // Qwen4 byte-level BPE with the chat scaffold. A prompt formatted by a
-  // chat template is tokenized as text (the scaffold's system turn first).
+  // Qwen4 byte-level BPE with the chat scaffold.
   TextCodec codec;
   codec.tokenize = [effort](Text<size_t, 2> &t, const std::string &vocab) {
     t.tokenizeQwen4(vocab, BUDDY_QWEN4_MOE_MAX_TOKEN_LEN, effort);
@@ -127,31 +118,8 @@ void Qwen4MoeRunner::run(const RunConfig &cfgIn) {
 
   buddy::Sampler sampler(cfg.samplerConfig);
 
-  if (cfg.interactive) {
-    if (!chatTmpl)
-      throw std::runtime_error(
-          "--interactive requires --chat-template <path.json>");
-    buddy::ConversationManager conv(
-        std::move(*chatTmpl),
-        [&vocabPath, effort](const std::string &text) -> size_t {
-          Text<size_t, 2> tmp(text);
-          tmp.tokenizeQwen4(vocabPath, BUDDY_QWEN4_MOE_MAX_TOKEN_LEN, effort);
-          return tmp.getTokenCnt();
-        });
-    if (!cfg.prompt.empty())
-      conv.setSystemPrompt(cfg.prompt);
-    runInteractiveSession(*session, vocabPath, cfg, stopTokenIds, conv, codec,
-                          sampler);
-    return;
-  }
-
-  std::string finalPrompt = cfg.prompt;
-  if (chatTmpl) {
-    std::vector<buddy::Message> msgs = {{"user", cfg.prompt}};
-    finalPrompt = chatTmpl->apply(msgs);
-  }
   GenerationResult result =
-      runGeneration(finalPrompt, *session, vocabPath, cfg.maxNewTokens,
+      runGeneration(cfg.prompt, *session, vocabPath, cfg.maxNewTokens,
                     stopTokenIds, sampler, codec, suppress, cfg.streamJsonl);
   if (!suppress)
     printStats(result, /*verbose=*/true);
