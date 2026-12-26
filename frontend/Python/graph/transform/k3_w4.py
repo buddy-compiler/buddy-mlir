@@ -2485,7 +2485,10 @@ def _moe_fn(ty, spec):
     down tiles write z [m * topk, k] per (row, slot); the last loop sums
     the topk rows of z of each row, scaled by their weights."""
     m, k, inter, kk = spec["m"], spec["k"], spec["inter"], _moe_slots(spec)
-    assert k % G == 0 and k % NB == 0 and inter % NB == 0, spec
+    # the vector kernel's tiles are NB columns of h; _moe_ime's gate / up
+    # items 64 (its own assertion)
+    inter_tile = 64 if spec.get("ime") else NB
+    assert k % G == 0 and k % NB == 0 and inter % inter_tile == 0, spec
     threads = spec["threads"]
     ti, th = inter // NB, k // NB  # tiles of gate (and up) / of down
     out = _memref([m, k], ty.f32)

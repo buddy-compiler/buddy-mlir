@@ -129,8 +129,10 @@ def ref_moe(x, idx, w, gate_up, down):
     for r in range(x.shape[0]):
         for j in range(idx.shape[1]):
             e = idx[r, j]
-            g = xq[r] @ int4(gate_up[e, :inter].T)
-            u = xq[r] @ int4(gate_up[e, inter:].T)
+            # gate and up as one [H, 2I] (int4 per column: the same values
+            # as each alone; 2I a multiple of the tile for I a multiple of 64)
+            gu = xq[r] @ int4(gate_up[e].T)
+            g, u = gu[:inter], gu[inter:]
             h = quantize_x((silu(g) * u)[None].astype(numpy.float32))[0]
             y[r] += w[r, j] * (h.astype(numpy.float64) @ int4(down[e].T))
     return y
@@ -197,3 +199,68 @@ for shared in (False, True):
 # CHECK-NEXT: moe ime m64 shared: (64, 256) error ok
 # CHECK-NEXT: moe ime m1 shared rms: (1, 256) error ok
 # CHECK-NEXT: moe ime m32 shared rms: (32, 256) error ok
+
+
+# Intermediate sizes the IME kernel takes and the vector kernel does not
+# (multiples of 64, not of 128): a decode row and a prefill block.
+for inter in (64, 192):
+    gu_i = (rng.standard_normal((EXPERTS, 2 * inter, HID)) * 0.1).astype(
+        numpy.float32
+    )
+    dn_i = (rng.standard_normal((EXPERTS, HID, inter)) * 0.1).astype(
+        numpy.float32
+    )
+    gu_ime, dn_ime = k3_w4.pack_moe_ime(gu_i, dn_i)
+    for m in (1, 32):
+        spec = k3_w4.moe_spec(m, HID, inter, EXPERTS, TOPK, THREADS, ime=True)
+        ee = jit([spec], emulate_ime=True)
+        x = (3 * rng.standard_normal((m, HID))).astype(numpy.float32)
+        (y,) = call(ee, spec["name"], 1, [2], x, wr, gu_ime, dn_ime)
+        idx, w = route(x, wr, TOPK)
+        want = ref_moe(x, idx, w, gu_i, dn_i)
+        report(f"moe ime inter {inter} m{m}", y, want, 1e-2)
+# CHECK: moe ime inter 64 m1: (1, 256) error ok
+# CHECK-NEXT: moe ime inter 64 m32: (32, 256) error ok
+# CHECK-NEXT: moe ime inter 192 m1: (1, 256) error ok
+# CHECK-NEXT: moe ime inter 192 m32: (32, 256) error ok
+
+
+# The step on the IME itself (not emulated): the "main" module declares it,
+# the "ime" module defines it with smt.vmadot.hp, and the "kernels_ime"
+# pipeline (-lower-ime, buddy-translate, llc for the A100) takes it to
+# RISC-V machine code with those instructions. The host cannot run it.
+spec = k3_w4.moe_spec(64, HID, 192, EXPERTS, TOPK, 8, shared=True, ime=True)
+main = k3_w4.gen_kernels([spec], "main")
+ime = k3_w4.gen_kernels([spec], "ime")
+step = k3_w4.MOE_STEP_FN
+print(
+    "main:",
+    f"declares {step}:",
+    f"func.func private @{step}(" in main and "ime." not in main,
+    "ime:",
+    f"defines {step}:",
+    f"@{step}(" in ime,
+    "vmadot.hp ops:",
+    ime.count("ime.intr.vmadot.hp"),
+)
+# CHECK: main: declares k3_moe_ime_step: True ime: defines k3_moe_ime_step: True vmadot.hp ops: {{[1-9][0-9]*}}
+A100 = (
+    "-mtriple=riscv64-unknown-linux-gnu -mattr=+m,+d,+v -mattr=+v,+zvl1024b "
+    "-riscv-v-vector-bits-max=1024"
+)
+data = ime.encode()
+for tool, args in compile_pipeline.build_stages(
+    "kernels_ime", 8, A100, "w4g32"
+):
+    if tool == "llc":
+        args = [a for a in args if a != "-filetype=obj"] + ["-filetype=asm"]
+    tool = BUDDY_OPT if tool == "buddy-opt" else tool
+    out = subprocess.run([tool, *args], input=data, capture_output=True)
+    if out.returncode:
+        raise SystemExit(f"{tool}: {out.stderr.decode()[:2000]}")
+    data = out.stdout
+asm = data.decode()
+body = asm[asm.index(f"{step}:") :]
+body = body[: body.index(".Lfunc_end")]
+print("A100 code of the step: vmadot.hp", body.count("vmadot.hp") > 0)
+# CHECK-NEXT: A100 code of the step: vmadot.hp True
