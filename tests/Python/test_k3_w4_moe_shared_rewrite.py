@@ -14,6 +14,8 @@
 #   parameter of its own, those of torch's .to(torch.bfloat16) (halfway
 #   cases, NaN and infinities included); the f32 router is dropped when
 #   nothing else uses it, kept when the router logits are an output too;
+# - with moe_ime (and use_ime), the "_ime" kernel; sizes its step does not
+#   take are refused;
 # - shared expert parameters of other shapes are refused (the op itself
 #   fails on most; another intermediate size than the experts' traces).
 
@@ -36,12 +38,12 @@ T, H, I, E, K = 32, 256, 128, 128, 2  # rows, hidden, inter, experts, top-k
 
 
 class Block(torch.nn.Module):
-    def __init__(self, shared_inter=I, logits=False):
+    def __init__(self, shared_inter=None, logits=False, inter=I):
         super().__init__()
         self.router = torch.nn.Linear(H, E, bias=False)
-        self.gate_up = torch.nn.Parameter(torch.randn(E, 2 * I, H) * 0.05)
-        self.down = torch.nn.Parameter(torch.randn(E, H, I) * 0.05)
-        si = shared_inter
+        self.gate_up = torch.nn.Parameter(torch.randn(E, 2 * inter, H) * 0.05)
+        self.down = torch.nn.Parameter(torch.randn(E, H, inter) * 0.05)
+        si = shared_inter or inter
         self.s_gate_up = torch.nn.Parameter(torch.randn(2 * si, H) * 0.05)
         self.s_down = torch.nn.Parameter(torch.randn(H, si) * 0.05)
         self.s_gate = torch.nn.Parameter(torch.randn(1, H) * 0.05)
@@ -194,3 +196,13 @@ try:
 except RuntimeError as e:
     print("refused:", e)
 # CHECK: refused: k3_w4: {{.*}}: the shared expert needs gate_up [256, 256], down [256, 128] and gate [1, 256] (the experts' intermediate size); got [512, 256], [256, 256], [1, 256]
+
+for inter in (I, 96):
+    g = imported(Block(inter=inter).eval(), torch.randn(64, H))
+    try:
+        specs = k3_w4.k3_w4_rewrite(g, 64, None, 4, use_ime=True, moe_ime=True)
+        print("moe_ime:", [s["name"] for s in specs if s["kind"] == "moe"])
+    except RuntimeError as e:
+        print("moe_ime refused:", e)
+# CHECK: moe_ime: ['k3_moe_m64_k256_i128_e128_t2_s_ime']
+# CHECK-NEXT: moe_ime refused: k3_w4: {{.*}}: the MoE kernel on the matrix engine needs an intermediate size that is a multiple of 64 and a hidden size that is a multiple of 128; got 96 and 256

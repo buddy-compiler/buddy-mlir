@@ -340,6 +340,18 @@ def derive_prefill_ime(spec: dict, variant: str, prefill_chunk: int) -> bool:
     return raw
 
 
+def derive_moe_ime(spec: dict, variant: str, prefill_chunk: int) -> bool:
+    """Opt-in "moe_ime" (docs/K3Qwen3VLMoE.md): with "prefill_ime", the MoE
+    blocks of prefill and decode run on the matrix engine too (k3_w4
+    _moe_ime), their experts in the IME layout only (the same bytes)."""
+    raw = spec.get("moe_ime", False)
+    if not isinstance(raw, bool):
+        raise ValueError(f"moe_ime must be true or false, got {raw!r}")
+    if raw and not derive_prefill_ime(spec, variant, prefill_chunk):
+        raise ValueError("moe_ime needs prefill_ime")
+    return raw
+
+
 # "kernels": which collection of w4g32 kernels the model uses: "k3"
 # (graph/transform/k3_w4.py, docs/K3DeepSeekR1.md) or "a210"
 # (graph/transform/a210_w4.py, docs/A210DeepSeekR1.md).
@@ -984,6 +996,7 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
         "hugepages": memory_options["hugepages"],
         "thread_pool": derive_thread_pool(spec),
         "prefill_ime": derive_prefill_ime(spec, variant, prefill_chunk),
+        "moe_ime": derive_moe_ime(spec, variant, prefill_chunk),
         "kernels": derive_kernels(spec, variant),
         "thread_weights": derive_thread_weights(
             spec, derive_kernels(spec, variant)

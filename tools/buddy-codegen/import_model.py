@@ -989,7 +989,9 @@ def apply_k3_w4(graph_prefill, graph_decode, config: dict, output_dir: str):
     Prefill (prefill_chunk rows) and decode (one row) get the same parameter
     rewrite: they share the weights. Prefill goes first: with "prefill_ime"
     it records the weights its matrix-engine tiles read in a second, IME
-    layout, and decode gets the same copies."""
+    layout, and decode gets the same copies; with "moe_ime" too, the MoE
+    blocks of both graphs run on the matrix engine, on their experts in the
+    IME layout."""
     from buddy.compiler.graph.transform.k3_w4 import gen_kernels, k3_w4_rewrite
 
     threads = config["compilation"]["num_threads"]
@@ -1006,7 +1008,14 @@ def apply_k3_w4(graph_prefill, graph_decode, config: dict, output_dir: str):
     ):
         # inputs: the token ids, then the start position
         for spec in k3_w4_rewrite(
-            graph, rows, graph.inputs[1].name, threads, ime, ime_weights, packed
+            graph,
+            rows,
+            graph.inputs[1].name,
+            threads,
+            ime,
+            ime_weights,
+            packed,
+            moe_ime=bool(config.get("moe_ime")),
         ):
             specs[spec["name"]] = spec
 
