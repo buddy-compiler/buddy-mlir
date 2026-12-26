@@ -415,6 +415,31 @@ int main() {
           qwen4Ids(qwen4Container) == qwen4High,
           qwen4Padded(qwen4Container, 36));
 
+  // A refused call with another vocabulary keeps the earlier one: the
+  // earlier tokens still decode.
+  std::string qwen4Before = qwen4Container.revertQwen4();
+  std::string qwen4EmptyPath = qwen4VocabPath + ".empty";
+  std::ofstream(qwen4EmptyPath).close();
+  try {
+    qwen4Container.tokenizeQwen4(qwen4EmptyPath, 36, "high");
+  } catch (const std::runtime_error &) {
+    // CHECK-NEXT: qwen4 other vocabulary: refused, decodes as before: 1
+    fprintf(stderr, "qwen4 other vocabulary: refused, decodes as before: %d\n",
+            qwen4Container.revertQwen4() == qwen4Before &&
+                !qwen4Before.empty());
+  }
+  std::filesystem::remove(qwen4EmptyPath);
+
+  // A first call refused: no tokens.
+  Text<size_t, 2> qwen4First("Hello, 世界! 1+1=2");
+  try {
+    qwen4First.tokenizeQwen4(qwen4VocabPath, 20, "off");
+  } catch (const std::length_error &) {
+    // CHECK-NEXT: qwen4 first call refused: tokens 0
+    fprintf(stderr, "qwen4 first call refused: tokens %zu\n",
+            qwen4First.getTokenCnt());
+  }
+
   // Text the vocabulary cannot encode ("?" has no token here) is refused,
   // not dropped.
   Text<size_t, 2> qwen4Unknown("Hello?Hello");

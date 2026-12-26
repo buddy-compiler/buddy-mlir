@@ -200,6 +200,10 @@ private:
   // throws std::runtime_error; else skips back over the uncovered bytes and
   // drops them (tokenizeQwen3's behavior).
   std::vector<size_t> encodeBpeDP(const std::string &text, bool strict);
+  // The ids of the Qwen4 chat scaffold around `str` into `ids`
+  // (tokenizeQwen4); throws if they need more than `length`.
+  void encodeQwen4(std::vector<size_t> &ids, const std::string &reasoningEffort,
+                   size_t length);
   // Decodes token ids to UTF-8 by the byte-level BPE mapping, stopping at
   // the id `stopId`.
   std::string decodeBpe(int stopId);
@@ -243,8 +247,8 @@ private:
   // ID-Token vector holds the given vocabulary.
   // It is faster to find elements by index.
   std::vector<std::string> idToTokenVec;
-  // Record token count.
-  size_t tokenCnt;
+  // Record token count (none before a tokenization).
+  size_t tokenCnt = 0;
 };
 
 // Text Constructor with string.
@@ -871,18 +875,11 @@ std::vector<size_t> Text<T, N>::encodeBpeDP(const std::string &text,
 }
 
 template <typename T, size_t N>
-void Text<T, N>::tokenizeQwen4(const std::string &vocab, size_t length,
-                               const std::string &reasoningEffort) {
+void Text<T, N>::encodeQwen4(std::vector<size_t> &ids,
+                             const std::string &reasoningEffort,
+                             size_t length) {
   const size_t imStart = 248045, imEnd = 248046, newline = 198;
   const size_t thinkOpen = 248068, thinkClose = 248069;
-  if (reasoningEffort != "off" && reasoningEffort != "low" &&
-      reasoningEffort != "high" && reasoningEffort != "xhigh")
-    throw std::invalid_argument("Qwen4 reasoning effort must be off, low, "
-                                "high or xhigh, not " +
-                                reasoningEffort);
-  loadVocab(vocab);
-
-  std::vector<size_t> ids;
   auto text = [&](const std::string &s) {
     for (size_t id : encodeBpeDP(s, /*strict=*/true))
       ids.push_back(id);
@@ -903,12 +900,36 @@ void Text<T, N>::tokenizeQwen4(const std::string &vocab, size_t length,
   if (ids.size() > length)
     throw std::length_error("Qwen4 prompt of " + std::to_string(ids.size()) +
                             " tokens exceeds " + std::to_string(length));
+}
+
+template <typename T, size_t N>
+void Text<T, N>::tokenizeQwen4(const std::string &vocab, size_t length,
+                               const std::string &reasoningEffort) {
+  if (reasoningEffort != "off" && reasoningEffort != "low" &&
+      reasoningEffort != "high" && reasoningEffort != "xhigh")
+    throw std::invalid_argument("Qwen4 reasoning effort must be off, low, "
+                                "high or xhigh, not " +
+                                reasoningEffort);
+  // The vocabulary of the earlier tokens, back in place if this call is
+  // refused (they must still decode).
+  auto oldTokenToId = std::move(tokenToIdMap);
+  auto oldIdToToken = std::move(idToTokenVec);
+  std::vector<size_t> ids;
+  T *data = nullptr;
+  try {
+    loadVocab(vocab);
+    encodeQwen4(ids, reasoningEffort, length);
+    data = (T *)malloc(sizeof(T) * length);
+    if (!data)
+      throw std::bad_alloc();
+  } catch (...) {
+    tokenToIdMap = std::move(oldTokenToId);
+    idToTokenVec = std::move(oldIdToToken);
+    throw;
+  }
 
   // Only now replace the container's tokens: a refused call leaves them as
   // they were.
-  T *data = (T *)malloc(sizeof(T) * length);
-  if (!data)
-    throw std::bad_alloc();
   this->releaseAllocatedStorage();
   this->offset = 0;
   this->sizes[0] = 1;
@@ -916,8 +937,8 @@ void Text<T, N>::tokenizeQwen4(const std::string &vocab, size_t length,
   this->setStrides();
   this->allocated = data;
   this->aligned = data;
-  this->bos = imStart;
-  this->eos = imEnd;
+  this->bos = 248045; // <|im_start|>
+  this->eos = 248046; // <|im_end|>
   this->pad = 248044; // <|endoftext|>
   tokenCnt = 0;
   for (size_t id : ids)
