@@ -301,6 +301,10 @@ MLIR_C_RUNNER_UTILS=/path/to/libmlir_c_runner_utils.so \
 python3 benchmarks/LinalgBench/run_linalg_bench.py
 ```
 
+The summary counts every case in the success and failure totals.  The
+`avg kernel/iter` value includes only successful cases that report a finite,
+nonnegative kernel time.  A dash means no such timing was available.
+
 Results are written to `build/benchmarks/LinalgBench/results/linalg_bench.csv`.
 Generated runtime artifacts are written to
 `build/benchmarks/LinalgBench/generated/` so the lowering IR, shared library,
