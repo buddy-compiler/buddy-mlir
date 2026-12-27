@@ -63,8 +63,10 @@ jobs:
           llvm-src: ${{ matrix.llvm_src }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@f98e06938123ccabd21905ea5d0069192241f9f1
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: latest-known
+          require-checksums: "true"
           python-version: ${{ matrix.python }}
           activate-environment: "true"
           no-project: "true"
@@ -84,11 +86,23 @@ jobs:
         run: |
           # Test the installed torch and the four preceding minor releases,
           # newest first so regressions fail fast.
-          IFS=. read -r major minor _ <<< "$(python -c 'import torch; print(torch.__version__)')"
-          torch_versions=()
-          for offset in {0..4}; do
-            torch_versions+=("${major}.$((minor - offset))")
-          done
+          if [ "${{ matrix.arch }}" = "riscv64" ]; then
+            # Ruyi's riscv64 torch wheels are built with Eigen, not OpenBLAS,
+            # so test the five newest RISE wheels, which bundle OpenBLAS.
+            rise_versions="$(
+              curl -fsSL https://pypi.riseproject.dev/simple/torch/ |
+                grep -oE 'torch-[0-9]+\.[0-9]+\.[0-9]+\+cpu-cp312-cp312-manylinux_2_39_riscv64\.whl' |
+                sed -E 's/^torch-([0-9]+\.[0-9]+\.[0-9]+)\+cpu-.*/\1/' |
+                sort -Vu | tail -n 5 | tac | paste -sd' '
+            )"
+            read -r -a torch_versions <<< "${rise_versions}"
+          else
+            IFS=. read -r major minor _ <<< "$(python -c 'import torch; print(torch.__version__)')"
+            torch_versions=()
+            for offset in {0..4}; do
+              torch_versions+=("${major}.$((minor - offset))")
+            done
+          fi
 
           for torch_version in "${torch_versions[@]}"; do
             echo "============================================================"
@@ -104,6 +118,7 @@ jobs:
               uv_args+=(
                 --index-strategy unsafe-best-match
                 --extra-index-url https://ruyirepo.ruyicommunity.cn/pypi/simple/
+                --extra-index-url https://pypi.riseproject.dev/simple/
               )
             fi
             uv_args+=(
