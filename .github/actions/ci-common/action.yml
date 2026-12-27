@@ -65,11 +65,12 @@ runs:
         echo "CCACHE_MAXSIZE=50G" >> $GITHUB_ENV
 
         uv pip install -U pip setuptools wheel packaging
-        # PyPI has no riscv64 wheels of torch, tokenizers and others; the Ruyi
-        # index has them. Only this job uses it: x64 and arm64 install from
-        # PyPI and the PyTorch index alone.
+        # PyPI has no riscv64 wheels of torch, tokenizers and others. The Ruyi
+        # index has them, and the RISE index has a torch built with OpenBLAS
+        # (the Qwen4 reference test uses torch.linalg.solve_triangular).
         uv pip install --index-strategy unsafe-best-match \
           --extra-index-url https://ruyirepo.ruyicommunity.cn/pypi/simple/ \
+          --extra-index-url https://pypi.riseproject.dev/simple/ \
           -r requirements.txt
 
     - name: Configure and Build LLVM

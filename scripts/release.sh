@@ -364,7 +364,11 @@ else
   if [ "${TARGET_ARCH}" = "riscv64" ]; then
     # build transformers need rust toolchain.
     dnf "${DNF_INSTALL_ARGS[@]}" rust cargo
-    PIP_INDEX_ARGS+=(--extra-index-url https://ruyirepo.ruyicommunity.cn/pypi/simple/)
+    # Ruyi has the riscv64 wheels PyPI lacks; RISE's torch bundles OpenBLAS.
+    PIP_INDEX_ARGS+=(
+      --extra-index-url https://ruyirepo.ruyicommunity.cn/pypi/simple/
+      --extra-index-url https://pypi.riseproject.dev/simple/
+    )
   fi
   "$PYBIN" -m pip install build auditwheel ninja "${PIP_INDEX_ARGS[@]}" -r requirements.txt
   PYTHON_SOABI="$("$PYBIN" -c 'import sysconfig; print(sysconfig.get_config_var("SOABI") or "")')"
