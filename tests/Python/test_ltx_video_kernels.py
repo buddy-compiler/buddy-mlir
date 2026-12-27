@@ -14,6 +14,7 @@ import numpy
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
 CODEGEN = os.path.join(ROOT, "models/ltx_video/codegen")
 sys.path.insert(0, CODEGEN)
+import ltx_ime  # noqa: E402
 from ltx_kernels import KernelSet, pack_matrix  # noqa: E402
 
 
@@ -50,3 +51,20 @@ w = numpy.zeros((2, 128), numpy.float32)
 w[0, 0], w[1, 0] = 1.0, -2.0
 # CHECK: packed: 0x3f80c000
 print("packed:", hex(pack_matrix(w).view(numpy.uint32)[0, 0, 0]))
+
+# The kernels for the matrix engine of the K3 A100 cores.
+kernels = KernelSet("i", ime=True)
+kernels.get("linear", 7, 128, 128)
+kernels.get("conv3d", 2, 2, 2, 128, 48)
+kernels.get("attn", 6, 48, 256, 4)
+kernels.get("attn_bias", 6, 48, 256, 4)
+kernels.get("attn_pair", 16, 48, 256, 4)
+rc, ir = lower(kernels)
+# CHECK: ime kernels: 0 True
+print("ime kernels:", rc, "@llvm.riscv.ime.vfmadot" in ir)
+
+# fp16 for the matrix engine, times 2^12: 4096 = 0x6C00, -8192 = 0xF000.
+w = numpy.zeros((16, 32), numpy.float32)
+w[0, 0], w[1, 0] = 1.0, -2.0
+# CHECK: packed fp16: 0xf0006c00
+print("packed fp16:", hex(ltx_ime.pack_matrix(w).view(numpy.uint32)[0, 0, 0]))

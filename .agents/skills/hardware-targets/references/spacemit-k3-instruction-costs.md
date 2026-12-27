@@ -48,6 +48,14 @@ LMUL 8: fewer, larger loads are better.
   accumulators on one core (~920 multiply-adds per ns), 5.57 ns as a
   dependent chain; 1.11 ns each when both cores of a pair run it, 0.557
   ns on cores of different pairs. `smt.vmadot` (int8) also 0.557 ns.
+- `smt.vfwmadot` takes fp16 subnormals (magnitude below 2^-14) of either
+  operand for zero; products of normals and the f32 sums are exact to f32
+  rounding (relative error 2.6e-8 over random operands, December 2026).
+  Scale small values up by a power of two first (`models/ltx_video`).
+- fp16 tiles from cache or TCM, 8 cores, software pipelined, 16 x 32 output
+  (4096 multiply-adds per K step of one LMUL-2 and one LMUL-4 load): 1980
+  multiply-adds per ns with 256 KiB of weights per core in the L2, 2710 from
+  the TCM, 590 with 1 MiB per core.
 - A tile with one LMUL-4 and one LMUL-8 load per 16 `vfwmadot` (1.5 KiB):
   1.97 ns per `vfwmadot` on one core, 4.3 ns on 4 or 8 cores (the cluster
   load path): convolutions on the IME are bound by their operand loads,
