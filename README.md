@@ -191,6 +191,21 @@ Whisper uses the same `.rax` / `buddy-cli` deployment path, with an audio input:
   --audio ./build/models/whisper/audio.wav
 ```
 
+#### LTX-Video (text and image to video, RISC-V)
+
+`models/ltx_video` compiles the LTX-Video 2B transformer, its VAE and its T5
+text encoder to RISC-V Vector code, or for the matrix engine of the SpacemiT
+K3. The run writes an MP4 file; `--image` gives the first frame and is
+optional:
+
+```bash
+./bin/buddy-cli --model ./models/ltx_video/ltx_video.rax --seed 2027 \
+  --prompt "A red fox walks through a snowy forest at sunrise." \
+  --image first.jpg --output ./output/video.mp4
+```
+
+See [`models/ltx_video/README.md`](./models/ltx_video/README.md).
+
 #### Qwen3-VL (vision-language OCR)
 
 `models/qwen3_vl` is a self-contained vision-language model (ViT + DeepStack
