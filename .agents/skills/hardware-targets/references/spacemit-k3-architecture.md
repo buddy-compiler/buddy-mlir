@@ -11,11 +11,15 @@ in `spacemit-k3-instruction-costs.md`.
   that waits for a long-latency result (a reduction, a load) stalls the
   core; independent work must be scheduled between.
 - 2 clusters of 4 A100 cores: CPUs 8-11 and 12-15.
-- The X100 general-purpose cores also exist; Buddy's K3 kernels do not use
-  them.
+- 8 X100 general-purpose cores (CPUs 0-7), VLEN 256, 2 clusters of 4 with
+  4 MiB of L2 each (the A100 clusters: 1 MiB each). `vfmacc.vf` e32 LMUL 4
+  (32 lanes) 1.82 ns, `vle32.v` LMUL 4 from L1 2.73 ns: 17.6 multiply-adds
+  per ns and core, the A100 28.8 (both measured alone, December 2026).
 - Only processes switched into "AI" mode run on the A100 cores:
   `echo 0 > /proc/set_ai_thread` in the process before it starts its
-  threads (`spacemit-k3-board-setup.md`).
+  threads (`spacemit-k3-board-setup.md`). The switch is per thread: a thread
+  that writes to the file moves with the threads it creates afterwards, the
+  rest of the process stays on the X100 cores (`models/ltx_video`).
 - LLVM: `-mcpu=spacemit-a100 -misched-prera-direction=topdown` schedules
   for the in-order pipeline (pipeline `kernels_a100`); bottom-up scheduling
   sinks loads next to their uses.

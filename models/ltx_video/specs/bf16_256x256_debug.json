@@ -1,0 +1,28 @@
+{
+  "model_family": "ltx_video",
+  "variant": "2b_0.9.6_distilled_bf16_256x256_debug",
+  "model_id": "ltx_video_2b_0.9.6_distilled",
+  "checkpoint_sha256": "94891bd4bd08de30d484befbfc54fdcffe6d1596a131baad700b9baa5e1de86b",
+  "text_encoder_sha256": {
+    "text_encoder/model-00001-of-00004.safetensors": "7a68b2c8c080696a10109612a649bc69330991ecfea65930ccfdfbdb011f2686",
+    "text_encoder/model-00002-of-00004.safetensors": "b8ed6556d7507e38af5b428c605fb2a6f2bdb7e80bd481308b865f7a40c551ca",
+    "text_encoder/model-00003-of-00004.safetensors": "c831635f83041f83faf0024b39c6ecb21b45d70dd38a63ea5bac6c7c6e5e558c",
+    "text_encoder/model-00004-of-00004.safetensors": "02a5f2d69205be92ad48fe5d712d38c2ff55627969116aeffc58bd75a28da468",
+    "tokenizer/spiece.model": "d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86"
+  },
+  "frames": 17,
+  "height": 256,
+  "width": 256,
+  "fps": 12,
+  "text_tokens": 256,
+  "timesteps": [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875],
+  "image_cond_noise_scale": 0.15,
+  "decode_timestep": 0.05,
+  "decode_noise_scale": 0.025,
+  "title_frames": 6,
+  "crf": 14,
+  "num_threads": 8,
+  "thread_pool": true,
+  "weight_file": "arg0.data",
+  "so_name": "ltx_video_model.so"
+}

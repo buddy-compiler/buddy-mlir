@@ -29,6 +29,8 @@ set(BUDDY_TEST_DEPENDS
   buddy-legacy-generation-test
   buddy-deepseek-resident-model-test
   buddy-serving-generation-test
+  buddy-cli
+  rax-pack
   mlir-runner
   )
 
