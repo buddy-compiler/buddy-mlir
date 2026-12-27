@@ -95,6 +95,13 @@ identifier `RAX0`. The module contains:
 | `code_objects` | Host or device executable resources. |
 | `functions` | Dispatch programs and their bindings. |
 
+Two optional attributes tell `buddy-cli` how to run a model whose result is a
+file. `output = "file"`: the runner writes a file, `--output` is required (it
+is an error with every other package) and reaches the runner as
+`RunConfig::outputPath`; `--audio`, `--interactive` and `--perplexity` are
+errors. `inputs = "optional"`: the package has inputs of its own, so a run
+without `--prompt` uses these instead of asking for a prompt.
+
 All files, including those with an appended payload, begin with this
 FlatBuffer. The payload is not represented by a table in `rax.fbs`.
 

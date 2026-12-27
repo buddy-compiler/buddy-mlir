@@ -104,6 +104,13 @@ struct RunConfig {
   int perplexityContext = 512;
   /// At most this many chunks (0: all).
   int perplexityChunks = 0;
+
+  // ── File output ──
+  /// File to write, for runners whose result is a file (a video). Relative
+  /// paths are relative to the working directory of the caller. buddy-cli
+  /// only passes it to packages whose manifest says `output = "file"`.
+  /// (New fields go at the end: runner plugins are built separately.)
+  std::string outputPath;
 };
 
 /// Abstract base class for model inference runners.

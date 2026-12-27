@@ -298,6 +298,7 @@ int main(int argc, char **argv) {
   bool deferDecodeTokenReadback = false;
   bool streamJsonl = false;
   bool interactive = false;
+  std::string outputPath;
   std::string perplexityIdsPath;
   int perplexityContext = 512;
   int perplexityChunks = 0;
@@ -393,6 +394,9 @@ int main(int argc, char **argv) {
                  "At most this many perplexity chunks (0 = all)")
       ->group("Evaluation");
 
+  app.add_option("--output", outputPath,
+                 "File to write, for models that generate a file (video)")
+      ->group("Output");
   app.add_flag("--no-stats", suppressStats, "Suppress performance statistics")
       ->group("Output");
   app.add_flag("--defer-decode-token-readback", deferDecodeTokenReadback,
@@ -473,9 +477,43 @@ int main(int argc, char **argv) {
     }
   }
 
+  // A package can declare that it generates a file (output = "file") and that
+  // it has inputs of its own, used without --prompt (inputs = "optional").
+  bool optionalInputs = false;
+  if (!raxPath.empty()) {
+    try {
+      const auto attrs =
+          buddy::runtime::ModelManifest::loadFromRax(raxPath).moduleAttrs;
+      auto is = [&](const char *key, const char *value) {
+        auto it = attrs.find(key);
+        return it != attrs.end() && it->second == value;
+      };
+      optionalInputs = is("inputs", "optional");
+      const bool writesFile = is("output", "file");
+      if (writesFile && outputPath.empty())
+        throw std::runtime_error("this model needs --output <file>");
+      if (!writesFile && !outputPath.empty())
+        throw std::runtime_error("this model does not support --output");
+      if (writesFile)
+        for (const char *option : {"--audio", "--interactive", "--perplexity"})
+          if (app.count(option))
+            throw std::runtime_error(
+                std::string("this model does not support ") + option);
+      if (app.count("--prompt") && prompt.empty() && optionalInputs)
+        throw std::runtime_error("--prompt is empty");
+    } catch (const std::exception &e) {
+      std::cerr << "\033[31;1m[Error]\033[0m " << e.what() << "\n";
+      return 1;
+    }
+  } else if (!outputPath.empty()) {
+    std::cerr << "\033[31;1m[Error]\033[0m --output needs --model\n";
+    return 2;
+  }
+
   // Speech and vision-language runs are driven by media inputs.
-  if (prompt.empty() && prompts.empty() && audioPath.empty() &&
-      imagePath.empty() && !interactive && perplexityIdsPath.empty()) {
+  if (!optionalInputs && prompt.empty() && prompts.empty() &&
+      audioPath.empty() && imagePath.empty() && !interactive &&
+      perplexityIdsPath.empty()) {
     std::cout << "Prompt: ";
     std::getline(std::cin, prompt);
     std::cout << "\n";
@@ -538,6 +576,7 @@ int main(int argc, char **argv) {
   cfg.perplexityIdsPath = perplexityIdsPath;
   cfg.perplexityContext = perplexityContext;
   cfg.perplexityChunks = perplexityChunks;
+  cfg.outputPath = outputPath;
 
   try {
     std::unique_ptr<buddy::runtime::RaxDependenciesHandle> raxDependencies;
