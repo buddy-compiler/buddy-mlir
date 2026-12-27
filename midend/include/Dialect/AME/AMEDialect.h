@@ -28,8 +28,8 @@ namespace buddy::ame {
 /// its parameters are accepted by LLVM for at least one XAME profile.
 bool isValidZTTType(mlir::Type type, llvm::StringRef name);
 
-/// Checks the operand types of mcolgather.ew and mrowgather.ew. Also used for
-/// the `ame.intr` forms, whose operand types are not constrained by ODS.
+/// Checks the operand and result types of mcolgather.ew and mrowgather.ew. Also
+/// used for the `ame.intr` forms, whose types are not constrained by ODS.
 llvm::LogicalResult verifyGatherTypes(mlir::Operation *op);
 
 } // namespace buddy::ame

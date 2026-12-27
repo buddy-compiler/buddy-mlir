@@ -24,3 +24,14 @@ llvm.func @load_without_descriptor(%ptr: !llvm.ptr) {
   %loaded = "ame.intr.mls.rm"(%undef, %ptr) : (!m, !llvm.ptr) -> !m
   llvm.return
 }
+
+// -----
+
+!m = !llvm.target<"riscv.ztt.matrix", i32, 4, 4>
+!m64 = !llvm.target<"riscv.ztt.matrix", i64, 4, 4>
+
+llvm.func @gather_result_type(%m: !m) {
+  // expected-error @+1 {{requires the result and destination to have the same type}}
+  %0 = "ame.intr.mcolgather.ew"(%m, %m, %m) : (!m, !m, !m) -> !m64
+  llvm.return
+}

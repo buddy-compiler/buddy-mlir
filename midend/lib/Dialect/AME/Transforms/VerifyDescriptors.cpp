@@ -84,12 +84,13 @@ struct ValueInfo {
   bool undefined = false;
   /// Defined on some path, but nothing more is known.
   bool defined = false;
-  /// Reaches this value from a caller outside the module.
-  bool external = false;
   /// Too many constants to list. Implies `defined`.
   bool overflow = false;
   /// Possible integer values, sorted and zero-extended.
   SmallVector<uint64_t, 2> constants;
+  /// Function arguments, with the struct field, whose value from a caller
+  /// outside the module may reach this value. Sorted.
+  SmallVector<std::pair<Value, unsigned>, 1> externalArgs;
 
   static ValueInfo getUndefined() {
     ValueInfo info;
@@ -101,9 +102,9 @@ struct ValueInfo {
     info.defined = true;
     return info;
   }
-  static ValueInfo getExternal() {
+  static ValueInfo getExternal(Value argument, unsigned field) {
     ValueInfo info;
-    info.external = true;
+    info.externalArgs.emplace_back(argument, field);
     return info;
   }
 
@@ -120,10 +121,18 @@ struct ValueInfo {
     }
   }
 
+  void addExternalArgs(const ValueInfo &other) {
+    for (const auto &source : other.externalArgs) {
+      auto *it = llvm::lower_bound(externalArgs, source, isBefore);
+      if (it == externalArgs.end() || *it != source)
+        externalArgs.insert(it, source);
+    }
+  }
+
   void join(const ValueInfo &other) {
     undefined |= other.undefined;
     defined |= other.defined;
-    external |= other.external;
+    addExternalArgs(other);
     if (other.overflow) {
       constants.clear();
       overflow = true;
@@ -132,15 +141,23 @@ struct ValueInfo {
       addConstant(value);
   }
 
+  /// Something other than an unknown external caller provides this value.
+  bool isVisible() const { return undefined || defined || !constants.empty(); }
+
   /// No path has reached this value yet.
-  bool isUnreached() const {
-    return !undefined && !defined && !external && constants.empty();
-  }
+  bool isUnreached() const { return !isVisible() && externalArgs.empty(); }
 
   bool operator==(const ValueInfo &other) const {
     return undefined == other.undefined && defined == other.defined &&
-           external == other.external && overflow == other.overflow &&
-           constants == other.constants;
+           overflow == other.overflow && constants == other.constants &&
+           externalArgs == other.externalArgs;
+  }
+
+private:
+  static bool isBefore(const std::pair<Value, unsigned> &lhs,
+                       const std::pair<Value, unsigned> &rhs) {
+    return std::make_pair(lhs.first.getAsOpaquePointer(), lhs.second) <
+           std::make_pair(rhs.first.getAsOpaquePointer(), rhs.second);
   }
 };
 
@@ -180,7 +197,7 @@ struct DescriptorState {
   void print(raw_ostream &os) const {
     llvm::interleaveComma(fields, os, [&](const ValueInfo &info) {
       os << "{undefined=" << info.undefined << " defined=" << info.defined
-         << " external=" << info.external << " constants=[";
+         << " external=" << info.externalArgs.size() << " constants=[";
       llvm::interleaveComma(info.constants, os);
       os << "]}";
     });
@@ -310,9 +327,15 @@ protected:
            llvm::zip(cast<CallOpInterface>(caller).getArgOperands(), arguments))
         join(argument, *getLatticeElementFor(entry, operand));
     if (!callers->allPredecessorsKnown())
-      for (dataflow::AbstractSparseLattice *argument : arguments)
-        update(static_cast<DescriptorLattice *>(argument),
-               ValueInfo::getExternal());
+      for (dataflow::AbstractSparseLattice *argument : arguments) {
+        auto *lattice = static_cast<DescriptorLattice *>(argument);
+        Value value = lattice->getAnchor();
+        DescriptorState state =
+            DescriptorState::get(value.getType(), ValueInfo());
+        for (auto [index, field] : llvm::enumerate(state.fields))
+          field = ValueInfo::getExternal(value, index);
+        update(lattice, state);
+      }
   }
 
 private:
@@ -337,7 +360,8 @@ private:
     if (condition.isUnreached())
       return;
     bool isKnown = !condition.undefined && !condition.defined &&
-                   !condition.external && condition.constants.size() == 1;
+                   condition.externalArgs.empty() &&
+                   condition.constants.size() == 1;
     if (!isKnown || condition.constants[0] != 0)
       update(result, getState(select, select.getTrueValue()));
     if (!isKnown || condition.constants[0] == 0)
@@ -390,7 +414,7 @@ private:
       if (!type || type.getWidth() > 64)
         return update(result, ValueInfo::getDefined());
       info.defined |= value.defined || value.undefined;
-      info.external |= value.external;
+      info.addExternalArgs(value);
       SmallVector<SmallVector<APInt>> extended;
       for (const SmallVector<APInt> &combination : combinations)
         for (uint64_t constant : value.constants) {
@@ -555,7 +579,15 @@ LogicalResult buddy::ame::verifyDescriptors(Operation *root) {
 
   auto getInfo = [&](Value value) {
     const auto *lattice = solver.lookupState<DescriptorLattice>(value);
-    return lattice ? lattice->getValue().getField(0) : ValueInfo();
+    ValueInfo info = lattice ? lattice->getValue().getField(0) : ValueInfo();
+    // An argument that no visible call provides may hold anything, so a path
+    // that carries it may be valid. Otherwise only the visible calls count.
+    for (auto [argument, field] : info.externalArgs) {
+      const auto *source = solver.lookupState<DescriptorLattice>(argument);
+      if (!source || !source->getValue().getField(field).isVisible())
+        info.defined = true;
+    }
+    return info;
   };
 
   bool valid = true;

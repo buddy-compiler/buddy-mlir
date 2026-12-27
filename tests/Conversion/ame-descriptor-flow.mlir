@@ -159,6 +159,81 @@ func.func @selected_descriptor(%matrix: !m, %cond: i1) {
 
 // -----
 
+// An argument from an unknown caller may be valid, so only some paths are wrong.
+!m = !llvm.target<"riscv.ztt.matrix", i32, 4, 4>
+!pair = !llvm.struct<(!m, !m)>
+
+func.func @selected_external_descriptor(%matrix: !m, %type: i64, %cond: i1) {
+  %zero = arith.constant 0 : i64
+  %maybe = arith.select %cond, %type, %zero : i64
+  // expected-warning @+1 {{may be wrong on some paths: sets a zero datatype descriptor}}
+  %typed = ame.msettyp %matrix, %maybe : (!m, i64) -> !m
+  return
+}
+
+func.func @selected_external_matrix(%matrix: !m, %ptr: !llvm.ptr, %cond: i1) {
+  %undef = llvm.mlir.undef : !m
+  %maybe = arith.select %cond, %matrix, %undef : !m
+  // expected-warning @+1 {{may be wrong on some paths: operand #0 has no datatype descriptor}}
+  ame.mss.rm %maybe, %ptr : (!m, !llvm.ptr) -> ()
+  return
+}
+
+llvm.func @branched_external_field(%pair: !pair, %ptr: !llvm.ptr, %cond: i1) {
+  %undef = llvm.mlir.undef : !m
+  %second = llvm.extractvalue %pair[1] : !pair
+  llvm.cond_br %cond, ^bb1(%second : !m), ^bb1(%undef : !m)
+^bb1(%m: !m):
+  // expected-warning @+1 {{may be wrong on some paths: operand #0 has no datatype descriptor}}
+  ame.mss.rm %m, %ptr : (!m, !llvm.ptr) -> ()
+  llvm.return
+}
+
+// -----
+
+// The argument of a public caller is also unknown one call further down.
+!m = !llvm.target<"riscv.ztt.matrix", i32, 4, 4>
+
+func.func private @configure(%matrix: !m, %type: i64) {
+  // expected-warning @+1 {{may be wrong on some paths: sets a zero datatype descriptor}}
+  %typed = ame.msettyp %matrix, %type : (!m, i64) -> !m
+  return
+}
+
+func.func @forwards_argument(%matrix: !m, %type: i64) {
+  call @configure(%matrix, %type) : (!m, i64) -> ()
+  return
+}
+
+func.func @passes_zero(%matrix: !m) {
+  %zero = arith.constant 0 : i64
+  call @configure(%matrix, %zero) : (!m, i64) -> ()
+  return
+}
+
+// -----
+
+// Every visible call is wrong, whatever callers outside the module pass.
+!m = !llvm.target<"riscv.ztt.matrix", i32, 4, 4>
+
+func.func @public_configure(%matrix: !m, %type: i64, %cond: i1) {
+  %zero = arith.constant 0 : i64
+  // expected-error @+1 {{sets a zero datatype descriptor}}
+  %direct = ame.msettyp %matrix, %type : (!m, i64) -> !m
+  %same = arith.select %cond, %type, %zero : i64
+  // expected-error @+1 {{sets a zero datatype descriptor}}
+  %selected = ame.msettyp %matrix, %same : (!m, i64) -> !m
+  return
+}
+
+func.func @call_public_with_zero(%matrix: !m, %cond: i1) {
+  %zero = arith.constant 0 : i64
+  call @public_configure(%matrix, %zero, %cond) : (!m, i64, i1) -> ()
+  return
+}
+
+// -----
+
 !m = !llvm.target<"riscv.ztt.matrix", i32, 4, 4>
 !f = !llvm.target<"riscv.ztt.matrix", f32, 4, 4>
 !bf = !llvm.target<"riscv.ztt.matrix", bf16, 4, 4>
@@ -195,6 +270,10 @@ llvm.func @intrinsic_forms(%m: !m, %m64: !m64, %ptr: !llvm.ptr) {
   %0 = "ame.intr.mls.rm"(%undef, %ptr) : (!m, !llvm.ptr) -> !m
   // expected-error @+1 {{requires the data source and destination to have the same type}}
   %1 = "ame.intr.mcolgather.ew"(%m, %m64, %m) : (!m, !m64, !m) -> !m
+  // expected-error @+1 {{requires the result and destination to have the same type}}
+  %2 = "ame.intr.mcolgather.ew"(%m, %m, %m) : (!m, !m, !m) -> !m64
+  // expected-error @+1 {{requires the result and destination to have the same type}}
+  %3 = "ame.intr.mrowgather.ew"(%m, %m, %m) : (!m, !m, !m) -> !m64
   llvm.return
 }
 

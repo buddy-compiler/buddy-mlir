@@ -99,6 +99,10 @@ LogicalResult buddy::ame::verifyGatherTypes(Operation *op) {
   if (op->getOperand(0).getType() != op->getOperand(1).getType())
     return op->emitOpError("requires the data source and destination to have "
                            "the same type");
+  if (op->getNumResults() != 1 ||
+      op->getResult(0).getType() != op->getOperand(0).getType())
+    return op->emitOpError("requires the result and destination to have the "
+                           "same type");
 
   auto data = llvm::cast<LLVM::LLVMTargetExtType>(op->getOperand(1).getType());
   auto index = llvm::cast<LLVM::LLVMTargetExtType>(op->getOperand(2).getType());
