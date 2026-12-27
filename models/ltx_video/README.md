@@ -61,7 +61,25 @@ enough: the final latents are off by 10 %). The convolutions of the VAE
 decoder take their input as one fp16 value. The weights of T5 are bf16 values
 and are kept exactly.
 
-## Performance
+## Running a package
+
+Target: a SpacemiT K3 with SpacemiT's Linux and glibc 2.38 or later (the
+other build: riscv64 Linux with RVV 1.0, Zfh and Zvfh). `libstdc++`, the MLIR
+runtime libraries and a static `ffmpeg` are in the package; nothing is
+installed or downloaded. It takes 14.6 GB of disk and up to 5.2 GB of
+memory.
+
+```bash
+tar --zstd -xf ruyiai-k3-ltx-video.tar.zst
+cd ruyiai-k3-ltx-video
+sha256sum --quiet -c SHA256SUMS
+./bin/buddy-cli --model ./models/ltx_video/ltx_video.rax --seed 2027 \
+  --prompt "A red fox walks through a snowy forest at sunrise." \
+  --output ./output/fox.mp4
+```
+
+Model files are found relative to the `.rax`, `--output` relative to the
+current directory; the directory can be moved.
 
 Measured on a SpacemiT K3 with 32 GB (seed 2027, 8 threads, files on a RAM
 disk, December 2026):
@@ -76,6 +94,21 @@ disk, December 2026):
 | Total: text / text and image | 54 / 55 s | not measured |
 
 From a disk the first run also reads the 14.6 GB of weights.
+
+Relative L2 error against the official pipeline in f32, K3 build, on the same
+inputs (limits: 2e-2 for the latents, 5e-2 for the frames):
+
+| | text | text and image |
+| --- | --- | --- |
+| T5 embedding | 8.8e-6 | 9.4e-6 |
+| Latents of the first frame | - | 1.8e-4 |
+| Final latents | 4.9e-4 | 1.2e-2 |
+| Decoded frames | 4.8e-4 | 2.3e-3 |
+
+For the column "text and image" the official pipeline got the picture as the
+packaged `ffmpeg` compressed it. Another build of x264 compresses it a little
+differently (by 1.3 of 255 on average), and the model is sensitive to that:
+such a video shows the same scene and motion, but not the same pixels.
 
 The matrix kernels use the TCM of the A100 cores when they get it. Without it
 (another process holds it, or fewer than 8 threads) the results are the same
@@ -112,6 +145,7 @@ and a DiT block takes 3 to 4 times as long.
    The RVV build takes its spec instead, without the two `BUDDY_RISCV`
    options. A default build of Buddy-MLIR does not build this model nor download
    anything.
+4. The package: `package/make_package.sh` (usage in the script).
 
 `specs/bf16_256x256_debug.json` (17 frames) is a small size for development.
 
@@ -123,6 +157,12 @@ and a DiT block takes 3 to 4 times as long.
   to 1024 (the RVV build).
 - `tests/build_stage_test.sh` and `tests/stage_test.py`: one stage against
   PyTorch, on a board; `--ime` for the K3 build.
+- `tests/reference_inputs.py` and `tests/reference_run.py`: the official
+  pipeline on a prompt and an image with the same noise; `reference_run.py
+  compare` checks the tensors that the runner writes to `$BUDDY_LTX_DUMP_DIR`.
+  They need a clone of [LTX-Video](https://github.com/Lightricks/LTX-Video) at
+  `50f0aef1297574a4b29acbdb874e3a363a6d5f2e` and its Python environment
+  (torch 2.6.0, diffusers 0.33.1, transformers 4.51.3, av); a GPU helps.
 
 ## Licences
 
