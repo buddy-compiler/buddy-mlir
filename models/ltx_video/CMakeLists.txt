@@ -1,8 +1,8 @@
-# LTX-Video (2B, 0.9.6 distilled) image-to-video model integration.
+# LTX-Video (2B, 0.9.6 distilled) text and image to video model integration.
 #
 # The text encoder, the transformer and the VAE are compiled as seven stages
-# (codegen/import_ltx_video.py); the runner owns the sampling loop, the title
-# and the MP4 encoding. See README.md for the inputs below.
+# (codegen/import_ltx_video.py); the runner owns the sampling loop and the
+# MP4 encoding. See README.md for the inputs below.
 
 include(${CMAKE_SOURCE_DIR}/tools/buddy-codegen/cmake/buddy_model.cmake)
 
@@ -13,12 +13,10 @@ set(BUDDY_LTX_VIDEO_CHECKPOINT ""
   CACHE FILEPATH "ltxv-2b-0.9.6-distilled-04-25.safetensors")
 set(BUDDY_LTX_VIDEO_TEXT_ENCODER ""
   CACHE PATH "Directory with text_encoder/ and tokenizer/ of T5 v1.1 XXL")
-set(BUDDY_LTX_VIDEO_CONDITIONS ""
-  CACHE FILEPATH "conditions.bin written by codegen/prepare_conditions.py")
 set(BUDDY_LTX_VIDEO_FFMPEG ""
   CACHE FILEPATH "Static riscv64 ffmpeg with libx264, packaged as the encoder")
 
-foreach(_input CHECKPOINT TEXT_ENCODER CONDITIONS FFMPEG)
+foreach(_input CHECKPOINT TEXT_ENCODER FFMPEG)
   if(NOT EXISTS "${BUDDY_LTX_VIDEO_${_input}}")
     message(FATAL_ERROR
       "LTX-Video needs BUDDY_LTX_VIDEO_${_input} (models/ltx_video/README.md)")
@@ -58,7 +56,6 @@ buddy_add_model(
     "${CMAKE_CURRENT_SOURCE_DIR}/codegen/lower_kernels.sh"
     "${CMAKE_CURRENT_SOURCE_DIR}/codegen/release_buffers.py"
   ASSET_FILES
-    "${BUDDY_LTX_VIDEO_CONDITIONS}"
     "${BUDDY_LTX_VIDEO_FFMPEG}"
 )
 

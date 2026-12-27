@@ -1,4 +1,4 @@
-//===- LtxVideoRunner.h - LTX-Video image-to-video runner -----------------===//
+//===- LtxVideoRunner.h - LTX-Video text/image-to-video runner ------------===//
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,14 +23,13 @@ namespace buddy {
 namespace runtime {
 
 /// Generates a video with LTX-Video (2B, distilled) from a prompt and, if one
-/// is given, its first frame. Without a prompt it uses the prompt, the first
-/// frame and the title packaged with the model (conditions.bin).
+/// is given, its first frame.
 ///
 /// The compiled model provides the text encoder (t5_block called once per
 /// layer, t5_final), the VAE (vae_encoder, vae_decoder) and the transformer
 /// (dit_prepare, dit_block called once per layer, dit_final). The runner owns
-/// the tokenizer, the preparation of the picture, the noise, the scheduler, the
-/// title overlay and the MP4 encoding (the packaged ffmpeg).
+/// the tokenizer, the preparation of the picture, the noise, the scheduler
+/// and the MP4 encoding (the packaged ffmpeg).
 class LtxVideoRunner : public InferenceRunner {
 public:
   void run(const RunConfig &cfg) override;

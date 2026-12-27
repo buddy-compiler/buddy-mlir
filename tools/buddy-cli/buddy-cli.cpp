@@ -477,19 +477,13 @@ int main(int argc, char **argv) {
     }
   }
 
-  // A package can declare that it generates a file (output = "file") and that
-  // it has inputs of its own, used without --prompt (inputs = "optional").
-  bool optionalInputs = false;
+  // A package can declare that it generates a file (output = "file").
   if (!raxPath.empty()) {
     try {
       const auto attrs =
           buddy::runtime::ModelManifest::loadFromRax(raxPath).moduleAttrs;
-      auto is = [&](const char *key, const char *value) {
-        auto it = attrs.find(key);
-        return it != attrs.end() && it->second == value;
-      };
-      optionalInputs = is("inputs", "optional");
-      const bool writesFile = is("output", "file");
+      const auto it = attrs.find("output");
+      const bool writesFile = it != attrs.end() && it->second == "file";
       if (writesFile && outputPath.empty())
         throw std::runtime_error("this model needs --output <file>");
       if (!writesFile && !outputPath.empty())
@@ -499,8 +493,6 @@ int main(int argc, char **argv) {
           if (app.count(option))
             throw std::runtime_error(
                 std::string("this model does not support ") + option);
-      if (app.count("--prompt") && prompt.empty() && optionalInputs)
-        throw std::runtime_error("--prompt is empty");
     } catch (const std::exception &e) {
       std::cerr << "\033[31;1m[Error]\033[0m " << e.what() << "\n";
       return 1;
@@ -511,9 +503,8 @@ int main(int argc, char **argv) {
   }
 
   // Speech and vision-language runs are driven by media inputs.
-  if (!optionalInputs && prompt.empty() && prompts.empty() &&
-      audioPath.empty() && imagePath.empty() && !interactive &&
-      perplexityIdsPath.empty()) {
+  if (prompt.empty() && prompts.empty() && audioPath.empty() &&
+      imagePath.empty() && !interactive && perplexityIdsPath.empty()) {
     std::cout << "Prompt: ";
     std::getline(std::cin, prompt);
     std::cout << "\n";

@@ -1,7 +1,7 @@
 # RUN: %PYTHON %s 2>&1 | FileCheck %s
 
-# LTX-Video: the manifest and the buddy-cli options of a package with inputs
-# of its own that writes a file, and the lowering of the RVV kernels. Their
+# LTX-Video: the manifest and the buddy-cli options of a package that
+# writes a file, and the lowering of the RVV kernels. Their
 # results are checked in models/ltx_video/tests.
 
 import os
@@ -30,7 +30,6 @@ SPEC = {
     "image_cond_noise_scale": 0.15,
     "decode_timestep": 0.05,
     "decode_noise_scale": 0.025,
-    "title_frames": 4,
     "crf": 14,
     "weight_file": "arg0.data",
     "so_name": "m.so",
@@ -83,9 +82,7 @@ def cli(name, *args):
 
 with tempfile.TemporaryDirectory() as d:
     text = gen_manifest(SPEC, ABI, "missing_runner.so")
-    plain = text.replace('    output = "file",\n', "").replace(
-        '    inputs = "optional",\n', ""
-    )
+    plain = text.replace('    output = "file",\n', "")
     for name, source in (("video", text), ("plain", plain)):
         with open(f"{d}/{name}.mlir", "w") as f:
             f.write(source)
@@ -97,21 +94,12 @@ with tempfile.TemporaryDirectory() as d:
     video, out = ("--model", f"{d}/video.rax"), ("--output", f"{d}/o.mp4")
     # CHECK: no output: rc=1 {{.*}}needs --output
     cli("no output", *video)
-    # CHECK: empty prompt: rc=1 {{.*}}--prompt is empty
-    cli("empty prompt", *video, *out, "--prompt", "")
     # CHECK: audio: rc=1 {{.*}}does not support --audio
     cli("audio", *video, *out, "--audio", "x.wav")
     # CHECK: prompt: rc=1 {{.*}}missing_runner.so
     cli("prompt", *video, *out, "--prompt", "x", "--image", "x.png")
-    # Without a prompt none is asked for: the run gets to the runner plugin.
-    # CHECK: run: rc=1 {{.*}}missing_runner.so
-    # CHECK-NOT: Prompt:
-    cli("run", *video, *out)
     # CHECK: other model: rc=1 {{.*}}does not support --output
     cli("other model", "--model", f"{d}/plain.rax", *out, "--prompt", "x")
-    # The other models still ask for the prompt.
-    # CHECK: other prompt: rc=1 {{.*}}missing_runner.so
-    cli("other prompt", "--model", f"{d}/plain.rax")
 
     kernels = KernelSet("t")
     kernels.get("linear", 7, 4, 128)

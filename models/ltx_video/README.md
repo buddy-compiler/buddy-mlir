@@ -10,15 +10,12 @@ CLI="./bin/buddy-cli --model ./models/ltx_video/ltx_video.rax --seed 2027"
 $CLI --output fox.mp4 --prompt "A red fox walks through a snowy forest ..."
 # image to video: the picture is the first frame
 $CLI --output rover.mp4 --image rover.jpg --prompt "A lunar rover drives ..."
-# the prompt, the first frame and the title of the package
-$CLI --output new_year_2027.mp4
 ```
 
 - `--prompt`: up to 255 tokens (about 180 words), in English: the text encoder
   (T5) knows few other languages, and characters it does not know are an
   error. Describe the subject, what moves, the light and the camera in a few
-  full sentences. It needs `text_encoder.data` (9.5 GB), an optional part of a
-  package.
+  full sentences. Without `--prompt`, `buddy-cli` asks for it.
 - `--image`: PNG, JPEG or BMP, only together with `--prompt`. The video starts
   with this picture; it is not a reference for a style or a person. The center
   is cropped to 16:9 and scaled to 512 x 288.
@@ -26,9 +23,7 @@ $CLI --output new_year_2027.mp4
   same inputs give the same file on the same machine.
 
 Next to `--output NAME.mp4`, in a directory that must exist, a run writes
-`NAME.json`: prompt, seed, time of every step, peak memory, SHA-256. With the
-inputs of the package the video has a title over its last 18 frames, and
-`NAME_untitled.mp4` has the same frames without it.
+`NAME.json`: prompt, seed, time of every step, peak memory, SHA-256.
 
 512 x 288, 49 frames, 12 fps (4.08 s), H.264 yuv420p, 8 denoising steps,
 guidance 1. The output is written to a temporary file and renamed when it is
@@ -42,12 +37,9 @@ complete, so a failed run leaves no video.
 | picture -> latents of the first frame | runner, the packaged `ffmpeg` (the model expects a picture that went through H.264), VAE encoder compiled by Buddy-MLIR |
 | noise, conditioning, scheduler | runner |
 | 28 DiT blocks at each of the 8 steps, VAE decoder | compiled by Buddy-MLIR |
-| title (inputs of the package only), H.264 / MP4 | runner, the packaged `ffmpeg` |
+| H.264 / MP4 | runner, the packaged `ffmpeg` |
 
-All of it runs on the board. For a run without `--prompt`, `conditions.bin`
-holds the T5 embedding of a prompt, the latents of a first frame and the
-picture of a title, prepared on a development machine: encodings of inputs, no
-result of the model.
+All of it runs on the board.
 
 ## Two builds
 
@@ -58,8 +50,8 @@ result of the model.
 
 Everything else (norms, activations, softmax, ...) is RVV code in both. In
 the K3 build the runner moves the inference to the A100 cores by itself
-(`/proc/set_ai_thread`); reading the package, the title and the encoder stay
-on the other cores.
+(`/proc/set_ai_thread`); reading the package and the encoder stay on the
+other cores.
 
 Precision: sums are f32 in both builds. The RVV build multiplies the bf16
 weights of the checkpoint with f32 activations. The matrix engine multiplies
@@ -74,17 +66,16 @@ and are kept exactly.
 Target: a SpacemiT K3 with SpacemiT's Linux and glibc 2.38 or later (the
 other build: riscv64 Linux with RVV 1.0, Zfh and Zvfh). `libstdc++`, the MLIR
 runtime libraries and a static `ffmpeg` are in the package; nothing is
-installed or downloaded. It takes 5.1 GB of disk, 14.6 GB with the text
-encoder, and up to 5.2 GB of memory.
+installed or downloaded. It takes 14.6 GB of disk and up to 5.2 GB of
+memory.
 
 ```bash
-tar --zstd -xf ruyiai-k3-ltx-video-2027.tar.zst
-# for --prompt: unpacks into the same directory
-tar --zstd -xf ruyiai-k3-ltx-video-2027-text-encoder.tar.zst
-cd ruyiai-k3-ltx-video-2027
-sha256sum --quiet -c SHA256SUMS TEXT_ENCODER.SHA256
+tar --zstd -xf ruyiai-k3-ltx-video.tar.zst
+cd ruyiai-k3-ltx-video
+sha256sum --quiet -c SHA256SUMS
 ./bin/buddy-cli --model ./models/ltx_video/ltx_video.rax --seed 2027 \
-  --output ./output/new_year_2027.mp4
+  --prompt "A red fox walks through a snowy forest at sunrise." \
+  --output ./output/fox.mp4
 ```
 
 Model files are found relative to the `.rax`, `--output` relative to the
@@ -95,25 +86,24 @@ disk, December 2026):
 
 | | K3 build, A100 cores | RVV build, X100 cores |
 | --- | --- | --- |
-| Text encoder (`--prompt`) | 3.6 s | not measured |
+| Text encoder | 3.6 s | not measured |
 | Picture encoder (`--image`) | 1.0 s | not measured |
 | DiT, 8 steps of 28 blocks | 35 s | 241 s |
 | VAE decoder | 13 s | 101 s |
-| Encoding (X100 cores), without / with a title | 2 / 4 s | - / 5 s |
-| Total: text / text and image / inputs of the package | 54 / 56 / 53 s | - / - / 347 s |
+| H.264 (X100 cores) | 2 s | not measured |
+| Total: text / text and image | 54 / 55 s | not measured |
 
-From a disk the first run also reads 9.5 GB for `--prompt` and 5 GB for the
-rest.
+From a disk the first run also reads the 14.6 GB of weights.
 
 Relative L2 error against the official pipeline in f32, K3 build, on the same
 inputs (limits: 2e-2 for the latents, 5e-2 for the frames):
 
-| | text | text and image | inputs of the package |
-| --- | --- | --- | --- |
-| T5 embedding | 8.8e-6 | 9.4e-6 | - |
-| Latents of the first frame | - | 1.8e-4 | - |
-| Final latents | 4.9e-4 | 1.2e-2 | 5.7e-4 |
-| Decoded frames | 4.8e-4 | 2.3e-3 | 3.6e-4 |
+| | text | text and image |
+| --- | --- | --- |
+| T5 embedding | 8.8e-6 | 9.4e-6 |
+| Latents of the first frame | - | 1.8e-4 |
+| Final latents | 4.9e-4 | 1.2e-2 |
+| Decoded frames | 4.8e-4 | 2.3e-3 |
 
 For the column "text and image" the official pipeline got the picture as the
 packaged `ffmpeg` compressed it. Another build of x264 compresses it a little
@@ -131,8 +121,7 @@ and a DiT block takes 3 to 4 times as long.
    (SHA-256 `94891bd4bd08de30d484befbfc54fdcffe6d1596a131baad700b9baa5e1de86b`,
    checked by the importer), `text_encoder/` and `tokenizer/`.
 2. The encoder: `package/build_ffmpeg.sh <riscv gnu toolchain> <source dir>`.
-3. The conditions, see "Other inputs in the package".
-4. The model, with the cross-compilation set up as in
+3. The model, with the cross-compilation set up as in
    [CrossCompilingRaxFile.md](../../docs/CrossCompilingRaxFile.md):
 
    ```bash
@@ -149,7 +138,6 @@ and a DiT block takes 3 to 4 times as long.
      --cmake-args=-DBUDDY_RAX_EMBED_PAYLOAD=OFF \
      --cmake-args=-DBUDDY_LTX_VIDEO_CHECKPOINT=<...>.safetensors \
      --cmake-args=-DBUDDY_LTX_VIDEO_TEXT_ENCODER=<directory of both> \
-     --cmake-args=-DBUDDY_LTX_VIDEO_CONDITIONS=<...>/conditions.bin \
      --cmake-args=-DBUDDY_LTX_VIDEO_FFMPEG=<...>/prefix/ffmpeg
    make riscv-cli
    ```
@@ -157,34 +145,9 @@ and a DiT block takes 3 to 4 times as long.
    The RVV build takes its spec instead, without the two `BUDDY_RISCV`
    options. A default build of Buddy-MLIR does not build this model nor download
    anything.
-5. The package: `package/make_package.sh` (usage in the script).
+4. The package: `package/make_package.sh` (usage in the script).
 
 `specs/bf16_256x256_debug.json` (17 frames) is a small size for development.
-
-## Other inputs in the package
-
-`conditions.bin` is what a run without `--prompt` uses. It also has a title.
-
-`codegen/prepare_conditions.py` needs a clone of
-[LTX-Video](https://github.com/Lightricks/LTX-Video) at
-`50f0aef1297574a4b29acbdb874e3a363a6d5f2e` and its Python environment
-(torch 2.6.0, diffusers 0.33.1, transformers 4.51.3, av, pycairo); a GPU
-helps. The commands run in this directory, or in `tools/` of a package.
-
-```bash
-python assets/make_first_frame.py --font Montserrat-Bold.ttf -o first_frame.png
-python codegen/prepare_conditions.py --ltx-repo LTX-Video \
-  --checkpoint ltxv-2b-0.9.6-distilled-04-25.safetensors \
-  --text-encoder <dir with text_encoder/ and tokenizer/> \
-  --spec specs/k3_ime_512x288.json --image first_frame.png \
-  --prompt "$(cat prompt.txt)" --title "Happy New Year 2027" \
-  --subtitle "RuyiAI × Buddy Compiler" --font Montserrat-Bold.ttf \
-  -o conditions.bin
-```
-
-Then replace `models/ltx_video/conditions.bin` of the package; the model is
-not rebuilt. Without `--image` it is text to video. Size, frame count and
-frame rate are compiled in.
 
 ## Tests
 
@@ -194,9 +157,12 @@ frame rate are compiled in.
   to 1024 (the RVV build).
 - `tests/build_stage_test.sh` and `tests/stage_test.py`: one stage against
   PyTorch, on a board; `--ime` for the K3 build.
-- `tests/reference_run.py`: the official pipeline on `conditions.bin` with the
-  same noise; `reference_run.py compare` checks the tensors that the runner
-  writes to `$BUDDY_LTX_DUMP_DIR`.
+- `tests/reference_inputs.py` and `tests/reference_run.py`: the official
+  pipeline on a prompt and an image with the same noise; `reference_run.py
+  compare` checks the tensors that the runner writes to `$BUDDY_LTX_DUMP_DIR`.
+  They need a clone of [LTX-Video](https://github.com/Lightricks/LTX-Video) at
+  `50f0aef1297574a4b29acbdb874e3a363a6d5f2e` and its Python environment
+  (torch 2.6.0, diffusers 0.33.1, transformers 4.51.3, av); a GPU helps.
 
 ## Licences
 
@@ -206,4 +172,4 @@ a commercial licence from Lightricks). `arg0.data` is a modified form of the
 checkpoint: the same values in another layout. T5 v1.1 (`text_encoder.data`,
 `tokenizer.json`) is under Apache-2.0. Videos are machine-generated
 and should be disclosed as such. `ffmpeg` is built with x264 and is
-GPL-2.0-or-later. Montserrat is under the SIL Open Font License 1.1.
+GPL-2.0-or-later.

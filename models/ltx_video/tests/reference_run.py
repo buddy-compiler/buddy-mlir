@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# ===- reference_run.py - The official pipeline on conditions.bin ---------===//
+# ===- reference_run.py - The official pipeline as a reference ------------===//
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -15,8 +15,8 @@
 #
 # ===----------------------------------------------------------------------===//
 #
-# Runs LTXVideoPipeline of Lightricks/LTX-Video on a conditions.bin, in f32,
-# with every random number from one PyTorch CPU generator, and writes the
+# Runs LTXVideoPipeline of Lightricks/LTX-Video on the output of
+# reference_inputs.py, in f32, with every random number from one PyTorch CPU generator, and writes the
 # tensors LtxVideoRunner writes with BUDDY_LTX_DUMP_DIR: noise, velocity_<s>,
 # latents_<s>, vae_input, pixels (.f32), and the video.
 #
@@ -36,10 +36,6 @@ import sys
 import time
 
 import numpy
-
-sys.path.insert(
-    0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../codegen")
-)
 
 LIMITS = {
     "noise": 1e-5,
@@ -93,11 +89,10 @@ def run(args):
     )
     from ltx_video.models.transformers.transformer3d import Transformer3DModel
     from ltx_video.schedulers.rf import RectifiedFlowScheduler
-    from prepare_conditions import read
 
     with open(args.spec) as f:
         spec = json.load(f)
-    header, cond = read(args.conditions)
+    cond = numpy.load(args.inputs)
     dtype = getattr(torch, args.dtype)
     device = args.device
     f, h, w = (
@@ -134,7 +129,7 @@ def run(args):
             os.path.join(args.dir, name + ".f32")
         )
 
-    # The latent of the first frame comes from the conditions.
+    # The latent of the first frame comes from the inputs.
     pictured = "first_frame" in cond
     if pictured:
         latent = torch.from_numpy(cond["first_frame"].copy()).T.reshape(
@@ -241,7 +236,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--ltx-repo", required=True)
     p.add_argument("--checkpoint", required=True)
-    p.add_argument("--conditions", required=True)
+    p.add_argument("--inputs", required=True)
     p.add_argument("--spec", required=True)
     p.add_argument("--dir", required=True)
     p.add_argument("--seed", type=int, default=2027)

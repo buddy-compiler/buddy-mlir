@@ -29,8 +29,7 @@
 # kernels all stages call), the weights in arg0.data and those of T5, with its
 # token embedding and position bias, in text_encoder.data (a page aligned
 # section per stage, one per layer for the blocks), the layout of these files
-# and of the inputs in ltx_abi.json, and tokenizer.json. The conditions a
-# package uses by default are made by prepare_conditions.py.
+# and of the inputs in ltx_abi.json, and tokenizer.json.
 #
 # ===----------------------------------------------------------------------===//
 

@@ -1,4 +1,4 @@
-//===- LtxVideoRunner.cpp - LTX-Video image-to-video runner ---------------===//
+//===- LtxVideoRunner.cpp - LTX-Video text/image-to-video runner ----------===//
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,11 +17,10 @@
 // The sampling loop follows the pipeline of Lightricks/LTX-Video for the
 // distilled 0.9.6 checkpoint: rectified flow with stochastic sampling, no
 // guidance, the first latent frame conditioned on the encoded image if there
-// is one. The prompt and the image come from the command line, encoded here by
-// T5 and the VAE encoder, or from the package (conditions.bin). The
-// random numbers are those of a PyTorch CPU generator, in the order in which
-// that pipeline draws them, so a run can be compared with it step by step
-// (BUDDY_LTX_DUMP_DIR writes the intermediate tensors).
+// is one. T5 encodes the prompt, the VAE encoder the image. The random numbers
+// are those of a PyTorch CPU generator, in the order in which that pipeline
+// draws them, so a run can be compared with it step by step (BUDDY_LTX_DUMP_DIR
+// writes the intermediate tensors).
 //
 //===----------------------------------------------------------------------===//
 
@@ -302,12 +301,10 @@ private:
 
 /// What a video is generated from.
 struct Conditions {
+  std::string prompt;
   std::vector<float> text;       // [text tokens, 4096]
   std::vector<float> textMask;   // [text tokens], 1 = a token of the prompt
   std::vector<float> firstFrame; // [tokens per frame, 128], or empty
-  std::vector<uint8_t> title;    // [height, width, 4], straight alpha, or empty
-  std::string prompt;
-  std::string digest;
 };
 
 std::string hexDigest(const void *data, size_t size) {
@@ -320,69 +317,6 @@ std::string hexDigest(const void *data, size_t size) {
     at += n;
   }
   return llvm::toHex(sha.final(), /*LowerCase=*/true);
-}
-
-/// conditions.bin, written by codegen/prepare_conditions.py: "LTXCOND1", the
-/// size of a JSON header (u64, little endian), the header, the tensors.
-Conditions loadConditions(const std::string &path, int64_t textTokens,
-                          int64_t frameTokens, int64_t height, int64_t width) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in)
-    fail("cannot open the conditions " + path);
-  const std::string file((std::istreambuf_iterator<char>(in)),
-                         std::istreambuf_iterator<char>());
-  const std::string hint =
-      " (re-create it with models/ltx_video/codegen/prepare_conditions.py)";
-  uint64_t headerSize = 0;
-  if (file.size() < 16 || file.compare(0, 8, "LTXCOND1") != 0)
-    fail(path + " is not a conditions file" + hint);
-  std::memcpy(&headerSize, file.data() + 8, 8);
-  if (headerSize > file.size() - 16)
-    fail(path + " is truncated" + hint);
-  auto parsed =
-      llvm::json::parse(llvm::StringRef(file.data() + 16, headerSize));
-  if (!parsed) {
-    llvm::consumeError(parsed.takeError());
-    fail(path + ": corrupt header" + hint);
-  }
-  const auto *header = parsed->getAsObject();
-  const char *payload = file.data() + 16 + headerSize;
-  const size_t payloadSize = file.size() - 16 - headerSize;
-  if (!header)
-    fail(path + ": corrupt header" + hint);
-  Conditions c;
-  c.digest = hexDigest(payload, payloadSize);
-  if (header->getString("sha256").value_or("") != c.digest)
-    fail(path + ": corrupt data, the SHA-256 does not match" + hint);
-  c.prompt = header->getString("prompt").value_or("").str();
-  const auto *tensors = header->getObject("tensors");
-  auto read = [&](const char *name, auto &out,
-                  std::initializer_list<int64_t> shape) {
-    const auto *t = tensors ? tensors->getObject(name) : nullptr;
-    const auto *dims = t ? t->getArray("shape") : nullptr;
-    const auto offset = t ? t->getInteger("offset") : std::nullopt;
-    bool ok = dims && offset && *offset >= 0 && dims->size() == shape.size();
-    size_t count = 1, i = 0;
-    for (int64_t d : shape) {
-      ok = ok && (*dims)[i++].getAsInteger().value_or(-1) == d;
-      count *= d;
-    }
-    const size_t bytes = count * sizeof(out[0]);
-    if (!ok || bytes > payloadSize || size_t(*offset) > payloadSize - bytes)
-      fail(path + ": '" + name + "' does not fit this model" + hint);
-    out.resize(count);
-    std::memcpy(out.data(), payload + *offset, bytes);
-  };
-  read("text_embedding", c.text, {textTokens, 4096});
-  read("text_mask", c.textMask, {textTokens});
-  if (tensors && tensors->get("first_frame"))
-    read("first_frame", c.firstFrame, {frameTokens, 128});
-  read("title", c.title, {height, width, 4});
-  for (const auto *v : {&c.text, &c.textMask, &c.firstFrame})
-    for (float x : *v)
-      if (!std::isfinite(x))
-        fail(path + ": NaN or infinity in the conditions" + hint);
-  return c;
 }
 
 /// The 256 sinusoidal features (cos, sin) of t * scale.
@@ -705,26 +639,6 @@ template <typename Fn> Fn symbol(void *model, const std::string &name) {
   return reinterpret_cast<Fn>(p);
 }
 
-/// Blends the title over the last frames; it fades in over half a second.
-void overlayTitle(std::vector<uint8_t> &rgb, const std::vector<uint8_t> &title,
-                  int64_t frames, int64_t first, int64_t fade) {
-  const int64_t pixels = int64_t(title.size()) / 4;
-  for (int64_t f = first; f < frames; ++f) {
-    const int64_t level = std::min<int64_t>(f - first + 1, fade);
-    uint8_t *frame = rgb.data() + f * pixels * 3;
-    for (int64_t i = 0; i < pixels; ++i) {
-      const int64_t alpha = title[i * 4 + 3] * level;
-      for (int c = 0; alpha && c < 3; ++c) {
-        const int64_t full = 255 * fade;
-        frame[i * 3 + c] =
-            uint8_t((title[i * 4 + c] * alpha +
-                     frame[i * 3 + c] * (full - alpha) + full / 2) /
-                    full);
-      }
-    }
-  }
-}
-
 /// Runs `work` on a thread of its own: the thread pool of the model pins the
 /// thread that uses it to one core, and the encoder would inherit that.
 /// `aiCores`: on the AI cores of the SpacemiT K3. A thread that writes to
@@ -769,13 +683,11 @@ void LtxVideoRunner::run(const RunConfig &cfg) {
   };
   if (!cfg.prompts.empty())
     fail("one prompt at a time");
-  // Without --prompt the inputs are those of the package.
-  const bool custom = !cfg.prompt.empty(), picture = !cfg.imagePath.empty();
-  if (custom && blank(cfg.prompt))
-    fail("--prompt is empty");
-  if (picture && !custom)
-    fail("--image needs --prompt: describe what happens in the video that "
-         "starts with this picture");
+  const bool picture = !cfg.imagePath.empty();
+  if (blank(cfg.prompt))
+    fail(picture ? "--image needs --prompt: describe what happens in the video "
+                   "that starts with this picture"
+                 : "the prompt is empty: pass --prompt \"<text>\"");
   if (cfg.raxPath.empty())
     fail("pass --model <.rax>");
   if (cfg.outputPath.empty())
@@ -801,9 +713,8 @@ void LtxVideoRunner::run(const RunConfig &cfg) {
       int64_t(rotaryFreq.size()) != intAttr(m, "dim") / 6)
     fail("bad manifest: wrong number of frequencies");
   const float decodeNoise = floatAttr(m, "decode_noise_scale");
-  const int64_t titleFrames = intAttr(m, "title_frames");
   if (lf * 8 - 7 != frames || lh * 32 != height || lw * 32 != width ||
-      cond <= 0 || fps <= 0 || titleFrames > frames)
+      cond <= 0 || fps <= 0)
     fail("inconsistent video size in the manifest");
 
   // ---- what can fail early must not fail after the inference ---------------
@@ -816,15 +727,9 @@ void LtxVideoRunner::run(const RunConfig &cfg) {
     fail("the output directory " + directory.string() + " does not exist");
   if (fs::is_directory(output))
     fail("--output names a directory: " + output.string());
-  auto sibling = [&](const char *suffix) {
-    fs::path p = output;
-    return p.replace_filename(output.stem().string() + suffix);
-  };
-  PendingFile titled(output), record(sibling(".json"));
-  // The title belongs to the packaged inputs.
-  std::unique_ptr<PendingFile> untitled;
-  if (!custom)
-    untitled = std::make_unique<PendingFile>(sibling("_untitled.mp4"));
+  fs::path recordPath = output;
+  recordPath.replace_extension(".json");
+  PendingFile video(output), record(recordPath);
   auto encoder = m.resolvedModuleAttrs.find("encoder_uri");
   if (encoder == m.resolvedModuleAttrs.end() ||
       ::access(encoder->second.c_str(), X_OK) != 0)
@@ -832,27 +737,13 @@ void LtxVideoRunner::run(const RunConfig &cfg) {
          (encoder == m.resolvedModuleAttrs.end() ? std::string()
                                                  : ": " + encoder->second));
   Conditions given;
-  std::vector<int64_t> promptIds;
-  std::unique_ptr<Weights> textWeights;
+  const size_t first = cfg.prompt.find_first_not_of(" \t\r\n"),
+               last = cfg.prompt.find_last_not_of(" \t\r\n");
+  given.prompt = cfg.prompt.substr(first, last - first + 1);
+  const std::vector<int64_t> promptIds = tokenize(
+      constantPath(m, "tokenizer"), given.prompt, textTokens, given.textMask);
   std::vector<float> pixelsIn; // of the picture, in [-1, 1]
   std::string pictureDigest;
-  if (custom) {
-    const std::string path = constantPath(m, "text_params");
-    if (!fs::exists(path))
-      fail("--prompt needs the text encoder of this model: put "
-           "text_encoder.data into " +
-           fs::path(path).parent_path().string() + " (see README.md)");
-    textWeights =
-        std::make_unique<Weights>(path, intAttr(m, "text_params_bytes"));
-    const size_t first = cfg.prompt.find_first_not_of(" \t\r\n"),
-                 last = cfg.prompt.find_last_not_of(" \t\r\n");
-    given.prompt = cfg.prompt.substr(first, last - first + 1);
-    promptIds = tokenize(constantPath(m, "tokenizer"), given.prompt, textTokens,
-                         given.textMask);
-  } else {
-    given = loadConditions(constantPath(m, "conditions"), textTokens, cond,
-                           height, width);
-  }
   if (picture) {
     const std::string file = readFile(cfg.imagePath, "the picture");
     pictureDigest = hexDigest(file.data(), file.size());
@@ -864,6 +755,8 @@ void LtxVideoRunner::run(const RunConfig &cfg) {
       pixelsIn.push_back(float(v) / 127.5f - 1.0f);
   }
   Weights weights(constantPath(m, "params"), intAttr(m, "params_bytes"));
+  auto textWeights = std::make_unique<Weights>(constantPath(m, "text_params"),
+                                               intAttr(m, "text_params_bytes"));
 
   uint64_t seed = cfg.samplerConfig.seed;
   if (seed > 0xFFFFFFFFull)
@@ -912,14 +805,13 @@ void LtxVideoRunner::run(const RunConfig &cfg) {
               << ", " << frames << " frames, " << fps << " fps, " << steps
               << " steps, seed " << seed << "\n[ltx-video] model library "
               << m.soPath << (aiCores == "none" ? "" : " on the A100 cores")
-              << "\n[ltx-video] "
-              << (picture  ? "from the prompt and the picture " + cfg.imagePath
-                  : custom ? std::string("from the prompt")
-                           : "conditions sha256 " + given.digest)
-              << "\n[ltx-video] prompt: " << given.prompt << "\n";
+              << "\n[ltx-video] prompt: " << given.prompt
+              << (picture ? "\n[ltx-video] first frame: " + cfg.imagePath
+                          : std::string())
+              << "\n";
 
     // ---- text encoder ------------------------------------------------------
-    if (custom) {
+    {
       const Timer timer;
       const int64_t blocks = intAttr(m, "text_layers"),
                     bytes = intAttr(m, "t5_block_bytes"),
@@ -1122,25 +1014,16 @@ void LtxVideoRunner::run(const RunConfig &cfg) {
   };
   runOnThread(aiCores != "none", infer);
 
-  // ---- title and encoding -------------------------------------------------
+  // ---- encoding ------------------------------------------------------------
   const Timer encodeTimer;
-  const int64_t crf = intAttr(m, "crf");
-  const std::string comment =
-      "Machine-generated video (AI): LTX-Video 2B 0.9.6 distilled compiled "
-      "with Buddy Compiler; seed " +
-      std::to_string(seed);
-  if (untitled) {
-    encode(encoder->second, rgb, width, height, fps, crf,
-           comment + "; no title", untitled->temporary());
-    overlayTitle(rgb, given.title, frames, frames - titleFrames,
-                 std::max<int64_t>(fps / 2, 1));
-  }
-  encode(encoder->second, rgb, width, height, fps, crf,
-         comment + (untitled ? "; title added after the inference" : ""),
-         titled.temporary());
+  encode(encoder->second, rgb, width, height, fps, intAttr(m, "crf"),
+         "Machine-generated video (AI): LTX-Video 2B 0.9.6 distilled compiled "
+         "with Buddy Compiler; seed " +
+             std::to_string(seed),
+         video.temporary());
   const double encodeSeconds = encodeTimer.seconds();
 
-  const std::string digest = fileDigest(titled.temporary());
+  const std::string digest = fileDigest(video.temporary());
   llvm::json::Object info{
       {"model", m.modelName},
       {"output", output.filename().string()},
@@ -1159,17 +1042,12 @@ void LtxVideoRunner::run(const RunConfig &cfg) {
       {"picture_encoder_seconds", pictureSeconds},
       {"dit_seconds", ditSeconds},
       {"vae_seconds", vaeSeconds},
-      {"title_and_encode_seconds", encodeSeconds},
+      {"encode_seconds", encodeSeconds},
       {"wall_seconds", wall.seconds()},
       {"peak_rss_mb_after_dit", ditPeak},
       {"peak_rss_mb_after_vae", vaePeak},
       {"peak_rss_mb", peakRssMb(RUSAGE_SELF)},
       {"peak_rss_mb_encoder_process", peakRssMb(RUSAGE_CHILDREN)}};
-  if (untitled) {
-    info["untitled_sha256"] = fileDigest(untitled->temporary());
-    info["conditions_sha256"] = given.digest;
-    info["title_first_frame"] = frames - titleFrames;
-  }
   if (picture)
     info["picture_sha256"] = pictureDigest;
   {
@@ -1183,10 +1061,8 @@ void LtxVideoRunner::run(const RunConfig &cfg) {
       fail("cannot write " + record.target().string());
     }
   }
-  if (untitled)
-    untitled->commit();
   record.commit();
-  titled.commit(); // last: its presence means that everything succeeded
+  video.commit(); // last: its presence means that everything succeeded
 
   std::fprintf(stderr,
                "[ltx-video] prompt %.1f s, picture %.1f s, DiT %.1f s, "

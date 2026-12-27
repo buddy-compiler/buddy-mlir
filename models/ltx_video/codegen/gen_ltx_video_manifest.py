@@ -65,8 +65,6 @@ def gen_manifest(spec, abi, runner_library, deps=(), version="0.1.0"):
         "model_name": spec["model_id"],
         "variant": spec["variant"],
         "output": "file",
-        # The package has a prompt and a first frame of its own.
-        "inputs": "optional",
         "frames": frames,
         "height": height,
         "width": width,
@@ -76,7 +74,6 @@ def gen_manifest(spec, abi, runner_library, deps=(), version="0.1.0"):
         "decode_timestep": spec["decode_timestep"],
         "decode_timestep_scale": abi["decode_timestep_scale"],
         "decode_noise_scale": spec["decode_noise_scale"],
-        "title_frames": spec["title_frames"],
         "crf": spec["crf"],
         "layers": abi["layers"],
         "dim": abi["dim"],
@@ -112,18 +109,12 @@ def gen_manifest(spec, abi, runner_library, deps=(), version="0.1.0"):
         f'uri = "file:{spec["weight_file"]}"}}'
     )
     lines.append(
-        '  rhal.constant @conditions {id = 2 : i32, storage = "external",\n'
-        f"    type = tensor<{abi['text_tokens']}x4096xf32>, "
-        'uri = "file:conditions.bin"}'
-    )
-    # An optional file: without it the package runs its own prompt only.
-    lines.append(
-        '  rhal.constant @text_params {id = 3 : i32, storage = "external",\n'
+        '  rhal.constant @text_params {id = 2 : i32, storage = "external",\n'
         f"    type = tensor<{abi['text_params_bytes'] // 4}xf32>, "
         'uri = "file:text_encoder.data"}'
     )
     lines.append(
-        '  rhal.constant @tokenizer {id = 4 : i32, storage = "external",\n'
+        '  rhal.constant @tokenizer {id = 3 : i32, storage = "external",\n'
         f"    type = tensor<{abi['vocabulary']}xf32>, "
         'uri = "file:tokenizer.json"}'
     )

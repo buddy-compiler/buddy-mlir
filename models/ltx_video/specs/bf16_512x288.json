@@ -19,7 +19,6 @@
   "image_cond_noise_scale": 0.15,
   "decode_timestep": 0.05,
   "decode_noise_scale": 0.025,
-  "title_frames": 18,
   "crf": 14,
   "num_threads": 8,
   "thread_pool": true,
