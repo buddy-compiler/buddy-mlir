@@ -4,8 +4,10 @@ find_package(Threads REQUIRED)
 
 add_library(buddy-server-core STATIC
   src/BuddyServerApp.cpp
+  src/ModelServiceV2.cpp
   src/http/SimpleHttpServer.cpp
   src/plugin/ServerModelPluginHandle.cpp
+  src/plugin/ServerModelV2.cpp
   src/protocol/AudioTranscriptionJsonCodec.cpp
   src/protocol/JsonCodec.cpp
 )
@@ -18,6 +20,7 @@ target_include_directories(buddy-server-core PUBLIC
 )
 target_link_libraries(buddy-server-core PUBLIC
   buddy_runtime_core
+  buddy_server_protocol
   buddy_runtime_llm
   buddy_runtime_rax_dependencies
   LLVMSupport
