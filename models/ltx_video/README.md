@@ -92,14 +92,14 @@ and a DiT block takes 3 to 4 times as long.
    [CrossCompilingRaxFile.md](../../docs/CrossCompilingRaxFile.md):
 
    ```bash
-   python3 tools/buddy-codegen/build_model.py \
+   CMAKE_GENERATOR=Ninja python3 tools/buddy-codegen/build_model.py \
      --spec models/ltx_video/specs/k3_ime_512x288.json --build-dir build \
      --target ltx_video_rax --is-rvv-crosscompile \
      --riscv-gnu-toolchain ${BUILD_RISCV_GNU_TOOLCHAIN_DIR} \
      --riscv-mlir-c-runner-utils ${RISCV_MLIR_C_RUNNER_UTILS} \
      --riscv-llvm-build-dir ${RISCV_LLVM_BUILD_DIR} \
      --buddy-mlir-build-dir ${BUDDY_MLIR_BUILD_DIR} \
-     --cmake-args=-GNinja --cmake-args=-DCMAKE_BUILD_TYPE=Release \
+     --cmake-args=-DCMAKE_BUILD_TYPE=Release \
      --cmake-args=-DBUDDY_RISCV_VLEN=1024 \
      --cmake-args=-DBUDDY_RISCV_ENABLE_ZFH_ZVFH=ON \
      --cmake-args=-DBUDDY_RAX_EMBED_PAYLOAD=OFF \
