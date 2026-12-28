@@ -5,17 +5,28 @@ tools and RA-mini SystemC v0.3.1.
 
 ## 1. Generate the object file with Make
 
-Run these commands from the Buddy-MLIR repository root. Make writes the object
-file to `examples/BDLAMEDialect/bdlame-matmul.o`.
+Run these commands from the Buddy-MLIR repository root. Choose a demo from the
+table and set `name` to its Make target prefix.
+
+| Make target prefix | Operation | Input and accumulator |
+| --- | --- | --- |
+| `bdlame-matmul` | BDLAME dialect operations | i8 to i32 |
+| `linalg-to-bdlame-matmul-i8` | `linalg.matmul` | i8 to i32 |
+| `linalg-to-bdlame-matmul-f16` | `linalg.matmul` | f16 to f32 |
+| `linalg-to-bdlame-generic-i8` | `linalg.generic` | i8 to i32 |
+| `linalg-to-bdlame-generic-f16` | `linalg.generic` | f16 to f32 |
+
+Make writes the object to `examples/BDLAMEDialect/$name.o`.
 
 ```bash
 cd "$HOME/buddy-mlir"
 repo="$PWD"
 demo="$repo/examples/BDLAMEDialect"
 work="$repo/build/bdlame-ra-mini"
+name=bdlame-matmul
 mkdir -p "$work"
 
-make -C examples/BDLAMEDialect bdlame-matmul-obj
+make -C examples/BDLAMEDialect "${name}-obj"
 ```
 
 ## 2. Set up the simulator
@@ -61,24 +72,24 @@ model_build="$work/systemc-build"
 
 Run these commands from the Buddy-MLIR repository root. Compile the bare-metal
 startup and UART code, then use RISC-V GNU ld to link them with the
-`bdlame-matmul.o` from step 1. Set `riscv_toolchain` to your installation path.
+`$name.o` from step 1. Set `riscv_toolchain` to your installation path.
 
 ```bash
 clang="$repo/llvm/build/bin/clang"
 riscv_toolchain=/path/to/riscv-toolchain
 riscv_ld="$riscv_toolchain/bin/riscv64-unknown-linux-gnu-ld"
 flags=(--target=riscv64-unknown-elf -march=rv64im_zicsr -mabi=lp64 -mno-relax)
-elf="$work/bdlame-matmul-ra-mini.elf"
+elf="$work/$name-ra-mini.elf"
 
 "$clang" "${flags[@]}" -c "$demo/ra-mini/start.S" -o "$work/start.o"
 "$clang" "${flags[@]}" -O2 -ffreestanding -fno-unwind-tables \
   -fno-asynchronous-unwind-tables -c "$demo/ra-mini/uart.c" -o "$work/uart.o"
 
 "$riscv_ld" -m elf64lriscv --no-relax -T "$demo/ra-mini/link.ld" \
-  "$work/start.o" "$demo/bdlame-matmul.o" "$work/uart.o" -o "$elf"
+  "$work/start.o" "$demo/$name.o" "$work/uart.o" -o "$elf"
 ```
 
-The executable is `build/bdlame-ra-mini/bdlame-matmul-ra-mini.elf`.
+The executable is `build/bdlame-ra-mini/$name-ra-mini.elf`.
 
 ## 4. Run the ELF in the simulator
 
@@ -86,7 +97,7 @@ For the prebuilt package, run this command from the Buddy-MLIR repository root.
 Each run creates a new log directory.
 
 ```bash
-run="$work/matmul-$(date +%s%N)"
+run="$work/$name-$(date +%s%N)"
 "$sim/run.sh" --image "$elf" --out "$run" --max-cycles 30000 \
   --expect-uart-hex 392031320a392031320a
 ```
@@ -94,7 +105,7 @@ run="$work/matmul-$(date +%s%N)"
 For a simulator built from source, run this command.
 
 ```bash
-run="$work/matmul-$(date +%s%N)"
+run="$work/$name-$(date +%s%N)"
 python3.12 "$replay/model/systemc/mini_standalone.py" run \
   --build-dir "$model_build" --image "$elf" --out "$run" \
   --max-cycles 30000 --expect-uart-hex 392031320a392031320a
@@ -102,7 +113,7 @@ python3.12 "$replay/model/systemc/mini_standalone.py" run \
 
 ## 5. View the results
 
-The simulator prints matrix C to `build/bdlame-ra-mini/matmul-*/serial.log`.
+The simulator prints matrix C to `build/bdlame-ra-mini/$name-*/serial.log`.
 The `$run` variable from step 4 points to the current run directory. Its
 `result.json` records the UART check and should show a status of `passed`.
 
@@ -111,7 +122,8 @@ cat "$run/serial.log"
 cat "$run/result.json"
 ```
 
-The expected UART output is shown below.
+All five demos produce the same UART output. The floating-point demos check
+that the FP32 results can be printed exactly through the integer UART format.
 
 ```text
 9 12
