@@ -23,6 +23,7 @@ set(BUDDY_TEST_DEPENDS
   buddy-audio-container-test
   buddy-text-container-test
   buddy-rax-dependencies-test
+  buddy-gated-residual-test
   buddy-sampler-test
   buddy-perplexity-test
   buddy-text-generation-test
