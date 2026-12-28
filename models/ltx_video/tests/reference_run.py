@@ -16,16 +16,20 @@
 # ===----------------------------------------------------------------------===//
 #
 # Runs LTXVideoPipeline of Lightricks/LTX-Video on the output of
-# reference_inputs.py, in f32, with every random number from one PyTorch CPU generator, and writes the
-# tensors LtxVideoRunner writes with BUDDY_LTX_DUMP_DIR: noise, velocity_<s>,
-# latents_<s>, vae_input, pixels (.f32), and the video.
+# reference_inputs.py, in f32, with every random number from one PyTorch CPU
+# generator, and writes the tensors LtxVideoRunner writes with
+# BUDDY_LTX_DUMP_DIR: text_embedding, first_frame (with a picture), noise,
+# velocity_<s>, latents_<s>, vae_input, pixels (.f32), and the video.
 #
 # compare: reference_run.py compare REF_DIR RUN_DIR prints relative L2 and
-# maximum absolute error of each tensor. Tolerances, fixed beforehand: noise
-# 1e-5, first velocity 1e-3, last velocity and final latents 2e-2, pixels
-# 5e-2 (relative L2). The official model runs its f32 matrix products and its
-# rotary angles in another order; the later steps accumulate the differences
-# of the earlier ones.
+# maximum absolute error of each tensor; a missing one is an error.
+# Tolerances (relative L2), fixed beforehand: noise 1e-5, first velocity 1e-3,
+# last velocity and final latents 2e-2, pixels 5e-2. The official model runs
+# its f32 matrix products and its rotary angles in another order; the later
+# steps accumulate the differences of the earlier ones. The limits of the
+# encoders were set later, 5 to 10 times what the K3 build measured:
+# text_embedding 1e-4, first_frame 1e-3 (for the picture the runner encoded:
+# reference_inputs.py --picture).
 #
 # ===----------------------------------------------------------------------===//
 
@@ -38,6 +42,8 @@ import time
 import numpy
 
 LIMITS = {
+    "text_embedding": 1e-4,
+    "first_frame": 1e-3,
     "noise": 1e-5,
     "velocity_0": 1e-3,
     "velocity_7": 2e-2,
@@ -47,7 +53,13 @@ LIMITS = {
 
 
 def compare(ref_dir, run_dir):
-    names = ["noise"]
+    names = ["text_embedding"]
+    if any(
+        os.path.exists(os.path.join(d, "first_frame.f32"))
+        for d in (ref_dir, run_dir)
+    ):
+        names.append("first_frame")
+    names.append("noise")
     names += [f"{k}_{s}" for s in range(8) for k in ("velocity", "latents")]
     ok = True
     for name in names + ["vae_input", "pixels"]:
@@ -66,7 +78,7 @@ def compare(ref_dir, run_dir):
         good = finite and (limit is None or rel <= limit)
         ok &= good
         print(
-            f"{name:11s} rel_l2 {rel:.3e}  max_abs {abs(d).max():.3e}  "
+            f"{name:14s} rel_l2 {rel:.3e}  max_abs {abs(d).max():.3e}  "
             f"finite {finite}"
             + (
                 f"  limit {limit:.0e} {'ok' if good else 'FAILED'}"
@@ -129,8 +141,11 @@ def run(args):
             os.path.join(args.dir, name + ".f32")
         )
 
-    # The latent of the first frame comes from the inputs.
+    # The embedding and the latent of the first frame come from the inputs.
     pictured = "first_frame" in cond
+    for name in ("text_embedding", "first_frame"):
+        if name in cond:
+            save(name, torch.from_numpy(cond[name]))
     if pictured:
         latent = torch.from_numpy(cond["first_frame"].copy()).T.reshape(
             1, 128, 1, h, w

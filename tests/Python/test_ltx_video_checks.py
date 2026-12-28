@@ -44,3 +44,26 @@ with tempfile.TemporaryDirectory() as d:
     write(d, files)
     os.remove(f"{d}/ref1.bin")
     print("stage: no reference", fails("stage_test.py", *check))
+
+with tempfile.TemporaryDirectory() as d:
+    names = ["text_embedding", "noise", "vae_input", "pixels"]
+    names += [f"{k}_{s}" for s in range(8) for k in ("velocity", "latents")]
+    dirs = [f"{d}/ref", f"{d}/run"]
+    compare = ["compare", *dirs]
+    for x in dirs:
+        write(x, [f"{n}.f32" for n in names])
+    # CHECK: compare: text only False
+    print("compare: text only", fails("reference_run.py", *compare))
+    # CHECK: compare: wrong embedding True
+    write(dirs[1], ["text_embedding.f32"], 1.01)
+    print("compare: wrong embedding", fails("reference_run.py", *compare))
+    write(dirs[1], ["text_embedding.f32"])
+    # CHECK: compare: one picture True
+    write(dirs[0], ["first_frame.f32"])
+    print("compare: one picture", fails("reference_run.py", *compare))
+    # CHECK: compare: picture False
+    write(dirs[1], ["first_frame.f32"])
+    print("compare: picture", fails("reference_run.py", *compare))
+    # CHECK: compare: wrong picture True
+    write(dirs[1], ["first_frame.f32"], 1.01)
+    print("compare: wrong picture", fails("reference_run.py", *compare))

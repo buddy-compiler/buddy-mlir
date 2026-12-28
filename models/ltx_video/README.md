@@ -96,14 +96,16 @@ disk, December 2026):
 From a disk the first run also reads the 14.6 GB of weights.
 
 Relative L2 error against the official pipeline in f32, K3 build, on the same
-inputs (limits: 2e-2 for the latents, 5e-2 for the frames):
+inputs, as `tests/reference_run.py compare` prints it (limits: 1e-4 for the
+embedding, 1e-3 for the first frame, 2e-2 for the final latents, 5e-2 for the
+frames):
 
 | | text | text and image |
 | --- | --- | --- |
-| T5 embedding | 8.8e-6 | 9.4e-6 |
+| T5 embedding | 1.0e-5 | 1.3e-5 |
 | Latents of the first frame | - | 1.8e-4 |
-| Final latents | 4.9e-4 | 1.2e-2 |
-| Decoded frames | 4.8e-4 | 2.3e-3 |
+| Final latents | 5.6e-4 | 1.2e-2 |
+| Decoded frames | 5.4e-4 | 2.3e-3 |
 
 For the column "text and image" the official pipeline got the picture as the
 packaged `ffmpeg` compressed it. Another build of x264 compresses it a little
