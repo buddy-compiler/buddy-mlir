@@ -122,7 +122,7 @@ if [ -z "${IN_DOCKER:-}" ]; then
   git -C "${HOST_LLVM_SRC}" checkout -f "${LLVM_COMMIT}"
   git -C "${HOST_LLVM_SRC}" reset --hard HEAD
   git -C "${HOST_LLVM_SRC}" clean -fdx
-  "${REPO_ROOT}/scripts/apply_llvm_patches.sh" "${HOST_LLVM_SRC}"
+  "${REPO_ROOT}/scripts/_apply_llvm_patches.sh" "${HOST_LLVM_SRC}"
 
   # Containers on the default bridge cannot resolve mirrors.almalinux.org
   # (dnf fails with "Couldn't resolve host name"): on the x64 runner host,
