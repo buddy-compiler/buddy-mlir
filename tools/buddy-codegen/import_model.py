@@ -1581,10 +1581,9 @@ def export_plain_weights_direct(
                 param_f32.astype(numpy.float32).tobytes(), dtype=numpy.uint16
             )[1::2]
             mm[offset : offset + count] = part
-        elif activation == "f16":
-            mm[offset : offset + count] = tensor.numpy().reshape([-1])
         else:
-            mm[offset : offset + count] = tensor.numpy().reshape([-1])
+            end = offset + count
+            torch.from_numpy(mm[offset:end].reshape(tensor.shape)).copy_(tensor)
         offset += count
     mm.flush()
     del mm
