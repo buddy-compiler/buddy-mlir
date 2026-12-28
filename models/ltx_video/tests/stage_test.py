@@ -7,7 +7,8 @@
 # `make` imports the stage into D (<stage>_*.mlir, <stage>_kernels.mlir) and
 # writes params.bin, random inputs and the outputs of the PyTorch module
 # (ref<i>.bin). Without a checkpoint the weights are random bf16 values of the
-# same shapes. `check` compares out<i>.bin. Tolerance, fixed before the first
+# same shapes. `check` compares every output listed in shapes.txt (out<i>.bin
+# with ref<i>.bin); a missing file is an error. Tolerance, fixed before the first
 # run: relative L2 2e-5 and all values finite (f32 against f32; only the
 # order of the sums differs). With --ime the activations of the convolutions
 # are rounded to fp16 (ltx_ime.py), 46 of them in a row: 2e-3 for the VAE
@@ -158,18 +159,22 @@ def make(args):
 
 
 def check(args):
+    with open(os.path.join(args.dir, "shapes.txt")) as f:
+        lines = [line.split() for line in f]
+    shapes = [[int(n) for n in dims] for kind, *dims in lines if kind == "out"]
+    if not shapes:
+        raise RuntimeError(f"{args.dir}/shapes.txt lists no output")
     ok = True
-    i = 0
     vae = args.ime and args.stage in ("vae_decoder", "vae_encoder")
     tolerance = TOLERANCE_IME_VAE if vae else TOLERANCE
-    while os.path.exists(os.path.join(args.dir, f"ref{i}.bin")):
+    for i, shape in enumerate(shapes):
         ref, out = (
             numpy.fromfile(os.path.join(args.dir, f"{n}{i}.bin"), "f4").astype(
                 float
             )
             for n in ("ref", "out")
         )
-        if ref.shape != out.shape:
+        if not ref.size == out.size == numpy.prod(shape):
             raise RuntimeError(f"{args.stage} output {i}: size")
         rel = numpy.linalg.norm(out - ref) / numpy.linalg.norm(ref)
         good = bool(numpy.isfinite(out).all() and rel < tolerance)
@@ -179,8 +184,7 @@ def check(args):
             f"{abs(out - ref).max():.2e}, max_ref {abs(ref).max():.2e} "
             f"{'ok' if good else 'FAILED'}"
         )
-        i += 1
-    return 0 if ok and i else 1
+    return 0 if ok else 1
 
 
 def main():

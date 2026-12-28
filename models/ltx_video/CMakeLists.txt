@@ -22,6 +22,13 @@ foreach(_input CHECKPOINT TEXT_ENCODER FFMPEG)
       "LTX-Video needs BUDDY_LTX_VIDEO_${_input} (models/ltx_video/README.md)")
   endif()
 endforeach()
+# It is packaged under its own name, and the manifest names it "ffmpeg".
+get_filename_component(_ltx_ffmpeg_name "${BUDDY_LTX_VIDEO_FFMPEG}" NAME)
+if(NOT _ltx_ffmpeg_name STREQUAL "ffmpeg")
+  message(FATAL_ERROR
+    "BUDDY_LTX_VIDEO_FFMPEG: the file must be named ffmpeg, not "
+    "${_ltx_ffmpeg_name}")
+endif()
 if(NOT IS_RVV_CROSSCOMPILE AND NOT HAVE_LOCAL_RVV)
   message(FATAL_ERROR
     "LTX-Video is compiled to RVV kernels: RISC-V cross-compilation or a "
@@ -30,6 +37,18 @@ endif()
 
 file(READ "${BUDDY_LTX_VIDEO_SPEC}" _ltx_spec)
 string(JSON _ltx_threads GET "${_ltx_spec}" num_threads)
+
+# The files the importer reads: replacing one imports the model again.
+set(_ltx_inputs
+  "${BUDDY_LTX_VIDEO_CHECKPOINT}"
+  "${BUDDY_LTX_VIDEO_TEXT_ENCODER}/text_encoder/model.safetensors.index.json")
+string(JSON _ltx_files GET "${_ltx_spec}" text_encoder_sha256)
+string(JSON _ltx_count LENGTH "${_ltx_files}")
+math(EXPR _ltx_last "${_ltx_count} - 1")
+foreach(_i RANGE ${_ltx_last})
+  string(JSON _file MEMBER "${_ltx_files}" ${_i})
+  list(APPEND _ltx_inputs "${BUDDY_LTX_VIDEO_TEXT_ENCODER}/${_file}")
+endforeach()
 
 buddy_add_model(
   NAME ltx_video
@@ -50,6 +69,7 @@ buddy_add_model(
     dit_prepare dit_block dit_final vae_decoder vae_encoder t5_block t5_final
   IMPORT_ABI ltx_abi.json
   IMPORT_DEPS
+    ${_ltx_inputs}
     "${CMAKE_CURRENT_SOURCE_DIR}/codegen/ltx_model.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/codegen/ltx_kernels.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/codegen/ltx_ime.py"
