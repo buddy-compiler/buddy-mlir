@@ -151,6 +151,10 @@ package_llvm_install() {
   echo "LLVM archive: ${archive_dir}/${out_name}"
 }
 
-package_llvm_install
+if [ "${SKIP_ARCHIVE:-0}" = "1" ]; then
+  echo "Skipping LLVM archive packaging (SKIP_ARCHIVE=1)"
+else
+  package_llvm_install
+fi
 
 printf 'ready\n' > "${build_tree}/.manylinux-llvm-ready"
