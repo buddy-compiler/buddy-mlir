@@ -57,5 +57,6 @@ fi
 
 ctest --test-dir "$PWD/build" \
   -L example \
+  -j 4 \
   --output-on-failure \
   --no-tests=error
