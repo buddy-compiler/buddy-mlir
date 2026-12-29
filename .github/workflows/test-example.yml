@@ -31,7 +31,11 @@ permissions:
   contents: read
 
 jobs:
+  release_llvm:
+    uses: ./.github/workflows/_release_llvm.yml
+
   test:
+    needs: release_llvm
     name: Example Test (${{ matrix.arch == 'arm64' && 'macos' || 'linux' }}-${{ matrix.arch }}-py${{ matrix.python }})
     timeout-minutes: 360
     env:

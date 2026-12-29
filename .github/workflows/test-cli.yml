@@ -52,7 +52,11 @@ env:
   HF_ENDPOINT: https://hf-mirror.com
 
 jobs:
+  release_llvm:
+    uses: ./.github/workflows/_release_llvm.yml
+
   run:
+    needs: release_llvm
     name: Build and run the models (${{ matrix.arch }})
     timeout-minutes: 360
     strategy:

@@ -102,7 +102,12 @@ runs:
         set -euo pipefail
         py_tag="$(python -c 'import sys; print(f"py{sys.version_info.major}{sys.version_info.minor}")')"
         llvm_commit="$(git -C "${GITHUB_WORKSPACE}" ls-tree HEAD llvm | awk '{print $3}')"
-        echo "key=llvm-ci-v2-${{ inputs.arch }}-${py_tag}-${llvm_commit}" >> "$GITHUB_OUTPUT"
+        if [ "${{ inputs.arch }}" = "arm64" ]; then
+          key="llvm-ci-v2-arm64-${py_tag}-${llvm_commit}"
+        else
+          key="release-llvm-v1-${{ inputs.arch }}-${py_tag}-${llvm_commit}"
+        fi
+        echo "key=${key}" >> "$GITHUB_OUTPUT"
 
     - name: Restore cached LLVM
       id: llvm-restore
@@ -122,31 +127,36 @@ runs:
         test -f "$LLVM_BUILD_DIR/lib/cmake/mlir/MLIRConfig.cmake"
         rm -f "${GITHUB_WORKSPACE}/.cache/llvm.tar.zst"
 
-    - name: Build LLVM for cache
-      if: ${{ steps.llvm-restore.outputs.cache-hit != 'true' }}
+    - name: Build LLVM for cache (macOS)
+      if: ${{ steps.llvm-restore.outputs.cache-hit != 'true' && inputs.arch == 'arm64' }}
       shell: bash
       run: |
         set -euo pipefail
+        llvm_commit="$(git -C "${GITHUB_WORKSPACE}" ls-tree HEAD llvm | awk '{print $3}')"
         CCACHE_DISABLE=1 \
-        LLVM_CLEAN=1 \
         LLVM_SRC="$LLVM_SRC" \
-        LLVM_BUILD_TREE="${RUNNER_TEMP}/llvm-build-${{ inputs.arch }}" \
+        LLVM_BUILD_TREE="${RUNNER_TEMP}/llvm-build-${{ inputs.arch }}-${llvm_commit}" \
         LLVM_INSTALL_DIR="$LLVM_BUILD_DIR" \
         PYTHON="$(which python)" \
-        LLVM_CHECK_REQUIRED=1 \
-        LLVM_ARCHIVE_DIR="${GITHUB_WORKSPACE}/.cache" \
-        LLVM_ARCHIVE_NAME="llvm.tar.zst" \
-          bash "${GITHUB_WORKSPACE}/scripts/_build_llvm.sh"
-        echo "LLVM_ARCHIVE_READY=true" >> "$GITHUB_ENV"
+        LLVM_TAR="${GITHUB_WORKSPACE}/.cache/llvm.tar.zst" \
+          bash "${GITHUB_WORKSPACE}/scripts/_release_llvm.sh"
+        echo "LLVM_TAR_READY=true" >> "$GITHUB_ENV"
 
     - name: Save LLVM cache
-      if: ${{ env.LLVM_ARCHIVE_READY == 'true' }}
+      if: ${{ env.LLVM_TAR_READY == 'true' }}
       # Another job/workflow may have saved the same key concurrently.
       continue-on-error: true
       uses: actions/cache/save@v4
       with:
         path: .cache/llvm.tar.zst
         key: ${{ steps.llvm-key.outputs.key }}
+
+    - name: Verify LLVM cache restored
+      if: ${{ steps.llvm-restore.outputs.cache-hit != 'true' && inputs.arch != 'arm64' }}
+      shell: bash
+      run: |
+        echo "::error::LLVM cache ${{ steps.llvm-key.outputs.key }} was not restored; _release_llvm.yml must build it first" >&2
+        exit 1
 
     - name: Compute ccache key
       id: ccache-key

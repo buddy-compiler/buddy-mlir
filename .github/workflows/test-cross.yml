@@ -56,6 +56,9 @@ env:
   CMAKE_GENERATOR: Ninja
 
 jobs:
+  release_llvm:
+    uses: ./.github/workflows/_release_llvm.yml
+
   cross:
     name: Cross-compile for riscv64
     runs-on: [ self-hosted, x64 ]
@@ -138,7 +141,7 @@ jobs:
 
   run:
     name: Run the cross-compiled packages
-    needs: cross
+    needs: [cross, release_llvm]
     runs-on: [rva23, xlarge]
     timeout-minutes: 360
     steps:
