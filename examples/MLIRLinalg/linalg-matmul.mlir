@@ -13,7 +13,7 @@ module{
     func.func @matmul(%a : memref<?x?xf32>, %b : memref<?x?xf32>, %c : memref<?x?xf32>) {
       linalg.matmul
         ins(%a, %b: memref<?x?xf32>, memref<?x?xf32>)
-       outs(%c:memref<?x?xf32>)
+       outs(%c : memref<?x?xf32>)
       return
     }
 
@@ -32,15 +32,15 @@ module{
 
       linalg.fill
       ins(%cf1 : f32)
-      outs(%A:memref<?x?xf32>)
+      outs(%A : memref<?x?xf32>)
 
       linalg.fill
       ins(%cf1 : f32)
-      outs(%B:memref<?x?xf32>)
+      outs(%B : memref<?x?xf32>)
 
       linalg.fill
       ins(%cf1 : f32)
-      outs(%C:memref<?x?xf32>)
+      outs(%C : memref<?x?xf32>)
 
       call @matmul(%A, %B, %C) : (memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>) -> ()
 

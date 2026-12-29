@@ -122,7 +122,7 @@ if [ -z "${IN_DOCKER:-}" ]; then
   git -C "${HOST_LLVM_SRC}" checkout -f "${LLVM_COMMIT}"
   git -C "${HOST_LLVM_SRC}" reset --hard HEAD
   git -C "${HOST_LLVM_SRC}" clean -fdx
-  "${REPO_ROOT}/scripts/apply_llvm_patches.sh" "${HOST_LLVM_SRC}"
+  "${REPO_ROOT}/scripts/_apply_llvm_patches.sh" "${HOST_LLVM_SRC}"
 
   # Containers on the default bridge cannot resolve mirrors.almalinux.org
   # (dnf fails with "Couldn't resolve host name"): on the x64 runner host,
@@ -190,6 +190,7 @@ if [ -z "${IN_DOCKER:-}" ]; then
     -e PY_TAG="${PY_TAG}" \
     -e BUDDY_PACKAGE_VERSION="${VERSION}" \
     -e LLVM_CACHE_MODE="${LLVM_CACHE_MODE}" \
+    -e SKIP_ARCHIVE="${SKIP_ARCHIVE:-0}" \
     -e BUDDY_HASH="${BUDDY_HASH}" \
     -e LLVM_HASH="${LLVM_HASH}" \
     -e MANYLINUX_TAG="${MANYLINUX_TAG}" \
@@ -292,7 +293,7 @@ else
   fi
 
   # Prepare serval necessary package for buddy-mlir
-  dnf "${DNF_INSTALL_ARGS[@]}" cmake libpng-devel libjpeg-turbo-devel zlib-devel perl
+  dnf "${DNF_INSTALL_ARGS[@]}" cmake libpng-devel libjpeg-turbo-devel zlib-devel perl zstd
 
   # soundfile ships no riscv64 wheel, so pip installs its pure-Python wheel,
   # which loads the system libsndfile.so. Only libsndfile-devel provides the
@@ -364,7 +365,11 @@ else
   if [ "${TARGET_ARCH}" = "riscv64" ]; then
     # build transformers need rust toolchain.
     dnf "${DNF_INSTALL_ARGS[@]}" rust cargo
-    PIP_INDEX_ARGS+=(--extra-index-url https://ruyirepo.ruyicommunity.cn/pypi/simple/)
+    # Ruyi has the riscv64 wheels PyPI lacks; RISE's torch bundles OpenBLAS.
+    PIP_INDEX_ARGS+=(
+      --extra-index-url https://ruyirepo.ruyicommunity.cn/pypi/simple/
+      --extra-index-url https://pypi.riseproject.dev/simple/
+    )
   fi
   "$PYBIN" -m pip install build auditwheel ninja "${PIP_INDEX_ARGS[@]}" -r requirements.txt
   PYTHON_SOABI="$("$PYBIN" -c 'import sysconfig; print(sysconfig.get_config_var("SOABI") or "")')"
@@ -416,13 +421,35 @@ EOF
     cp -a "${prefix}/bin/lit" "${prefix}/bin/llvm-lit"
   }
 
+  # The install is packaged and downloaded by every downstream, and most of it
+  # is developer tooling nobody links against. Drop those and strip the rest so
+  # the tarball fits in one release asset: unstripped, the riscv64 one is over
+  # GitHub's 2 GiB limit. Keep every tool the build or the tests reach for.
+  # Downstream links against the libraries and headers, so the archive only
+  # needs the gathered binaries stripped and the MLIR Python bindings left out.
+  # Work on a copy: the install directory is cached across runs, and stripping it
+  # in place makes the next run's RPATH install step fail on the stripped files.
+  slim_llvm_copy() {
+    local staging="$1"
+    rm -rf "${staging}"
+    cp -a "${LLVM_INSTALL_DIR}" "${staging}"
+    find "${staging}/bin" -type f -perm -u+x \
+      -exec strip --strip-all {} + 2>/dev/null || true
+    find "${staging}/lib" -maxdepth 1 -name "*.so*" -type f \
+      -exec strip --strip-unneeded {} + 2>/dev/null || true
+    rm -rf "${staging}/python_packages"
+  }
+
   package_llvm_install() {
     LLVM_VERSION_FILE="$(find "${LLVM_INSTALL_DIR}" -path '*/cmake/llvm/LLVMConfigVersion.cmake' | head -n 1)"
     LLVM_PACKAGE_VERSION="$(sed -nE 's/^[[:space:]]*set\(PACKAGE_VERSION[[:space:]]+"([^"]+)".*/\1/p' "${LLVM_VERSION_FILE}" | head -n 1)"
     LLVM_PACKAGE_VERSION="${LLVM_PACKAGE_VERSION:-unknown}"
-    LLVM_TAR_NAME="llvm-${LLVM_PACKAGE_VERSION}-${ARTIFACT_SUFFIX}.tar.gz"
+    LLVM_TAR_NAME="llvm-${LLVM_PACKAGE_VERSION}-${ARTIFACT_SUFFIX}.tar.zst"
     LLVM_TAR_TMP="${BUDDY_BUILD_DIR}/${LLVM_TAR_NAME}"
-    tar -C "${LLVM_INSTALL_DIR}" -czf "${LLVM_TAR_TMP}" .
+    slim_llvm_copy "${LLVM_BUILD_DIR}/dist-slim"
+    tar -C "${LLVM_BUILD_DIR}/dist-slim" -cf - . \
+      | zstd -q -19 --long=27 -T0 -o "${LLVM_TAR_TMP}"
+    rm -rf "${LLVM_BUILD_DIR}/dist-slim"
     mv -f "${LLVM_TAR_TMP}" "${ARTIFACT_DIR}/${LLVM_TAR_NAME}"
   }
 
@@ -442,6 +469,7 @@ EOF
       "${LLVM_RUNTIMES_CMAKE_ARGS[@]}" \
       -DLLVM_TARGETS_TO_BUILD="${LLVM_TARGETS}" \
       -DLLVM_ENABLE_ASSERTIONS=OFF \
+      -DLLVM_ENABLE_DUMP=ON \
       -DCMAKE_BUILD_TYPE=RELEASE \
       -DMLIR_ENABLE_BINDINGS_PYTHON=ON \
       -DMLIR_ENABLE_PYTHON_STABLE_ABI=ON \
@@ -454,7 +482,11 @@ EOF
     ccache -s || true
     cmake --build "${LLVM_BUILD_DIR}" --target install -j
     install_llvm_lit "${LLVM_INSTALL_DIR}"
-    package_llvm_install
+    if [ "${SKIP_ARCHIVE:-0}" = "1" ]; then
+      echo "Skipping LLVM archive packaging (SKIP_ARCHIVE=1)"
+    else
+      package_llvm_install
+    fi
     printf 'ready\n' > "${LLVM_STAMP_FILE}"
   }
 
@@ -538,10 +570,14 @@ EOF
   "$PYBIN" -m build --wheel --outdir "${ARTIFACT_DIR}" $PWD
   auditwheel repair "${ARTIFACT_DIR}"/buddy-${BUDDY_PACKAGE_VERSION}-${PYTHON_WHEEL_TAG}-linux_*.whl -w "${ARTIFACT_DIR}"
 
-  BUDDY_TAR_NAME="buddy-${BUDDY_PACKAGE_VERSION}-${ARTIFACT_SUFFIX}.tar.gz"
-  BUDDY_TAR_TMP="${BUDDY_BUILD_DIR}/${BUDDY_TAR_NAME}"
-  tar -C "${BUDDY_INSTALL_DIR}" -czf "${BUDDY_TAR_TMP}" .
-  mv -f "${BUDDY_TAR_TMP}" "${ARTIFACT_DIR}/${BUDDY_TAR_NAME}"
+  if [ "${SKIP_ARCHIVE:-0}" = "1" ]; then
+    echo "Skipping Buddy archive packaging (SKIP_ARCHIVE=1)"
+  else
+    BUDDY_TAR_NAME="buddy-${BUDDY_PACKAGE_VERSION}-${ARTIFACT_SUFFIX}.tar.zst"
+    BUDDY_TAR_TMP="${BUDDY_BUILD_DIR}/${BUDDY_TAR_NAME}"
+    tar -C "${BUDDY_INSTALL_DIR}" -cf - . | zstd -q -19 --long=27 -T0 -o "${BUDDY_TAR_TMP}"
+    mv -f "${BUDDY_TAR_TMP}" "${ARTIFACT_DIR}/${BUDDY_TAR_NAME}"
+  fi
 
   # ---------------------------------------------------------------------------
   # Cache pruning and final summary

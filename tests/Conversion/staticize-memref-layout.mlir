@@ -58,6 +58,14 @@ module {
 
     return
   }
+
+  // A copy of a function argument (no defining operation) is left alone.
+  func.func @function_argument(%arg0: memref<4x8xf32, strided<[?, 1], offset: ?>>) {
+    %dst = memref.alloc() : memref<4x8xf32>
+    memref.copy %arg0, %dst
+      : memref<4x8xf32, strided<[?, 1], offset: ?>> to memref<4x8xf32>
+    return
+  }
 }
 
 // CHECK-LABEL: func.func @kernel
@@ -72,3 +80,6 @@ module {
 // CHECK-LABEL: func.func @runtime_offset
 // CHECK: memref.reinterpret_cast %{{.*}} to offset: [%{{.*}}], sizes: [4, 8], strides: [%{{.*}}, 1] : memref<64xf32> to memref<4x8xf32, strided<[?, 1], offset: ?>>
 // CHECK: memref.copy {{.*}} : memref<4x8xf32, strided<[?, 1], offset: ?>> to memref<4x8xf32>
+
+// CHECK-LABEL: func.func @function_argument
+// CHECK: memref.copy %arg0, %{{.*}} : memref<4x8xf32, strided<[?, 1], offset: ?>> to memref<4x8xf32>

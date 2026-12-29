@@ -20,6 +20,10 @@ set(LinkedLibs
   BuddyXTAMETransforms
   BuddyAME
   BuddyAMETransforms
+  BuddyBDLAME
+  BuddyBDLAMETransforms
+  BuddyXSAIAME
+  BuddyXSAIAMETransforms
   BuddyRHAL
   BuddyTile
   VIR
@@ -31,12 +35,16 @@ set(LinkedLibs
   LowerLinalgToTilePass
   LowerGemminiPass
   LowerLinalgToBOSCAMEPass
+  LowerLinalgToAMEPass
+  LowerLinalgToBDLAMEPass
   LowerLinalgToGemminiPass
   LowerLinalgToIMEPass
+  LinalgToXSAIAMEPass
   LowerIMEPass
   LowerRVVPass
   LowerVectorExpPass
   LinalgToVIRPass
+  PolynomialApproximateMathPass
   VIRToVectorPass
   MatMulOptimization
   BatchMatMulOptimization
@@ -45,6 +53,9 @@ set(LinkedLibs
   TosaElementwiseFusion
   AssumeTightMemRefLayoutPass
   StaticizeMemRefLayoutPass
+  ElideMaskedTileCopiesPass
+  OptimizeMaskedTileMemoryPasses
+  OptimizeLinalgReductionPasses
   EliminateMemRefCopyPass
   EliminateLargeZeroConstants
   TraceInsert

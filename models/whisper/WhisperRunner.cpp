@@ -70,8 +70,10 @@ void WhisperRunner::run(const RunConfig &config) {
   AudioInput audio;
   audio.uri = std::move(audioPath);
   audio.mimeType = "audio/wav";
-  const int maxTokens =
-      config.maxNewTokens > 0 ? std::min(config.maxNewTokens, 447) : 447;
+  const int capacity = static_cast<int>(runtime.maxTokenLength()) - 1;
+  const int maxTokens = config.maxNewTokens > 0
+                            ? std::min(config.maxNewTokens, capacity)
+                            : capacity;
   AudioTranscriptionResult result = runtime.transcribe(
       audio, maxTokens, [&](const WhisperProgress &progress) {
         if (!suppress)

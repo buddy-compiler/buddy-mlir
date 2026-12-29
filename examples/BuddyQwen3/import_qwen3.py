@@ -65,7 +65,9 @@ output_dir = args.output_dir
 os.makedirs(output_dir, exist_ok=True)
 
 # Retrieve the Qwen3-0.6B model path from environment variables.
-model_path = os.environ.get("QWEN3-0.6B_MODEL_PATH")
+model_path = os.environ.get("QWEN3_0_6B_MODEL_PATH") or os.environ.get(
+    "QWEN3-0.6B_MODEL_PATH"
+)
 if model_path is None:
     model_path = "Qwen/Qwen3-0.6B"
 

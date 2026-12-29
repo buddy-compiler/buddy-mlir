@@ -1,16 +1,16 @@
 ## How to cross compile RISC-V rax target on x86_64 machine
 
 0. Clone code and initialize
-  Refer to steps 0. Prepare `buddy-mlir` and Submodules in the [docs/RVVEnvironment.md](https://github.com/buddy-compiler/buddy-mlir/blob/main/docs/RVVEnvironment.md).
+  Refer to steps 0. Prepare `buddy-mlir` and Submodules in the [docs/RVVEnvironment.md](RVVEnvironment.md#build-steps).
 
 1. Build and test LLVM/MLIR
-  Refer to steps 1. Build Local LLVM/MLIR in the [docs/RVVEnvironment.md](https://github.com/buddy-compiler/buddy-mlir/blob/main/docs/RVVEnvironment.md).
+  Refer to steps 1. Build Local LLVM/MLIR in the [docs/RVVEnvironment.md](RVVEnvironment.md#build-steps).
 
 2. Build buddy-mlir
-  Refer to steps 2. Build Local `buddy-mlir` in the [docs/RVVEnvironment.md](https://github.com/buddy-compiler/buddy-mlir/blob/main/docs/RVVEnvironment.md) and add `export BUDDY_MLIR_BUILD_DIR=$PWD` `export PYTHONPATH=${BUILD_LOCAL_LLVM_DIR}/tools/mlir/python_packages/mlir_core:${BUDDY_MLIR_BUILD_DIR}/python_packages:${PYTHONPATH}` after execution.
+  Refer to steps 2. Build Local `buddy-mlir` in the [docs/RVVEnvironment.md](RVVEnvironment.md#build-steps) and add `export BUDDY_MLIR_BUILD_DIR=$PWD` `export PYTHONPATH=${BUILD_LOCAL_LLVM_DIR}/tools/mlir/python_packages/mlir_core:${BUDDY_MLIR_BUILD_DIR}/python_packages:${PYTHONPATH}` after execution.
 
 3. Build Cross-Compiled MLIR
-  Refer to steps 4. Build Cross-Compiled MLIR in the [docs/RVVEnvironment.md](https://github.com/buddy-compiler/buddy-mlir/blob/main/docs/RVVEnvironment.md).
+  Refer to steps 4. Build Cross-Compiled MLIR in the [docs/RVVEnvironment.md](RVVEnvironment.md#build-steps).
   Note: Add `export RISCV_LLVM_BUILD_DIR=${BUILD_CROSS_MLIR_DIR}` `export RISCV_MLIR_C_RUNNER_UTILS=${BUILD_CROSS_MLIR_DIR}/lib/libmlir_c_runner_utils.so.22.0git` (the suffix is the LLVM version of the build) after execution.
 
 4. Pull the OpenMP shared library of RISC-V
@@ -57,6 +57,6 @@ with an error.
 6. use
 Transfer the generated rax file to the RISC-V machine and load it using buddy-cli to use it.
 A riscv64 `buddy-cli` is built by step 5 of
-[docs/RVVEnvironment.md](https://github.com/buddy-compiler/buddy-mlir/blob/main/docs/RVVEnvironment.md)
+[docs/RVVEnvironment.md](RVVEnvironment.md#build-steps)
 or by `make riscv-cli` (`build-cross-rv/bin/buddy-cli`); copy it to the
 machine as well.

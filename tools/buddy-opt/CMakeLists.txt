@@ -33,6 +33,7 @@ target_link_libraries(buddy-opt
   LowerDAPPass
   BuddyTile
   BuddyTrace
+  BuddyRVUK
   LowerLinalgToTilePass
   ${BuddyOptExtraLibs}
   ExtendDAPPass
@@ -51,14 +52,20 @@ target_link_libraries(buddy-opt
   BuddyGemmini
   LowerGemminiPass
   LowerLinalgToBOSCAMEPass
+  LowerLinalgToAMEPass
+  LowerLinalgToBDLAMEPass
   BuddyKernelContract
   LowerLinalgToGemminiPass
   LowerLinalgToIMEPass
+  LinalgToXSAIAMEPass
   BuddyIME
   BuddyIMETransforms
   LowerIMEPass
   BuddyAME
   BuddyAMETransforms
+  BuddyBDLAMETransforms
+  BuddyXSAIAME
+  BuddyXSAIAMETransforms
   BuddyXTAME
   BuddyXTAMETransforms
   BuddyBOSCAME
@@ -73,10 +80,14 @@ target_link_libraries(buddy-opt
   MLIRTransformUtils
   MatMulTransposeBVec
   LinalgToVIRPass
+  PolynomialApproximateMathPass
   VIRToVectorPass
   TosaElementwiseFusion
   AssumeTightMemRefLayoutPass
   StaticizeMemRefLayoutPass
+  ElideMaskedTileCopiesPass
+  OptimizeMaskedTileMemoryPasses
+  OptimizeLinalgReductionPasses
   EliminateMemRefCopyPass
   EliminateLargeZeroConstants
   TraceInsert

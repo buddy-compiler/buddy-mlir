@@ -125,10 +125,10 @@ Native fixtures (planner/emitter smoke):
 | 197×768 LayerNorm | 6 | 24576 | 21 |
 
 Production `make check` / `simcheck` stack bounds and traffic hashes:
-[BOSCAMEKernelContractValidation.md](BOSCAMEKernelContractValidation.md).
+`BOSCAMEKernelContractValidation.md` (internal validation flow, not checked in).
 
-Zero-acc / W8A8: [validation/zero-acc-w8a8/README.md](validation/zero-acc-w8a8/README.md).
-Nonlinear math: [validation/nonlinear-math/README.md](validation/nonlinear-math/README.md).
+Zero-acc / W8A8: `validation/zero-acc-w8a8/README.md`.
+Nonlinear math: `validation/nonlinear-math/README.md`.
 
 Simulator time is not hardware performance. Board results apply only to the
 compiler outputs they recorded.

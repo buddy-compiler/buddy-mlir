@@ -40,18 +40,18 @@ python3 tools/buddy-codegen/build_model.py --spec models/deepseek_r1/specs/f32.j
 ### Layered design
 
 ```
-┌───────────────────────────────────────────┐
-│  buddy-cli  (tools/buddy-cli/)            │  ← Generic host: loads runner_library from .rax
-├───────────────────────────────────────────┤
-│  InferenceRunner  (runtime/core/)         │  ← Abstract interface exported by runner plugins
-├───────────────────────────────────────────┤
-│  deepseek_r1_runner.so                    │  ← dlopen; exports buddy_create_inference_runner_v1
-│  DeepSeekR1Runner (models/deepseek_r1/)   │  ← Full loop: tokenize → prefill → decode
-│  ModelSession     (generated under build/.../generated/) │  ← dlopen + KV cache (56 layers) + prefill/decode
-├───────────────────────────────────────────┤
-│  deepseek_r1_model.so                     │  ← dlopen at runtime; buddy-cli has zero compile-time link to model
-│  (_mlir_ciface_forward_prefill/decode)    │
-└───────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────┐
+│  buddy-cli  (tools/buddy-cli/)                            │  ← Generic host: loads runner_library from .rax
+├───────────────────────────────────────────────────────────┤
+│  InferenceRunner  (runtime/include/buddy/runtime/core/)   │  ← Abstract interface exported by runner plugins
+├───────────────────────────────────────────────────────────┤
+│  deepseek_r1_runner.so                                    │  ← dlopen; exports buddy_create_inference_runner_v1
+│  DeepSeekR1Runner (models/deepseek_r1/)                   │  ← Full loop: tokenize → prefill → decode
+│  ModelSession     (generated under build/.../generated/)  │  ← dlopen + KV cache (56 layers) + prefill/decode
+├───────────────────────────────────────────────────────────┤
+│  deepseek_r1_model.so                                     │  ← dlopen at runtime; buddy-cli has zero compile-time link to model
+│  (_mlir_ciface_forward_prefill/decode)                    │
+└───────────────────────────────────────────────────────────┘
 ```
 
 **C++ namespaces**: Shared runtime APIs (`InferenceRunner`, `ModelManifest`, `BufferPool`, `ModelSession`, etc.) live in the nested namespace **`buddy::runtime`**, alongside the compiler frontend `buddy::` and the RHAL dialect `buddy::rhal`. Build targets: core runtime **`buddy_runtime_core`**; DeepSeek model library **`buddy_models_deepseek_r1`** and runner plugin **`deepseek_r1_runner.so`** when **`-DBUDDY_BUILD_DEEPSEEK_R1_MODEL=ON`** (from `buddy_add_model(NAME deepseek_r1 …)` — CMake identifiers only).
@@ -96,8 +96,8 @@ The `buddy-cli` binary carries no model symbols (`nm buddy-cli | grep ciface` is
 
 Each KV buffer has shape `tensor<1 × 2 × 1024 × 128 × f32>` (typical fp32 variant):
 
-| Dimension | Value | Meaning | CMake variable |
-|-----------|-------|---------|----------------|
+| Dimension | Value | Meaning | Generated C++ macro |
+|-----------|-------|---------|---------------------|
 | batch | 1 | Single-sequence inference | — |
 | num_kv_heads | 2 | GQA KV head count | `BUDDY_DSR1_HEAD_NUM` |
 | max_seq_len | 1024 | Context window | `BUDDY_DSR1_MAX_TOKEN_LEN` |
@@ -163,7 +163,7 @@ rhal.module @deepseek_r1 attributes {
 ### rax-inspect
 
 ```bash
-build-runtime/bin/rax-inspect <file.rax>
+build/bin/rax-inspect <file.rax>
 ```
 
 ---

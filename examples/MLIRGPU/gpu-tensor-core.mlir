@@ -96,7 +96,7 @@ module attributes {gpu.container_module} {
     gpu.launch_func @kernels::@tensor_core_matmul
         blocks in (%c1_idx, %c1_idx, %c1_idx)    // 1x1x1 = 1 block
         threads in (%c32, %c1_idx, %c1_idx)      // 32x1x1 = 32 threads (1 warp)
-        args(%A:memref<16x16xf16>, %B:memref<16x16xf16>, %C:memref<16x16xf32>)
+        args(%A : memref<16x16xf16>, %B : memref<16x16xf16>, %C : memref<16x16xf32>)
 
     // Print result matrix
     %cast_sum = memref.cast %C : memref<16x16xf32> to memref<*xf32>

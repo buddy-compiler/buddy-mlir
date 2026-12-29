@@ -23,6 +23,60 @@ import re
 from pathlib import Path
 
 
+def validate_fp16(config):
+    """The stage loader and the manifest share a single, unpacked FP16 ABI."""
+    weights = config["weights"]
+    if (
+        config["architecture"] != "Qwen2ForCausalLM"
+        or config["variant"] != "f16"
+        or any(
+            config["precision"][k] != "f16"
+            for k in ("activation_type", "kv_type", "logits_type")
+        )
+        or any(config["mlir_types"][k] != "f16" for k in ("kv", "logits"))
+        or config.get("prefill_chunk")
+        or config.get("arena")
+        or config.get("separate_output_embedding")
+        or config.get("tiered_kv_cache", {}).get("enabled")
+        or config.get("decode_pack", {}).get("enabled")
+        or len(weights) != 1
+        or weights[0]["tag"] != "params"
+        or weights[0]["element_type"] != "f16"
+        or weights[0]["mlir_type"] != "f16"
+        or weights[0].get("decode_file")
+    ):
+        raise ValueError(
+            "stage export needs the plain FP16 Qwen2 configuration"
+        )
+
+
+def validate_stage_config(config):
+    """Check shared stage fields before emitting a manifest or a C++ header."""
+    validate_fp16(config)
+    stage = config["pipeline_stage"]
+    shape = config["shape"]
+    for key in ("start_layer", "end_layer", "total_layers", "activation_width"):
+        if type(stage.get(key)) is not int:
+            raise ValueError(f"pipeline_stage.{key} must be an integer")
+    start, end = stage["start_layer"], stage["end_layer"]
+    if not 0 <= start < end <= stage["total_layers"]:
+        raise ValueError("invalid pipeline_stage layer interval")
+    count = end - start
+    if (
+        stage.get("activation_type") != "f16"
+        or stage["activation_width"] <= 0
+        or shape["num_hidden_layers"] != count
+        or shape["kv_layers"] != 2 * count
+    ):
+        raise ValueError("expected FP16 stage with two KV tensors per layer")
+    for key in ("vocab_size", "max_token_len", "head_num", "hidden_size"):
+        if type(shape[key]) is not int or shape[key] <= 0:
+            raise ValueError(f"invalid stage shape.{key}")
+    elements = config["weights"][0]["num_elements"]
+    if type(elements) is not int or elements <= 0:
+        raise ValueError("invalid stage weight element count")
+
+
 def check_signature(directory, phase, inputs, outputs):
     name = f"forward_{phase}"
     source = (directory / f"{name}-f16.mlir").read_text()
@@ -34,9 +88,20 @@ def check_signature(directory, phase, inputs, outputs):
     if len(matches) != 1:
         raise ValueError(f"{name} must have exactly one public entry point")
     args, results = matches[0]
-    actual = [
-        re.findall(r"memref<([^>]+)>", field) for field in (args, results)
-    ]
+
+    # Match every argument and result. Extracting memrefs alone would
+    # silently skip an extra scalar, shifting the following ABI positions.
+    def types(field, is_input):
+        result = []
+        prefix = r"%[\w.$-]+:\s*" if is_input else ""
+        for part in field.split(","):
+            match = re.fullmatch(prefix + r"memref<([^>]+)>", part.strip())
+            if not match:
+                raise ValueError(f"{name} unexpected ABI operand: {part}")
+            result.append(match.group(1))
+        return result
+
+    actual = [types(args, True), types(results, False)]
     if actual != [inputs, outputs]:
         raise ValueError(f"{name} ABI differs from stage config: {actual}")
     print(
@@ -45,7 +110,8 @@ def check_signature(directory, phase, inputs, outputs):
     )
 
 
-def verify_stage(config, directory, header):
+def verify_stage(config, directory, header=None):
+    validate_stage_config(config)
     stage = config["pipeline_stage"]
     start = stage["start_layer"]
     end = stage["end_layer"]
@@ -59,17 +125,6 @@ def verify_stage(config, directory, header):
     head_dim = shape["hidden_size"]
     (weights,) = config["weights"]
     elements = weights["num_elements"]
-    if (
-        not 0 <= start < end <= total
-        or stage["activation_type"] != "f16"
-        or weights["element_type"] != "f16"
-        or shape["num_hidden_layers"] != count
-        or shape["kv_layers"] != 2 * count
-    ):
-        raise ValueError(
-            "expected FP16 stage config with two KV tensors per layer"
-        )
-
     param = f"{elements}xf16"
     kv = f"1x{heads}x{context}x{head_dim}xf16"
     pos = "1xi64"

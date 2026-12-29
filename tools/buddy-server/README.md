@@ -27,7 +27,7 @@ affected.
 
 ```bash
 cmake --build build --target buddy-server
-build/bin/buddy-server --model build/bin/deepseek_r1.rax
+build/bin/buddy-server --model build/models/deepseek_r1/deepseek_r1.rax
 ```
 
 For a riscv64 Linux board, cross-compile the server with the toolchain and

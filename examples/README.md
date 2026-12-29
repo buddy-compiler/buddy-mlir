@@ -68,7 +68,7 @@ $ ninja edge-detection
 
 Of course, you can also use your own configuration assigning values `-DBUDDY_CONV_OPT_STRIP_MINING` (e.g. 64) and `-DBUDDY_OPT_ATTR` (e.g. avx2).
 
-We provide an image at `buddy-mlir/examples/ConvOpt/images/YuTu.png`, which is the robotic lunar rover that formed part of the Chinese Chang'e 3 mission.
+We provide an image at `buddy-mlir/examples/images/YuTu.png`, which is the robotic lunar rover that formed part of the Chinese Chang'e 3 mission.
 
 You can detect the edge of the image with `edge-detection`.
 
@@ -78,7 +78,7 @@ $ ./edge-detection ../../examples/images/YuTu.png
 ```
 
 We also provide the performance comparison between our `buddy-opt` tool and other state-of-the-art approaches.
-For more details, please see [the benchamrk in the buddy-benchmark repo](https://github.com/buddy-compiler/buddy-benchmark#image-processing-benchmark).
+For details, see the [image processing benchmark](https://github.com/buddy-compiler/buddy-benchmark#image-processing-benchmark).
 
 
 ### Digital Image Processing Examples
@@ -92,7 +92,7 @@ $ buddy-opt <input> -lower-dip="DIP-strip-mining=${BUDDY_DIP_OPT_STRIP_MINING}"
 
 ```
 $ cd buddy-mlir/build/bin
-$ ./buddy-opt ../../frontend/Interfaces/DIP.mlir --lower-dip="DIP-strip-mining=${BUDDY_DIP_OPT_STRIP_MINING}"
+$ ./buddy-opt ../../frontend/Interfaces/lib/DIP.mlir --lower-dip="DIP-strip-mining=${BUDDY_DIP_OPT_STRIP_MINING}"
 ```
 
 - Edge detection example:
@@ -154,17 +154,15 @@ $ cd bin
 $ ./morph2D ../../examples/images/YuTu.png result-opening-constant.png result-opening-replicate.png result-closing-replicate.png result-closing-constant.png result-tophat-replicate.png result-dilation-constant.png result-dilation-replicate.png result-erosion-constant.png result-erosion-replicate.png result-morphgrad-replicate.png result-bottomhat-replicate.png
 ```
 We also provide the performance comparison between our `buddy-opt` tool and other state-of-the-art approaches.
-For more details, please see [the benchamrk in the buddy-benchmark repo](https://github.com/buddy-compiler/buddy-benchmark#image-processing-benchmark).
+For details, see the [image processing benchmark](https://github.com/buddy-compiler/buddy-benchmark#image-processing-benchmark).
 
 ### Digital Audio Processing Examples
 
-- Fir Lowpass example:
+These examples require no external audio libraries. Run the executables from `build/bin` without arguments. They read `../../tests/Interface/core/TestAudio.wav` and save the filtered audio in the current directory.
 
-Build and run the example.
+- FIR low-pass filter
 
-*Note: No external library required.*
-
-This example shows how FIR is acheived using our library and MLIR-based convolution method. It uses basic lowering pipelines so performance is poor by default. Different windows could be applied and cutoff frequency could be altered. The result could be saved to any specified destination available, or saved to current working directory by default. Notice that you must specify input file first than the output destination could be specified.
+The scalar and vectorized examples implement an FIR filter using MLIR-based convolution with a basic lowering pipeline. To change the window type or cutoff frequency, edit the arguments to `dap::firLowpass` in the example source and rebuild.
 
 ```
 $ cd buddy-mlir/build
@@ -179,15 +177,12 @@ $ cd bin
 $ ./buddy-fir-scalar
 $ ./buddy-fir-vectorization
 ```
-Specify nothing to process default NASA audio.
 
-- Biquad example:
+The scalar example writes `FIRTestAudio.wav` and the vectorized example writes `VectorizedFIRTestAudio.wav`.
 
-Build and run the example.
+- Biquad filter
 
-*Note: No external library required.*
-
-This example shows how Biquad is acheived using our library. The result could be saved to any specified destination available, or saved to current working directory by default. Notice that you must specify input file first than the output destination could be specified.
+This example applies a biquad filter and writes `BiquadTestAudio.wav`.
 
 ```
 $ cd buddy-mlir/build
@@ -203,15 +198,9 @@ $ ./buddy-biquad
 ```
 You can also use your own configuration assigning values `-DBUDDY_DAP_OPT_VECTOR_SPLITTING` (e.g. 64) and `-DBUDDY_OPT_ATTR` (e.g. avx2).
 
-Specify nothing to process default NASA audio.
+- IIR low-pass filter
 
-- Iir Lowpass example:
-
-Build and run the example.
-
-*Note: No external library required.*
-
-This example shows how IIR is acheived using our library. The result could be saved to any specified destination available, or saved to current working directory by default. Notice that you must specify input file first than the output destination could be specified.
+The scalar example writes `ScalarVersionIIRTestAudio.wav` and the vectorized example writes `VectorizedIIRTestAudio.wav`.
 
 ```
 $ cd buddy-mlir/build
@@ -227,8 +216,6 @@ $ ./buddy-iir-scalar
 $ ./buddy-iir-vectorization
 ```
 You can also use your own configuration assigning values `-DBUDDY_DAP_OPT_VECTOR_SPLITTING` (e.g. 64) and `-DBUDDY_OPT_ATTR` (e.g. avx2).
-
-Specify nothing to process default NASA audio.
 
 ## Testing and Demonstrating Examples
 

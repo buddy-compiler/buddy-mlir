@@ -201,6 +201,62 @@ w = k3_w4.pack_q4((rng.standard_normal((128, 256)) * 0.1).astype(numpy.float32))
 print("plain residual: bit-identical", numpy.array_equal(yr, h + y))
 # CHECK: plain residual: bit-identical True
 
+# One row with fewer tiles than threads: K split into parts over the
+# threads (_tiles_ksplit), with the bias and the fused residual.
+plain = k3_w4.kernel_spec("plain", 1, 1024, [256], False, 8)
+biased = k3_w4.kernel_spec("plain", 1, 1024, [256], True, 8)
+res = dict(plain, name=plain["name"] + "_res", residual=True)
+print("ksplit parts:", k3_w4._ksplit(plain))
+ee = jit([plain, biased, res])
+x = rng.standard_normal((1, 1024)).astype(numpy.float32)
+h = rng.standard_normal((1, 256)).astype(numpy.float32)
+b = rng.standard_normal(256).astype(numpy.float32)
+wf = (rng.standard_normal((1024, 256)) * 0.1).astype(numpy.float32)
+w = k3_w4.pack_q4(wf)
+(y,) = call(ee, plain["name"], 1, [2], x, w)
+report("ksplit plain", y, ref_matmul(x, wf), 1e-5)
+(y,) = call(ee, biased["name"], 1, [2], x, w, b)
+report("ksplit bias", y, ref_matmul(x, wf) + b, 1e-5)
+(y,) = call(ee, res["name"], 1, [2], x, w, h)
+report("ksplit residual", y, ref_matmul(x, wf) + h, 1e-5)
+# CHECK: ksplit parts: 4
+# CHECK-NEXT: ksplit plain: (1, 256) error ok
+# CHECK-NEXT: ksplit bias: (1, 256) error ok
+# CHECK-NEXT: ksplit residual: (1, 256) error ok
+
+# One row of long tiles, two per thread (K 4096: in halves, and the row's
+# quantization in slices of its groups over the threads), and one row of
+# many tiles (on DECODE_BW_THREADS threads).
+long_k = k3_w4.kernel_spec("plain", 1, 4096, [2048], False, 8)
+many = k3_w4.kernel_spec("plain", 1, 1024, [4096], False, 8)
+print(
+    "long k parts:",
+    k3_w4._ksplit(long_k),
+    "many tiles parts:",
+    k3_w4._ksplit(many),
+)
+ee = jit([long_k, many])
+for spec, kk, nn in ((long_k, 4096, 2048), (many, 1024, 4096)):
+    x = rng.standard_normal((1, kk)).astype(numpy.float32)
+    wf = (rng.standard_normal((kk, nn)) * 0.1).astype(numpy.float32)
+    (y,) = call(ee, spec["name"], 1, [2], x, k3_w4.pack_q4(wf))
+    report(f"k{kk} n{nn}", y, ref_matmul(x, wf), 1e-5)
+# CHECK: long k parts: 2 many tiles parts: 1
+# CHECK-NEXT: k4096 n2048: (1, 2048) error ok
+# CHECK-NEXT: k1024 n4096: (1, 4096) error ok
+
+# Long tiles whose groups do not halve (K 4128: 129 groups) are not split:
+# the last group would be left out.
+odd_k = k3_w4.kernel_spec("plain", 1, 4128, [2048], False, 8)
+print("k4128 parts:", k3_w4._ksplit(odd_k))
+ee = jit([odd_k])
+x = rng.standard_normal((1, 4128)).astype(numpy.float32)
+wf = (rng.standard_normal((4128, 2048)) * 0.1).astype(numpy.float32)
+(y,) = call(ee, odd_k["name"], 1, [2], x, k3_w4.pack_q4(wf))
+report("k4128 n2048", y, ref_matmul(x, wf), 1e-5)
+# CHECK: k4128 parts: 1
+# CHECK-NEXT: k4128 n2048: (1, 2048) error ok
+
 # The lm_head of a prefill chunk ("prefill_logits") computes nothing after
 # buddy_set_prefill_logits(0), and its logits again after (1).
 lm = k3_w4.kernel_spec("plain", 1, 64, [256], False, THREADS)
@@ -331,6 +387,72 @@ for m, start, ctx, D, ime in CASES:
 # CHECK-NEXT: caches: k True, v True, returned True
 # CHECK-NEXT: attention m64 start 41 ime: (64, 256) error ok
 # CHECK-NEXT: caches: k True, v True, returned True
+
+# buddy::cache_attention (frontend cache_attention.py) as rewrite_cache_attention
+# runs it: the attention kernel with inv_freq zeros (no rotation: the model
+# rotated q / k), against the op's PyTorch reference; caches in place.
+import torch  # noqa: E402
+from buddy.compiler.cache_attention import cache_attention  # noqa: E402
+
+for m, start, ctx, D, ime in (
+    (1, 70, CTX, 128, False),
+    (32, 41, CTX, 128, False),
+    (64, 41, 128, 128, True),
+):
+    spec = {
+        "name": f"k3_cattn_m{m}_s{start}_d{D}" + ("_ime" if ime else ""),
+        "kind": "attn",
+        "m": m,
+        "heads": H,
+        "kv_heads": KVH,
+        "dim": D,
+        "scale": D**-0.5,
+        "ctx": ctx,
+        "ime": ime,
+    }
+    ee = jit([spec], emulate_ime=ime)
+    q = rng.standard_normal((m, H * D)).astype(numpy.float32)
+    k = rng.standard_normal((m, KVH * D)).astype(numpy.float32)
+    v = rng.standard_normal((m, KVH * D)).astype(numpy.float32)
+    kc = numpy.zeros((1, KVH, ctx, D), numpy.float32)
+    vc = numpy.zeros((1, KVH, ctx, D), numpy.float32)
+    kc[0, :, :start] = rng.standard_normal((KVH, start, D))
+    vc[0, :, :start] = rng.standard_normal((KVH, start, D))
+    pos_t = torch.arange(start, start + m, dtype=torch.int64)
+    want, want_k, want_v = (
+        t.numpy()
+        for t in cache_attention(
+            *(torch.from_numpy(a.copy()) for a in (q, k, v, kc, vc)),
+            pos_t,
+            D**-0.5,
+        )
+    )
+    zeros = numpy.zeros(D // 2, numpy.float32)
+    o, _, _, _ = call(
+        ee,
+        spec["name"],
+        4,
+        [2, 3, 4, 4],
+        q,
+        k,
+        v,
+        kc,
+        vc,
+        numpy.array([start], numpy.int64),
+        zeros,
+    )
+    label = f"cache_attention m{m} start {start}" + (" ime" if ime else "")
+    report(label, o, want, 5e-4 if ime else 1e-5)
+    print(
+        f"  caches: k {numpy.allclose(kc, want_k, atol=1e-6)}, "
+        f"v {numpy.allclose(vc, want_v, atol=1e-6)}"
+    )
+# CHECK: cache_attention m1 start 70: (1, 512) error ok
+# CHECK-NEXT: caches: k True, v True
+# CHECK-NEXT: cache_attention m32 start 41: (32, 512) error ok
+# CHECK-NEXT: caches: k True, v True
+# CHECK-NEXT: cache_attention m64 start 41 ime: (64, 512) error ok
+# CHECK-NEXT: caches: k True, v True
 
 # Decode attention with several heads of a KV group per work item (as many
 # items as threads allow, _decode_heads_per_item): the same bits as one head
@@ -518,3 +640,56 @@ for start in (0, 37):
     print(f"vir decode qk_norm start {start}: same bits {same}")
 # CHECK: vir decode qk_norm start 0: same bits True
 # CHECK-NEXT: vir decode qk_norm start 37: same bits True
+
+# IME matmul tiles with the matrix engine emulated (build_kernels
+# emulate_ime: the step in scalar arithmetic, fp16 sums; no TCM): one IME
+# call (64 rows), a chunk of several calls in blocks of 64 rows (K 1024), and
+# a chunk of a small K run directly (ime_direct: all rows quantized at once,
+# the (row block, tile) items in one loop), with the bias and the fused norm.
+IME_CASES = [
+    ("plain", 64, 1024, [256], False, False),
+    ("plain", 128, 1024, [256], False, False),
+    ("glu", 128, 1024, [256], False, False),
+    ("plain", 128, 96, [256], False, False),
+    ("multi", 192, 96, [128, 128, 128], True, True),
+]
+for kind, m, kk, ns, bias, rms_ in IME_CASES:
+    spec = k3_w4.kernel_spec(kind, m, kk, ns, bias, 8, ime=True)
+    if rms_:
+        spec = dict(spec, name=spec["name"] + "_rms", norm_eps=EPS)
+    ee = jit([spec], emulate_ime=True)
+    x = rng.standard_normal((m, kk)).astype(numpy.float32)
+    args = [x]
+    if kind == "glu":
+        wg, wu = (
+            (rng.standard_normal((kk, ns[0])) * 0.1).astype(numpy.float32)
+            for _ in range(2)
+        )
+        args.append(k3_w4.pack_glu_both(wg, wu)[1])
+    else:
+        wf = (rng.standard_normal((kk, sum(ns))) * 0.1).astype(numpy.float32)
+        args.append(k3_w4.pack_q4_both(wf)[1])
+    bs = rng.standard_normal(sum(ns)).astype(numpy.float32)
+    nw = (1 + 0.1 * rng.standard_normal(kk)).astype(numpy.float32)
+    if bias:
+        args.append(bs)
+    if rms_:
+        args.append(nw)
+    got = call(ee, spec["name"], len(ns), [2] * len(ns), *args)
+    xr = rmsnorm(x, nw, EPS).astype(numpy.float32) if rms_ else x
+    if kind == "glu":
+        wants = [silu(ref_matmul(xr, wg)) * ref_matmul(xr, wu)]
+    else:
+        full = ref_matmul(xr, wf) + (bs if bias else 0)
+        cuts = numpy.cumsum([0] + ns)
+        wants = [full[:, a:b] for a, b in zip(cuts[:-1], cuts[1:])]
+    direct = " direct" if spec.get("ime_direct") else ""
+    for i, (y, want) in enumerate(zip(got, wants)):
+        report(f"ime {kind} m{m} k{kk} part {i}{direct}", y, want, 1e-2)
+# CHECK: ime plain m64 k1024 part 0: (64, 256) error ok
+# CHECK-NEXT: ime plain m128 k1024 part 0: (128, 256) error ok
+# CHECK-NEXT: ime glu m128 k1024 part 0: (128, 256) error ok
+# CHECK-NEXT: ime plain m128 k96 part 0 direct: (128, 256) error ok
+# CHECK-NEXT: ime multi m192 k96 part 0 direct: (192, 128) error ok
+# CHECK-NEXT: ime multi m192 k96 part 1 direct: (192, 128) error ok
+# CHECK-NEXT: ime multi m192 k96 part 2 direct: (192, 128) error ok

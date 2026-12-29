@@ -18,9 +18,9 @@
 """Export one DeepSeek R1 Distill Qwen FP16 stage with a stage-local KV ABI."""
 
 import argparse
+import copy
 import gc
 import json
-import os
 import re
 import sys
 from collections import defaultdict
@@ -35,33 +35,26 @@ from import_model import (
     export_mlir,
     export_plain_weights_direct,
     load_model,
+    resolve_model_path,
     timed_import_step,
 )
 from safetensors import safe_open
 from transformers import AutoConfig, AutoModelForCausalLM
+from verify_pipeline_stage import validate_fp16, verify_stage
 
 _LAYER_PARAM_RE = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
-
-
-def resolve_model_path(config):
-    """Resolve the HuggingFace checkpoint directory or repo ID."""
-    return os.environ.get("DEEPSEEKR1_MODEL_PATH") or config["hf_model_path"]
-
-
-def stage_dtype(config):
-    """Return the torch dtype matching config['precision']['activation_type']."""
-    activation = config["precision"]["activation_type"]
-    if activation == "f16":
-        return torch.float16
-    if activation == "bf16":
-        return torch.bfloat16
-    return torch.float32
 
 
 def validate_stage_interval(hf_config, start, end):
     """Validate [start, end) against model config and return (total, width)."""
     total = hf_config.num_hidden_layers
-    if not 0 <= start < end <= total:
+    if hf_config.model_type != "qwen2":
+        raise ValueError("stage export requires a Qwen2 checkpoint")
+    if (
+        type(start) is not int
+        or type(end) is not int
+        or not 0 <= start < end <= total
+    ):
         raise ValueError(
             f"invalid layer interval [{start}, {end}) for {total} layers"
         )
@@ -165,7 +158,7 @@ def load_stage_lazy(config, start, end):
     model_dir = resolve_checkpoint_dir(model_path)
     hf_config = AutoConfig.from_pretrained(model_dir)
     total, width = validate_stage_interval(hf_config, start, end)
-    target_dtype = stage_dtype(config)
+    target_dtype = torch.float16
     tie_word_embeddings = bool(getattr(hf_config, "tie_word_embeddings", False))
 
     with torch.device("meta"):
@@ -239,8 +232,10 @@ def check_parameter_layout(prefill, decode):
             left.data_ptr() == right.data_ptr()
             and left.stride() == right.stride()
         )
-        if left.shape != right.shape or (
-            not same_view and not torch.equal(left, right)
+        if (
+            left.dtype != right.dtype
+            or left.shape != right.shape
+            or (not same_view and not torch.equal(left, right))
         ):
             raise ValueError(
                 f"entry point parameter layouts differ at index {index}"
@@ -248,17 +243,11 @@ def check_parameter_layout(prefill, decode):
 
 
 def export_stage(config, start, end, out, load_mode="lazy"):
-    if (
-        config["architecture"] != "Qwen2ForCausalLM"
-        or config["variant"] != "f16"
-        or config.get("prefill_chunk")
-        or config.get("arena")
-        or config.get("tiered_kv_cache", {}).get("enabled")
-        or config.get("decode_pack", {}).get("enabled")
-    ):
-        raise ValueError(
-            "stage export needs the plain FP16 Qwen2 configuration"
-        )
+    # The caller may export several stages from the same whole-model config.
+    config = copy.deepcopy(config)
+    validate_fp16(config)
+    if config.get("pipeline_stage") is not None:
+        raise ValueError("pass the original whole-model config, not a stage")
     if load_mode not in ("lazy", "full"):
         raise ValueError(f"unsupported load mode: {load_mode}")
 
@@ -267,6 +256,19 @@ def export_stage(config, start, end, out, load_mode="lazy"):
             model, total, width = load_stage_lazy(config, start, end)
         else:
             model, total, width = load_stage_full(config, start, end)
+
+    shape = config["shape"]
+    if (
+        shape["num_hidden_layers"] != total
+        or shape["vocab_size"] != model.config.vocab_size
+        or shape["head_num"] != model.config.num_key_value_heads
+        or shape["hidden_size"]
+        != (
+            getattr(model.config, "head_dim", None)
+            or width // model.config.num_attention_heads
+        )
+    ):
+        raise ValueError("stage config does not match the checkpoint")
 
     with timed_import_step("compile_stage_graphs"):
         (prefill,), (decode,), params = compile_graphs(
@@ -300,6 +302,7 @@ def export_stage(config, start, end, out, load_mode="lazy"):
     }
     with timed_import_step("export_stage_weights"):
         export_plain_weights_direct(params, config, out)
+    verify_stage(config, out)
     (out / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 
 

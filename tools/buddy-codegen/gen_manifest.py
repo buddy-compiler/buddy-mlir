@@ -75,6 +75,9 @@ def gen_manifest(
     stage_attrs = {}
     first_stage = last_stage = True
     if stage is not None:
+        from verify_pipeline_stage import validate_stage_config
+
+        validate_stage_config(config)
         stage_attrs["pp_stage_version"] = "1"
         for field in (
             "start_layer",
@@ -83,19 +86,9 @@ def gen_manifest(
             "activation_type",
             "activation_width",
         ):
-            if field not in stage:
-                raise ValueError(f"missing pipeline_stage.{field}")
             stage_attrs[f"pp_{field}"] = str(stage[field])
         first_stage = stage["start_layer"] == 0
         last_stage = stage["end_layer"] == stage["total_layers"]
-        if (
-            len(weights) != 1
-            or weights[0]["mlir_type"] != "f16"
-            or weights[0].get("decode_file")
-        ):
-            raise ValueError("pipeline_stage requires one external f16 weight")
-        if int(config.get("prefill_chunk", 0)):
-            raise ValueError("pipeline_stage requires prefill_chunk = 0")
 
     so_name = "stage.so" if stage is not None else compilation["so_name"]
     runner_suffix = "_pipeline_runner.so" if stage is not None else "_runner.so"
@@ -132,6 +125,15 @@ def gen_manifest(
         p(f'  rhal.constant @{tag} {{id = 1 : i32, storage = "external",')
         p(f"                         type = tensor<{num}x{mlir_t}>,")
         p(f'                         uri = "file:{fname}"}}')
+    # Further files a model's session loads after its weights, in this order
+    # (config["extra_constants"]: the n-gram table of models/qwen4_moe).
+    for w in config.get("extra_constants", []):
+        p(f'  rhal.constant @{w["tag"]} {{id = 1 : i32, storage = "external",')
+        p(
+            f"                         type = tensor<{w['num_elements']}x"
+            f"{w['mlir_type']}>,"
+        )
+        p(f'                         uri = "file:{w["file"]}"}}')
     # One logical constant, two layouts; it needs its own entry only because
     # the two have to resolve to two files.
     for w in weights:
@@ -180,7 +182,9 @@ def gen_manifest(
     p(
         f'  rhal.buffer @{prefill_input} {{space = "host", type = {prefill_type}}}'
     )
-    p(f'  rhal.buffer @{decode_input} {{space = "host", type = {decode_type}}}')
+    p(
+        f'  rhal.buffer @{decode_input:<14} {{space = "host", type = {decode_type}}}'
+    )
     p('  rhal.buffer @cache_position {space = "host", type = tensor<1xi64>}')
     p()
 
@@ -217,7 +221,7 @@ def gen_manifest(
         f'  rhal.buffer @{prefill_output} {{space = "host", type = {prefill_result}}}'
     )
     p(
-        f'  rhal.buffer @{decode_output} {{space = "host", type = {decode_result}}}'
+        f'  rhal.buffer @{decode_output:<14} {{space = "host", type = {decode_result}}}'
     )
     p()
 

@@ -1,6 +1,6 @@
 # BUDDY MLIR
 
-An MLIR-based compiler framework designed for a co-design ecosystem from DSL (domain-specific languages) to DSA (domain-specific architectures). ([Project page](https://buddy-compiler.github.io/))
+An MLIR-based compiler framework designed for a co-design ecosystem from DSL (domain-specific languages) to DSA (domain-specific architectures). ([Project page](https://buddy.ruyiai.org/))
 
 ## Getting Started
 
@@ -164,9 +164,14 @@ python3 tools/buddy-codegen/build_model.py \
   --build-dir build
 ```
 
+For DeepSeek R1, we recommend `--temperature 0.6 --top-p 0.95`.
+Use a temperature in `[0.5, 0.7]`, preferably `0.6`; greedy decoding
+(`--temperature 0`) may increase repetition.
+
 ```bash
 ./build/bin/buddy-cli \
   --model ./build/models/deepseek_r1/deepseek_r1.rax \
+  --temperature 0.6 --top-p 0.95 \
   --prompt "Tell me a joke in 200 words."
 
 # Equivalent to: numactl --cpunodebind=0,1,2,3 --interleave=0,1,2,3 taskset -c 0-47
@@ -174,6 +179,7 @@ python3 tools/buddy-codegen/build_model.py \
   --numa 0,1,2,3 \
   --cpus 0-47 \
   --model ./build/models/deepseek_r1/deepseek_r1.rax \
+  --temperature 0.6 --top-p 0.95 \
   --prompt "Tell me a joke in 200 words."
 ```
 
@@ -224,14 +230,14 @@ Build riscv64 artifacts:
 ./scripts/release.sh cp312 0.0.0 riscv64
 ```
 
-This script calls `docker run` internally to enter the offical manylinux container,
+This script calls `docker run` internally to enter the official manylinux container,
 builds LLVM and buddy_mlir, and writes artifacts to:
 
-- `./build-docker/x86_64/<py_tag>/target`
-- `./build-docker/riscv64/<py_tag>/target`
+- `./build-docker/x86_64/buddy/<py_tag>-abi3/<buddy_hash>/target`
+- `./build-docker/riscv64/buddy/<py_tag>-abi3/<buddy_hash>/target`
 
-See [Manylinux release notes](./docs/ManylinuxReleaseNotes.md) for current
-known build notes.
+See the [manylinux build workflow](.github/workflows/build-manylinux.yml) for the
+current build and release steps.
 
 Install and test the wheel:
 
@@ -254,7 +260,7 @@ frontend. Buddy consumes verified standard buffer Contracts and owns BOSCAME
 planning, emission and firmware construction. All Triton Python examples and the
 ViT model live in `triton-riscv/examples/BOSCAMEFPGA`. Buddy's three standalone
 examples live in `examples/BOSCAMEFPGA` and start at `kernel.frontend.mlir`.
-See [Triton Contract handoff](docs/TritonContract.md).
+See [Kernel Contract v1](docs/KernelContract.md).
 
 BOSCAME reading map:
 
@@ -267,7 +273,7 @@ BOSCAME reading map:
 
 We welcome contributions to our open-source project!
 
-Before contributing, please read the [Contributor Guide](https://buddycompiler.com/Pages/ContributorGuide.html) and [Code Style](https://buddycompiler.com/Pages/Documentation/CodeStyle.html).
+Before contributing, please read the [Contributor Guide](https://buddy.ruyiai.org/Pages/ContributorGuide.html) and [Code Style](https://buddy.ruyiai.org/Pages/Documentation/CodeStyle.html).
 
 To maintain code quality, this project provides pre-commit checks:
 
