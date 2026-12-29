@@ -45,6 +45,7 @@ from torch.fx.experimental.proxy_tensor import make_fx
 
 from ._runtime import _TorchExecution, prepare_runtime_allocators
 from .graph import DeviceType, Graph, NodeType, TensorDType
+from .graph.graph import _validate_partial_matmul_vector_config
 from .graph.operation import *
 from .graph.source_meta import extract_source_meta
 from .graph.transform import (
@@ -66,15 +67,6 @@ EXTERNAL_CALL_TRANSFORM_GROUPS = {
 EXTERNAL_CALL_GROUP_LIBS = {
     "rng": "libbuddy_external_rng",
 }
-
-
-def _validate_matmul_vector_config(
-    matmul_vector_size: int, matmul_vector_type: str
-) -> None:
-    if type(matmul_vector_size) is not int or matmul_vector_size <= 0:
-        raise ValueError("matmul_vector_size must be a positive integer")
-    if matmul_vector_type not in ("fixed", "scalable"):
-        raise ValueError("matmul_vector_type must be fixed or scalable")
 
 
 def _is_unsupported_get_attr(gm_node) -> bool:
@@ -136,8 +128,8 @@ class DynamoCompiler:
         capture_scalar_outputs: bool = False,
         trace: _TraceConfig | None = None,
         *,
-        matmul_vector_size: int = 32,
-        matmul_vector_type: str = "fixed",
+        matmul_vector_size: int | None = None,
+        matmul_vector_type: str | None = None,
     ) -> None:
         """
         Initializes the Dynamo Compiler.
@@ -168,7 +160,9 @@ class DynamoCompiler:
             _ops_map: The torch aten ops map with buddy ops.
 
         """
-        _validate_matmul_vector_config(matmul_vector_size, matmul_vector_type)
+        _validate_partial_matmul_vector_config(
+            matmul_vector_size, matmul_vector_type
+        )
         # Make custom dynamo compiler take effect.
         dynamo.reset()
         dynamo.config.capture_scalar_outputs = capture_scalar_outputs
@@ -1450,6 +1444,9 @@ class DynamoCompiler:
         """
         Build an execution callable for a specific Buddy graph.
         """
+        _validate_partial_matmul_vector_config(
+            matmul_vector_size, matmul_vector_type
+        )
         if matmul_vector_size is None:
             matmul_vector_size = self._matmul_vector_size
         if matmul_vector_type is None:
@@ -1772,8 +1769,8 @@ class TorchCompileBackend:
 
 def make_default_torch_backend(
     *,
-    matmul_vector_size: int = 32,
-    matmul_vector_type: str = "fixed",
+    matmul_vector_size: int | None = None,
+    matmul_vector_type: str | None = None,
 ) -> TorchCompileBackend:
     with contextlib.suppress(Exception):
         # Some builds do not eagerly expose `torch._inductor.lowering` as an

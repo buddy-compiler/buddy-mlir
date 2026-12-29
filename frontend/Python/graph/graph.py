@@ -22,6 +22,9 @@ import contextlib
 import ctypes
 import functools
 import math
+import os
+import platform
+import sys
 from enum import Enum, auto
 from pathlib import Path
 from types import FunctionType
@@ -194,6 +197,139 @@ def _analyze_readonly_inputs(module_op, func_name: str):
                     _is_readonly_memref_arg(arg) for arg in entry.arguments
                 )
     return None
+
+
+def _host_has_riscv_v() -> bool:
+    """Return whether the active execution host supports RISC-V Vector 1.0."""
+    if platform.machine() != "riscv64":
+        return False
+    if torch.backends.cpu.get_cpu_capability() == "RVV":
+        return True
+    if sys.platform.startswith("linux"):
+        with contextlib.suppress(Exception):
+            libc = ctypes.CDLL(None)
+            getauxval = libc.getauxval
+            getauxval.argtypes = [ctypes.c_ulong]
+            getauxval.restype = ctypes.c_ulong
+            # AT_HWCAP == 16, COMPAT_HWCAP_ISA_V == 1 << ('V' - 'A').
+            return bool(getauxval(16) & (1 << 21))
+    return False
+
+
+@functools.lru_cache(maxsize=1)
+def _host_riscv_vscale() -> int | None:
+    """Return host RISC-V vscale (VLEN // 64) when RVV 1.0 is available."""
+    if not _host_has_riscv_v():
+        return None
+    env_vlen = os.environ.get("BUDDY_RISCV_VLEN", "").strip()
+    if env_vlen.isdigit() and int(env_vlen) >= 64 and int(env_vlen) % 64 == 0:
+        return int(env_vlen) // 64
+    with contextlib.suppress(Exception), ir.Context():
+        from buddy_mlir.execution_engine import ExecutionEngine
+
+        module = ir.Module.parse(
+            "module {\n"
+            "  llvm.func @_mlir_ciface_buddy_vscale(%out: !llvm.ptr) {\n"
+            '    %v = "llvm.intr.vscale"() : () -> i64\n'
+            "    llvm.store %v, %out : i64, !llvm.ptr\n"
+            "    llvm.return\n"
+            "  }\n"
+            "}\n"
+        )
+        ee = ExecutionEngine(module, opt_level=2, enable_pic=True)
+        out = ctypes.c_int64(0)
+        out_ptr = ctypes.c_void_p(ctypes.addressof(out))
+        packed = (ctypes.c_void_p * 1)(ctypes.addressof(out_ptr))
+        ee.lookup("buddy_vscale")(packed)
+        if out.value > 0:
+            return int(out.value)
+    return 2
+
+
+def _validate_partial_matmul_vector_config(
+    matmul_vector_size: int | None, matmul_vector_type: str | None
+) -> None:
+    if matmul_vector_size is not None and (
+        type(matmul_vector_size) is not int or matmul_vector_size <= 0
+    ):
+        raise ValueError("matmul_vector_size must be a positive integer")
+    if matmul_vector_type is not None and matmul_vector_type not in (
+        "fixed",
+        "scalable",
+    ):
+        raise ValueError("matmul_vector_type must be fixed or scalable")
+
+
+def _resolve_matmul_vector_config(
+    matmul_vector_size: int | None, matmul_vector_type: str | None
+) -> tuple[int, str]:
+    """Select zero-spill LMUL=2 scalable vectors on RVV unless overridden."""
+    _validate_partial_matmul_vector_config(
+        matmul_vector_size, matmul_vector_type
+    )
+    if matmul_vector_size is None and matmul_vector_type is None:
+        if _host_has_riscv_v():
+            return 4, "scalable"
+        return 32, "fixed"
+    if matmul_vector_type is None:
+        return matmul_vector_size, "fixed"
+    if matmul_vector_size is None:
+        return (
+            4 if matmul_vector_type == "scalable" else 32
+        ), matmul_vector_type
+    return matmul_vector_size, matmul_vector_type
+
+
+def _should_run_matmul_decode_pass(module_op, effective_vl: int) -> bool:
+    """Return True when M=1 matmuls are present and safe for N-parallel decode.
+
+    `matmul-vectorization-decode` emits unmasked vector loads/stores of width
+    `effective_vl` along N with `vector.fma` and has no N-tail loop, so every
+    rank-2 M==1 `linalg.matmul` in the module must use float elements and an N
+    dimension divisible by `effective_vl`.
+    """
+    found_decode = False
+
+    def visit(op) -> bool:
+        nonlocal found_decode
+        if op.name == "linalg.matmul" and len(op.operands) >= 3:
+            a_ty = op.operands[0].type
+            b_ty = op.operands[1].type
+            c_ty = op.operands[2].type
+            if (
+                isinstance(a_ty, ir.MemRefType)
+                and isinstance(b_ty, ir.MemRefType)
+                and isinstance(c_ty, ir.MemRefType)
+                and a_ty.rank == 2
+                and c_ty.rank == 2
+                and a_ty.has_static_shape
+                and a_ty.shape[0] == 1
+                and c_ty.shape[0] == 1
+            ):
+                elem = c_ty.element_type
+                if not (
+                    isinstance(
+                        elem,
+                        (ir.F16Type, ir.BF16Type, ir.F32Type, ir.F64Type),
+                    )
+                    and a_ty.element_type == elem
+                    and b_ty.element_type == elem
+                    and b_ty.rank == 2
+                    and b_ty.has_static_shape
+                    and c_ty.has_static_shape
+                    and c_ty.shape[1] > 0
+                    and c_ty.shape[1] % effective_vl == 0
+                ):
+                    return False
+                found_decode = True
+        for region in op.regions:
+            for block in region.blocks:
+                for child in block.operations:
+                    if not visit(child.operation):
+                        return False
+        return True
+
+    return visit(module_op) and found_decode
 
 
 def _static_tensor_numel(tensor_type):
@@ -969,17 +1105,24 @@ class Graph:
         )
 
     def lower_to_llvm_ir(
-        self, *, matmul_vector_size: int = 32, matmul_vector_type: str = "fixed"
+        self,
+        *,
+        matmul_vector_size: int | None = None,
+        matmul_vector_type: str | None = None,
     ):
         """
         Lower graph to llvm ir.
 
         Scalable matmul vectors require support from the compilation target.
         """
-        if type(matmul_vector_size) is not int or matmul_vector_size <= 0:
-            raise ValueError("matmul_vector_size must be a positive integer")
-        if matmul_vector_type not in ("fixed", "scalable"):
-            raise ValueError("matmul_vector_type must be fixed or scalable")
+        matmul_vector_size, matmul_vector_type = _resolve_matmul_vector_config(
+            matmul_vector_size, matmul_vector_type
+        )
+        effective_vl = (
+            matmul_vector_size * (_host_riscv_vscale() or 2)
+            if matmul_vector_type == "scalable"
+            else matmul_vector_size
+        )
         if self._imported_module is None:
             self.lower_to_top_level_ir()
 
@@ -1014,14 +1157,24 @@ class Graph:
             self._readonly_inputs = _analyze_readonly_inputs(
                 self._imported_module.operation, self._func_name
             )
+            use_decode = _should_run_matmul_decode_pass(
+                self._imported_module.operation, effective_vl
+            )
             pm = PassManager("builtin.module")
+            if use_decode:
+                pm.add(
+                    "matmul-vectorization-decode{"
+                    f"vector-size={matmul_vector_size} "
+                    f"vector-type={matmul_vector_type}"
+                    "}"
+                )
             pm.add(
                 "matmul-vectorization{"
                 f"vector-size={matmul_vector_size} "
                 f"vector-type={matmul_vector_type}"
                 "}"
             )
-            pm.add(f"batchmatmul-optimize{{vector-size={matmul_vector_size}}}")
+            pm.add(f"batchmatmul-optimize{{vector-size={effective_vl}}}")
             pm.add("convert-linalg-to-affine-loops")
             pm.add("convert-vector-to-scf")
             pm.add("lower-affine")
@@ -1046,7 +1199,10 @@ class Graph:
             pm.run(self._imported_module.operation)
 
     def compile(
-        self, *, matmul_vector_size: int = 32, matmul_vector_type: str = "fixed"
+        self,
+        *,
+        matmul_vector_size: int | None = None,
+        matmul_vector_type: str | None = None,
     ):
         """
         Compile graph from Buddy Graph to LLVM IR.
