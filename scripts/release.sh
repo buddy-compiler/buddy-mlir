@@ -82,6 +82,8 @@ if [ -z "${IN_DOCKER:-}" ]; then
   fi
   mkdir -p "${HOST_BUILD_DIR}"
 
+  # Keep the source writable: some Clang CIR tests write .cir files next to
+  # the test source.
   docker "${DOCKER_RUN_ARGS[@]}" \
     "${DOCKER_ENV_ARGS[@]}" \
     -e IN_DOCKER=1 \
@@ -98,7 +100,7 @@ if [ -z "${IN_DOCKER:-}" ]; then
     "${DOCKER_LLVM_TAR_ARGS[@]}" \
     \
     -v "${REPO_ROOT}:${WORKSPACE}" \
-    -v "${HOST_LLVM_SRC}:${WORKSPACE_LLVM_SRC}:ro" \
+    -v "${HOST_LLVM_SRC}:${WORKSPACE_LLVM_SRC}" \
     -v "${HOST_BUILD_DIR}:${WORKSPACE_BUILD_DIR}" \
     \
     -e HOST_UID="$(id -u)" \

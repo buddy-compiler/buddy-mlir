@@ -49,6 +49,8 @@ if [ -z "${IN_DOCKER:-}" ] && [ -z "${LLVM_BUILD_TREE:-}" ]; then
   LLVM_TAR_DIR="$(cd "$(dirname "${LLVM_TAR}")" && pwd)"
   LLVM_TAR_BASENAME="$(basename "${LLVM_TAR}")"
 
+  # Keep the source writable: some Clang CIR tests write .cir files next to
+  # the test source.
   docker "${DOCKER_RUN_ARGS[@]}" \
     "${DOCKER_ENV_ARGS[@]}" \
     -e IN_DOCKER=1 \
@@ -61,7 +63,7 @@ if [ -z "${IN_DOCKER:-}" ] && [ -z "${LLVM_BUILD_TREE:-}" ]; then
     -e HOST_GID="$(id -g)" \
     -e HOME=/workspace \
     -v "${REPO_ROOT}:/workspace/buddy-mlir" \
-    -v "${HOST_LLVM_SRC}:/workspace/llvm:ro" \
+    -v "${HOST_LLVM_SRC}:/workspace/llvm" \
     -v "${HOST_BUILD_DIR}:/workspace/build-docker-llvm" \
     -v "${LLVM_TAR_DIR}:/workspace/llvm-cache" \
     -w /workspace/buddy-mlir \
