@@ -684,10 +684,557 @@ def _emit_fused_transpose_b_matmul(
             scf.YieldOp([])
 
 
-def lower_transposed_and_zero_init_matmuls(
-    module_op, *, vector_size: int, vector_type: str
+def _select_gemm_microtile(
+    elem_ty: ir.Type,
+    m_dim: int,
+    vector_size: int,
+    vector_type: str,
+    effective_vl: int,
+) -> tuple[int, int]:
+    elem_bits = 64 if isinstance(elem_ty, ir.F64Type) else 32
+    if vector_type == "scalable":
+        regs_per_vec = max(1, (vector_size * elem_bits) // 64)
+    else:
+        vscale = max(2, effective_vl // max(1, vector_size))
+        vlen_bits = vscale * 64
+        regs_per_vec = max(
+            1, (vector_size * elem_bits + vlen_bits - 1) // vlen_bits
+        )
+
+    if regs_per_vec <= 2:
+        if m_dim == 1:
+            return 1, 4
+        if m_dim < 4:
+            return m_dim, 2
+        return 4, 2
+    if regs_per_vec <= 4:
+        if m_dim == 1:
+            return 1, 2
+        return min(4, m_dim), 1
+    return min(2, m_dim), 1
+
+
+def _emit_gemm_vec_microtile(
+    kb: _KernelBuilder,
+    a_val: ir.Value,
+    b_val: ir.Value,
+    c_val: ir.Value,
+    a_batch: list[ir.Value],
+    b_batch: list[ir.Value],
+    c_batch: list[ir.Value],
+    m_rows: list[ir.Value],
+    n_offs: list[ir.Value],
+    k0: ir.Value,
+    k_end: ir.Value,
+    *,
+    first_k_zero: ir.Value | None,
+    single_k_block: bool,
+    zero_init: bool,
+    b_pack: ir.Value | None = None,
+    nr_step: ir.Value | None = None,
 ) -> None:
-    """Fuse ephemeral RHS transposes and zero-init stores into matmuls."""
+    mr_cur = len(m_rows)
+    nr_cur = len(n_offs)
+    num_acc = mr_cur * nr_cur
+
+    if zero_init and single_k_block:
+        init_accs = [kb.zero_vec] * num_acc
+    elif zero_init and first_k_zero is not None:
+        if_op = scf.IfOp(first_k_zero, [kb.vec_ty] * num_acc, has_else=True)
+        with ir.InsertionPoint(if_op.then_block):
+            scf.YieldOp([kb.zero_vec] * num_acc)
+        with ir.InsertionPoint(if_op.else_block):
+            loaded = [
+                vector.LoadOp(kb.vec_ty, c_val, [*c_batch, m_r, n_off]).result
+                for m_r in m_rows
+                for n_off in n_offs
+            ]
+            scf.YieldOp(loaded)
+        init_accs = list(if_op.results)
+    else:
+        init_accs = [
+            vector.LoadOp(kb.vec_ty, c_val, [*c_batch, m_r, n_off]).result
+            for m_r in m_rows
+            for n_off in n_offs
+        ]
+
+    if b_pack is not None and nr_step is not None:
+        k_len = arith.SubIOp(k_end, k0).result
+        k_loop = scf.ForOp(kb.c0, k_len, kb.c1, init_accs)
+        with ir.InsertionPoint(k_loop.body):
+            kp = k_loop.induction_variable
+            k_iv = kp if single_k_block else arith.AddIOp(k0, kp).result
+            p_base = arith.MulIOp(kp, nr_step).result
+            accs = list(k_loop.inner_iter_args)
+            b_vecs = [
+                vector.LoadOp(
+                    kb.vec_ty,
+                    b_pack,
+                    [
+                        p_base
+                        if j == 0
+                        else arith.AddIOp(
+                            p_base, arith.MulIOp(kb.idx(j), kb.vl).result
+                        ).result
+                    ],
+                ).result
+                for j in range(nr_cur)
+            ]
+            a_bcasts = [
+                vector.BroadcastOp(
+                    kb.vec_ty,
+                    memref.LoadOp(a_val, [*a_batch, m_r, k_iv]).result,
+                ).result
+                for m_r in m_rows
+            ]
+            next_accs = []
+            for i in range(mr_cur):
+                for j in range(nr_cur):
+                    next_accs.append(
+                        vector.FMAOp(
+                            a_bcasts[i], b_vecs[j], accs[i * nr_cur + j]
+                        ).result
+                    )
+            scf.YieldOp(next_accs)
+    else:
+        k_loop = scf.ForOp(k0, k_end, kb.c1, init_accs)
+        with ir.InsertionPoint(k_loop.body):
+            k_iv = k_loop.induction_variable
+            accs = list(k_loop.inner_iter_args)
+            b_vecs = [
+                vector.LoadOp(kb.vec_ty, b_val, [*b_batch, k_iv, n_off]).result
+                for n_off in n_offs
+            ]
+            a_bcasts = [
+                vector.BroadcastOp(
+                    kb.vec_ty,
+                    memref.LoadOp(a_val, [*a_batch, m_r, k_iv]).result,
+                ).result
+                for m_r in m_rows
+            ]
+            next_accs = []
+            for i in range(mr_cur):
+                for j in range(nr_cur):
+                    next_accs.append(
+                        vector.FMAOp(
+                            a_bcasts[i], b_vecs[j], accs[i * nr_cur + j]
+                        ).result
+                    )
+            scf.YieldOp(next_accs)
+
+    for i in range(mr_cur):
+        for j in range(nr_cur):
+            vector.StoreOp(
+                k_loop.results[i * nr_cur + j],
+                c_val,
+                [*c_batch, m_rows[i], n_offs[j]],
+            )
+
+
+def _emit_gemm_scalar_col(
+    kb: _KernelBuilder,
+    a_val: ir.Value,
+    b_val: ir.Value,
+    c_val: ir.Value,
+    a_batch: list[ir.Value],
+    b_batch: list[ir.Value],
+    c_batch: list[ir.Value],
+    m_r: ir.Value,
+    n_col: ir.Value,
+    k0: ir.Value,
+    k_end: ir.Value,
+    *,
+    first_k_zero: ir.Value | None,
+    single_k_block: bool,
+    zero_init: bool,
+) -> None:
+    if zero_init and single_k_block:
+        init_acc = kb.zero_scalar
+    elif zero_init and first_k_zero is not None:
+        if_op = scf.IfOp(first_k_zero, [kb.elem_ty], has_else=True)
+        with ir.InsertionPoint(if_op.then_block):
+            scf.YieldOp([kb.zero_scalar])
+        with ir.InsertionPoint(if_op.else_block):
+            scf.YieldOp([memref.LoadOp(c_val, [*c_batch, m_r, n_col]).result])
+        init_acc = if_op.results[0]
+    else:
+        init_acc = memref.LoadOp(c_val, [*c_batch, m_r, n_col]).result
+
+    k_loop = scf.ForOp(k0, k_end, kb.c1, [init_acc])
+    with ir.InsertionPoint(k_loop.body):
+        k_iv = k_loop.induction_variable
+        a_s = memref.LoadOp(a_val, [*a_batch, m_r, k_iv]).result
+        b_s = memref.LoadOp(b_val, [*b_batch, k_iv, n_col]).result
+        scf.YieldOp(
+            [mlir_math.FmaOp(a_s, b_s, k_loop.inner_iter_args[0]).result]
+        )
+    memref.StoreOp(k_loop.results[0], c_val, [*c_batch, m_r, n_col])
+
+
+def _emit_tiled_gemm(
+    a_val: ir.Value,
+    b_val: ir.Value,
+    c_val: ir.Value,
+    *,
+    is_batched: bool,
+    batch: int,
+    m_dim: int,
+    k_dim: int,
+    n_dim: int,
+    elem_ty: ir.Type,
+    vector_size: int,
+    vector_type: str,
+    effective_vl: int,
+    zero_init: bool,
+) -> None:
+    kb = _KernelBuilder(elem_ty, vector_size, vector_type)
+    mr, nr = _select_gemm_microtile(
+        elem_ty, m_dim, vector_size, vector_type, effective_vl
+    )
+    kc = 64
+    if m_dim == 1:
+        mc = 1
+    elif m_dim >= 256:
+        mc = 64
+    elif batch >= 4 and m_dim >= 64:
+        mc = 32
+    else:
+        mc = 16
+    n_mult = nr if m_dim == 1 else max(nr, 4)
+    use_b_pack = nr > 1 and m_dim >= 16 and k_dim >= 16
+
+    m_blocks = (m_dim + mc - 1) // mc
+    est_nc = max(1, n_mult * effective_vl)
+    est_n_blocks = (n_dim + est_nc - 1) // est_nc
+    total_flops = 2 * batch * m_dim * k_dim * n_dim
+    use_parallel = batch * m_blocks * est_n_blocks > 1 and total_flops >= 131072
+
+    c_m = kb.idx(m_dim)
+    c_k = kb.idx(k_dim)
+    c_n = kb.idx(n_dim)
+    c_mc = kb.idx(mc)
+    c_mr = kb.idx(mr)
+
+    nc_val = arith.MulIOp(kb.idx(n_mult), kb.vl).result
+    n_blocks_val = arith.DivUIOp(
+        arith.AddIOp(c_n, arith.SubIOp(nc_val, kb.c1).result).result,
+        nc_val,
+    ).result
+    mn_blocks_val = arith.MulIOp(kb.idx(m_blocks), n_blocks_val).result
+    total_tiles_val = (
+        arith.MulIOp(kb.idx(batch), mn_blocks_val).result
+        if is_batched
+        else mn_blocks_val
+    )
+
+    if use_parallel:
+        par_op = scf.ParallelOp([], [kb.c0], [total_tiles_val], [kb.c1], [])
+        kb.top_ip = ir.InsertionPoint(par_op)
+        tile_body = par_op.region.blocks.append(kb.index_ty)
+        tile_iv = tile_body.arguments[0]
+    else:
+        seq_op = scf.ForOp(kb.c0, total_tiles_val, kb.c1)
+        kb.top_ip = ir.InsertionPoint(seq_op)
+        tile_body = seq_op.body
+        tile_iv = seq_op.induction_variable
+
+    single_k_block = k_dim <= kc
+    has_m_tail = mr > 1 and (m_dim % mr != 0 or mc % mr != 0)
+
+    def emit_k_slice(
+        a_batch: list[ir.Value],
+        b_batch: list[ir.Value],
+        c_batch: list[ir.Value],
+        m_start: ir.Value,
+        m_full_end: ir.Value,
+        m_end: ir.Value,
+        n_start: ir.Value,
+        n_nr_end: ir.Value,
+        n_vec_end: ir.Value,
+        n_end: ir.Value,
+        nr_step: ir.Value,
+        k0: ir.Value,
+        k_end: ir.Value,
+        first_k_zero: ir.Value | None,
+        b_pack: ir.Value | None,
+    ) -> None:
+        if nr > 1:
+            n_nr_loop = scf.ForOp(n_start, n_nr_end, nr_step)
+            with ir.InsertionPoint(n_nr_loop.body):
+                n0 = n_nr_loop.induction_variable
+                n_offs = [
+                    n0
+                    if j == 0
+                    else arith.AddIOp(
+                        n0, arith.MulIOp(kb.idx(j), kb.vl).result
+                    ).result
+                    for j in range(nr)
+                ]
+                if b_pack is not None:
+                    k_len = arith.SubIOp(k_end, k0).result
+                    pack_loop = scf.ForOp(kb.c0, k_len, kb.c1)
+                    with ir.InsertionPoint(pack_loop.body):
+                        kp = pack_loop.induction_variable
+                        k_src = (
+                            kp
+                            if single_k_block
+                            else arith.AddIOp(k0, kp).result
+                        )
+                        p_base = arith.MulIOp(kp, nr_step).result
+                        for j in range(nr):
+                            bv = vector.LoadOp(
+                                kb.vec_ty, b_val, [*b_batch, k_src, n_offs[j]]
+                            ).result
+                            p_off = (
+                                p_base
+                                if j == 0
+                                else arith.AddIOp(
+                                    p_base,
+                                    arith.MulIOp(kb.idx(j), kb.vl).result,
+                                ).result
+                            )
+                            vector.StoreOp(bv, b_pack, [p_off])
+                        scf.YieldOp([])
+
+                m_loop = scf.ForOp(m_start, m_full_end, c_mr)
+                with ir.InsertionPoint(m_loop.body):
+                    m0 = m_loop.induction_variable
+                    m_rows = [
+                        m0 if i == 0 else arith.AddIOp(m0, kb.idx(i)).result
+                        for i in range(mr)
+                    ]
+                    _emit_gemm_vec_microtile(
+                        kb,
+                        a_val,
+                        b_val,
+                        c_val,
+                        a_batch,
+                        b_batch,
+                        c_batch,
+                        m_rows,
+                        n_offs,
+                        k0,
+                        k_end,
+                        first_k_zero=first_k_zero,
+                        single_k_block=single_k_block,
+                        zero_init=zero_init,
+                        b_pack=b_pack,
+                        nr_step=nr_step,
+                    )
+                    scf.YieldOp([])
+                if has_m_tail:
+                    mt_loop = scf.ForOp(m_full_end, m_end, kb.c1)
+                    with ir.InsertionPoint(mt_loop.body):
+                        _emit_gemm_vec_microtile(
+                            kb,
+                            a_val,
+                            b_val,
+                            c_val,
+                            a_batch,
+                            b_batch,
+                            c_batch,
+                            [mt_loop.induction_variable],
+                            n_offs,
+                            k0,
+                            k_end,
+                            first_k_zero=first_k_zero,
+                            single_k_block=single_k_block,
+                            zero_init=zero_init,
+                            b_pack=b_pack,
+                            nr_step=nr_step,
+                        )
+                        scf.YieldOp([])
+                scf.YieldOp([])
+
+        vec_lo = n_start if nr == 1 else n_nr_end
+        n_v1_loop = scf.ForOp(vec_lo, n_vec_end, kb.vl)
+        with ir.InsertionPoint(n_v1_loop.body):
+            nv = n_v1_loop.induction_variable
+            m_loop = scf.ForOp(m_start, m_full_end, c_mr)
+            with ir.InsertionPoint(m_loop.body):
+                m0 = m_loop.induction_variable
+                m_rows = [
+                    m0 if i == 0 else arith.AddIOp(m0, kb.idx(i)).result
+                    for i in range(mr)
+                ]
+                _emit_gemm_vec_microtile(
+                    kb,
+                    a_val,
+                    b_val,
+                    c_val,
+                    a_batch,
+                    b_batch,
+                    c_batch,
+                    m_rows,
+                    [nv],
+                    k0,
+                    k_end,
+                    first_k_zero=first_k_zero,
+                    single_k_block=single_k_block,
+                    zero_init=zero_init,
+                )
+                scf.YieldOp([])
+            if has_m_tail:
+                mt_loop = scf.ForOp(m_full_end, m_end, kb.c1)
+                with ir.InsertionPoint(mt_loop.body):
+                    _emit_gemm_vec_microtile(
+                        kb,
+                        a_val,
+                        b_val,
+                        c_val,
+                        a_batch,
+                        b_batch,
+                        c_batch,
+                        [mt_loop.induction_variable],
+                        [nv],
+                        k0,
+                        k_end,
+                        first_k_zero=first_k_zero,
+                        single_k_block=single_k_block,
+                        zero_init=zero_init,
+                    )
+                    scf.YieldOp([])
+            scf.YieldOp([])
+
+        nt_loop = scf.ForOp(n_vec_end, n_end, kb.c1)
+        with ir.InsertionPoint(nt_loop.body):
+            n_col = nt_loop.induction_variable
+            ms_loop = scf.ForOp(m_start, m_end, kb.c1)
+            with ir.InsertionPoint(ms_loop.body):
+                _emit_gemm_scalar_col(
+                    kb,
+                    a_val,
+                    b_val,
+                    c_val,
+                    a_batch,
+                    b_batch,
+                    c_batch,
+                    ms_loop.induction_variable,
+                    n_col,
+                    k0,
+                    k_end,
+                    first_k_zero=first_k_zero,
+                    single_k_block=single_k_block,
+                    zero_init=zero_init,
+                )
+                scf.YieldOp([])
+            scf.YieldOp([])
+
+    with ir.InsertionPoint(tile_body):
+        if is_batched:
+            b_iv = arith.DivUIOp(tile_iv, mn_blocks_val).result
+            rem_iv = arith.RemUIOp(tile_iv, mn_blocks_val).result
+            a_batch = [b_iv]
+            b_batch = [b_iv]
+            c_batch = [b_iv]
+        else:
+            rem_iv = tile_iv
+            a_batch = []
+            b_batch = []
+            c_batch = []
+
+        mb_iv = arith.DivUIOp(rem_iv, n_blocks_val).result
+        nb_iv = arith.RemUIOp(rem_iv, n_blocks_val).result
+
+        m_start = arith.MulIOp(mb_iv, c_mc).result
+        m_end = arith.MinUIOp(arith.AddIOp(m_start, c_mc).result, c_m).result
+        n_start = arith.MulIOp(nb_iv, nc_val).result
+        n_end = arith.MinUIOp(arith.AddIOp(n_start, nc_val).result, c_n).result
+
+        m_span = arith.SubIOp(m_end, m_start).result
+        m_full_end = arith.AddIOp(
+            m_start,
+            arith.MulIOp(arith.DivUIOp(m_span, c_mr).result, c_mr).result,
+        ).result
+
+        nr_step = arith.MulIOp(kb.idx(nr), kb.vl).result
+        n_span = arith.SubIOp(n_end, n_start).result
+        n_nr_end = arith.AddIOp(
+            n_start,
+            arith.MulIOp(arith.DivUIOp(n_span, nr_step).result, nr_step).result,
+        ).result
+        n_rem1 = arith.SubIOp(n_end, n_nr_end).result
+        n_vec_end = arith.AddIOp(
+            n_nr_end,
+            arith.MulIOp(arith.DivUIOp(n_rem1, kb.vl).result, kb.vl).result,
+        ).result
+
+        b_pack = None
+        if use_b_pack:
+            pack_ty = ir.MemRefType.get(
+                [ir.ShapedType.get_dynamic_size()], elem_ty
+            )
+            pack_elems = arith.MulIOp(kb.idx(min(kc, k_dim) * nr), kb.vl).result
+            b_pack = memref.AllocaOp(
+                pack_ty, [pack_elems], [], alignment=64
+            ).result
+
+        if single_k_block:
+            emit_k_slice(
+                a_batch,
+                b_batch,
+                c_batch,
+                m_start,
+                m_full_end,
+                m_end,
+                n_start,
+                n_nr_end,
+                n_vec_end,
+                n_end,
+                nr_step,
+                kb.c0,
+                c_k,
+                None,
+                b_pack,
+            )
+        else:
+            c_kc = kb.idx(kc)
+            k0_loop = scf.ForOp(kb.c0, c_k, c_kc)
+            with ir.InsertionPoint(k0_loop.body):
+                k0 = k0_loop.induction_variable
+                k_end = arith.MinUIOp(arith.AddIOp(k0, c_kc).result, c_k).result
+                first_k_zero = (
+                    arith.CmpIOp(arith.CmpIPredicate.eq, k0, kb.c0).result
+                    if zero_init
+                    else None
+                )
+                emit_k_slice(
+                    a_batch,
+                    b_batch,
+                    c_batch,
+                    m_start,
+                    m_full_end,
+                    m_end,
+                    n_start,
+                    n_nr_end,
+                    n_vec_end,
+                    n_end,
+                    nr_step,
+                    k0,
+                    k_end,
+                    first_k_zero,
+                    b_pack,
+                )
+                scf.YieldOp([])
+
+        if use_parallel:
+            scf.ReduceOp([], 0)
+        else:
+            scf.YieldOp([])
+
+
+def lower_transposed_and_zero_init_matmuls(
+    module_op,
+    *,
+    vector_size: int,
+    vector_type: str,
+    effective_vl: int | None = None,
+) -> None:
+    """Lower 2D and batched matmuls with transpose fusion and L1-tiled GEMM."""
+    if effective_vl is None:
+        effective_vl = (
+            vector_size * 2 if vector_type == "scalable" else vector_size
+        )
 
     def visit_block(block):
         idx = 0
@@ -765,38 +1312,63 @@ def lower_transposed_and_zero_init_matmuls(
                 n_dim=n_dim,
                 elem_ty=elem_ty,
             )
-            if matched is None:
+            if matched is not None:
+                zero_op = _find_zero_init_op(
+                    c_val, op, block_ops, idx, module_op
+                )
+                with ir.InsertionPoint(op):
+                    _emit_fused_transpose_b_matmul(
+                        a_val,
+                        matched["b_orig"],
+                        c_val,
+                        is_batched=is_batched,
+                        batch=batch,
+                        b_batch_dims=matched["batch_dims"],
+                        m_dim=m_dim,
+                        k_dim=k_dim,
+                        n_dim=n_dim,
+                        elem_ty=elem_ty,
+                        vector_size=vector_size,
+                        vector_type=vector_type,
+                        zero_init=zero_op is not None,
+                    )
+
+                op.erase()
+                if matched["rc_op"] is not None:
+                    matched["rc_op"].erase()
+                matched["transpose_op"].erase()
+                for d_op in matched["dealloc_ops"]:
+                    d_op.erase()
+                matched["alloc_op"].erase()
+                _erase_zero_init_op(zero_op)
+                idx = max(0, idx - 3)
+                continue
+
+            if not _has_unit_last_stride(b_ty):
                 idx += 1
                 continue
 
             zero_op = _find_zero_init_op(c_val, op, block_ops, idx, module_op)
             with ir.InsertionPoint(op):
-                _emit_fused_transpose_b_matmul(
+                _emit_tiled_gemm(
                     a_val,
-                    matched["b_orig"],
+                    b_val,
                     c_val,
                     is_batched=is_batched,
                     batch=batch,
-                    b_batch_dims=matched["batch_dims"],
                     m_dim=m_dim,
                     k_dim=k_dim,
                     n_dim=n_dim,
                     elem_ty=elem_ty,
                     vector_size=vector_size,
                     vector_type=vector_type,
+                    effective_vl=effective_vl,
                     zero_init=zero_op is not None,
                 )
 
             op.erase()
-            if matched["rc_op"] is not None:
-                matched["rc_op"].erase()
-            matched["transpose_op"].erase()
-            for d_op in matched["dealloc_ops"]:
-                d_op.erase()
-            matched["alloc_op"].erase()
             _erase_zero_init_op(zero_op)
-            # Stay near current index after erasing preceding ops in block.
-            idx = max(0, idx - 3)
+            idx = max(0, idx - 1)
 
     for region in module_op.regions:
         for block in region.blocks:

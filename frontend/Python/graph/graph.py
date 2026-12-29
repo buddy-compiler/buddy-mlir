@@ -1165,6 +1165,7 @@ class Graph:
                 self._imported_module.operation,
                 vector_size=matmul_vector_size,
                 vector_type=matmul_vector_type,
+                effective_vl=effective_vl,
             )
             use_decode = _should_run_matmul_decode_pass(
                 self._imported_module.operation, effective_vl

@@ -82,9 +82,9 @@ class TestMatmulConfiguration(unittest.TestCase):
 
     def test_default_target_vector_selection_and_decode_matmul(self):
         torch.manual_seed(11)
-        for n in (64, 43):
-            with self.subTest(n=n):
-                x, w = torch.randn(1, 32), torch.randn(32, n)
+        for k, n in ((32, 43), (256, 517)):
+            with self.subTest(shape=(1, k, n)):
+                x, w = torch.randn(1, k), torch.randn(k, n)
                 compiler = DynamoCompiler(
                     primary_registry=tosa.ops_registry,
                     aot_autograd_decomposition=decompositions,
@@ -101,12 +101,62 @@ class TestMatmulConfiguration(unittest.TestCase):
                 )
                 ir_text = str(execute.graph._imported_module)
                 self.assertIn(expected_vec, ir_text)
-                if n == 64:
-                    self.assertRegex(
-                        ir_text,
-                        r"(?s)%(\w+) = llvm\.mlir\.constant\(64 : i64\)"
-                        r".*omp\.loop_nest[^\n]*to \(%\1\)",
-                    )
+                self.assertNotIn("__constant_", ir_text)
+                if n == 517:
+                    self.assertIn("omp.loop_nest", ir_text)
+
+    def test_l1_tiled_gemm_and_2d_parallel_batch_matmul(self):
+        torch.manual_seed(29)
+
+        class AddMM2D(torch.nn.Module):
+            def forward(self, bias, a, b):
+                return torch.addmm(bias, a, b)
+
+        for dtype, tol in ((torch.float32, 1e-4), (torch.float64, 1e-10)):
+            with self.subTest(dtype=dtype):
+                a = torch.randn(67, 131, dtype=dtype)
+                b = torch.randn(131, 73, dtype=dtype)
+                compiler = DynamoCompiler(
+                    primary_registry=tosa.ops_registry,
+                    aot_autograd_decomposition=decompositions,
+                )
+                compiler.importer_by_export(Matmul(), a, b)
+                execute = compiler.dynamo_run()
+                torch.testing.assert_close(
+                    execute(a, b)[0], a @ b, atol=tol, rtol=tol
+                )
+                ir_text = str(execute.graph._imported_module)
+                self.assertNotIn("__constant_", ir_text)
+                self.assertIn("omp.loop_nest", ir_text)
+
+        bias = torch.randn(35, 53)
+        a2, b2 = torch.randn(35, 71), torch.randn(71, 53)
+        compiled_addmm = torch.compile(
+            AddMM2D().eval(), backend=make_default_torch_backend()
+        )
+        torch.testing.assert_close(
+            compiled_addmm(bias, a2, b2),
+            torch.addmm(bias, a2, b2),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
+        # Single-batch BMM still parallelizes over 2D (M, N) tiles.
+        ba = torch.randn(1, 96, 128)
+        bb = torch.randn(1, 128, 96)
+        compiler = DynamoCompiler(
+            primary_registry=tosa.ops_registry,
+            aot_autograd_decomposition=decompositions,
+        )
+        compiler.importer_by_export(BatchMatmul(), ba, bb)
+        execute_bmm = compiler.dynamo_run()
+        torch.testing.assert_close(
+            execute_bmm(ba, bb)[0],
+            torch.bmm(ba, bb),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+        self.assertIn("omp.loop_nest", str(execute_bmm.graph._imported_module))
 
     def test_fused_transposed_rhs_matmul_and_mha(self):
         torch.manual_seed(19)
