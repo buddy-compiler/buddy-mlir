@@ -10,10 +10,6 @@ inputs:
     description: Python version for uv.
     required: false
     default: "3.12"
-  setup:
-    description: Checkout the repo/LLVM, prepare caches, and install uv.
-    required: false
-    default: "true"
   cross-cache:
     description: Set up the persistent cross-compile cache and llvm symlink.
     required: false
@@ -31,12 +27,12 @@ runs:
   using: composite
   steps:
     - name: Prepare the build cache
-      if: ${{ inputs.setup == 'true' && inputs.cross-cache == 'true' }}
+      if: ${{ inputs.cross-cache == 'true' }}
       shell: bash
       # CACHE_ROOT keeps the Makefile's build trees out of the workspace, so
-      # actions/checkout's clean cannot wipe them.  Set up before the checkout
-      # because checkout_llvm clones into LLVM_SRC's parent, while the `llvm`
-      # symlink `make host` reads must be created after it.
+      # actions/checkout's clean cannot wipe them.  Set up before checkout_llvm
+      # because it clones into LLVM_SRC's parent, while the `llvm` symlink
+      # `make host` reads must be created after it.
       run: |
         set -euo pipefail
         src="$HOME/src/llvm-project"
@@ -44,17 +40,10 @@ runs:
         echo "CACHE_ROOT=$HOME/buddy-cross-cache" >> "$GITHUB_ENV"
         echo "LLVM_SRC=$src" >> "$GITHUB_ENV"
 
-    - uses: actions/checkout@v6
-      if: ${{ inputs.setup == 'true' }}
-      with:
-        submodules: 'false'
-        fetch-depth: 300
-
     - uses: ./.github/actions/checkout_llvm
-      if: ${{ inputs.setup == 'true' }}
 
     - name: Link the cached LLVM source
-      if: ${{ inputs.setup == 'true' && inputs.cross-cache == 'true' }}
+      if: ${{ inputs.cross-cache == 'true' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -62,7 +51,6 @@ runs:
         ln -s "$LLVM_SRC" llvm
 
     - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      if: ${{ inputs.setup == 'true' }}
       with:
         version: latest-known
         require-checksums: "true"
@@ -72,7 +60,7 @@ runs:
         enable-cache: "false"
 
     - name: Install Python dependencies
-      if: ${{ inputs.setup == 'true' && inputs.install-dependencies == 'true' }}
+      if: ${{ inputs.install-dependencies == 'true' }}
       shell: bash
       run: |
         uv pip install --torch-backend cpu -r requirements.txt huggingface_hub

@@ -1,7 +1,7 @@
 name: test
 
 # Shared PR/push CI.  One cached release_llvm build fans out to all suites;
-# setup-buddy handles the common checkout, LLVM source, uv, and build steps.
+# setup-buddy handles the shared LLVM source, uv, and build setup.
 #
 # test_cli builds the models below and runs each with buddy-cli, on x86 and
 # riscv64: running a model with the CLI is what exercises the RAX runtime
@@ -55,7 +55,7 @@ jobs:
     uses: ./.github/workflows/_release_llvm.yml
 
   changes:
-    name: Changed paths
+    name: Detect changed suites
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -137,6 +137,11 @@ jobs:
           echo "Python: ${{ matrix.python }}"
           echo "------ uname ------"
           uname -a
+
+      - uses: actions/checkout@v6
+        with:
+          submodules: 'false'
+          fetch-depth: 300
 
       - name: Setup and build buddy-mlir
         continue-on-error: ${{ matrix.arch == 'arm64' }}
@@ -225,6 +230,11 @@ jobs:
         arch: [x64, riscv64]
     runs-on: ${{ matrix.arch == 'riscv64' && fromJSON('["rva23", "xlarge"]') || fromJSON(format('["self-hosted", "{0}"]', matrix.arch)) }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: 'false'
+          fetch-depth: 300
+
       - name: Build LLVM/MLIR and buddy-mlir
         uses: ./.github/actions/setup-buddy
         with:
@@ -290,9 +300,13 @@ jobs:
       group: cross-${{ github.event.number || github.ref }}
       cancel-in-progress: true
     steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: 'false'
+          fetch-depth: 300
+
       - uses: ./.github/actions/setup-buddy
         with:
-          setup: "true"
           build: "false"
           cross-cache: "true"
           install-dependencies: "true"
@@ -346,6 +360,11 @@ jobs:
       group: cross-run-${{ github.event.number || github.ref }}
       cancel-in-progress: true
     steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: 'false'
+          fetch-depth: 300
+
       - name: Build LLVM/MLIR and buddy-mlir
         # setup-buddy, not `make host`: it carries the riscv64 OpenMP flags.
         uses: ./.github/actions/setup-buddy
@@ -399,6 +418,11 @@ jobs:
           echo "Python: ${{ matrix.python }}"
           echo "------ uname ------"
           uname -a
+
+      - uses: actions/checkout@v6
+        with:
+          submodules: 'false'
+          fetch-depth: 300
 
       - name: Setup and build buddy-mlir
         continue-on-error: ${{ matrix.arch == 'arm64' }}
