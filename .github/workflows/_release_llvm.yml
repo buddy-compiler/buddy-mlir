@@ -46,7 +46,7 @@ jobs:
 
     runs-on: ${{ matrix.runner }}
     concurrency:
-      group: release-llvm-${{ matrix.arch }}-${{ matrix.py_key }}-${{ needs.prepare.outputs.llvm_commit }}
+      group: release-llvm-${{ github.ref }}-${{ matrix.arch }}-${{ matrix.py_key }}-${{ needs.prepare.outputs.llvm_commit }}
       cancel-in-progress: false
       queue: max
 
