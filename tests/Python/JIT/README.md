@@ -23,12 +23,16 @@ dispatch and concrete shape specialization through `torch.compile`. They also
 check absolute storage offsets, expanded output strides, default split
 dimensions, dtype-view mutation propagation, empty sums, complex addition with
 broadcasting and complex alpha, contraction-preserving elementwise fusion, and
-2D/batched 3D matmul vectorization settings (including `make_default_torch_backend`).
+2D/batched 3D matmul lowering (including target-aware RVV scalable defaults,
+transposed-RHS contraction fusion, L1-packed 2D-parallel microkernels, and
+`make_default_torch_backend`).
 
 Symbolic inputs use an LRU cache of at most 32 concrete Buddy compilations,
 omitting unaliased input storage offsets when the graph does not use
-`as_strided`. Output allocation tracking applies to standard allocator calls in
-the JIT; external/custom allocator ownership is not inferred.
+`as_strided`. Output allocation tracking uses direct native `libc` allocations
+when a module has no global tensor constants or pointer-bearing external calls,
+falling back to callback-tracked standard allocators otherwise; external/custom
+allocator ownership is not inferred.
 
 Strided gathers require a dense represented input storage; reaching outside a
 sliced input's represented storage remains unsupported. Dtype-view lowering

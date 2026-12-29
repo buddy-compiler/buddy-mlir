@@ -64,12 +64,11 @@ class TestFusion(unittest.TestCase):
         )
         comp_hs.importer_by_export(Hardswish(), x_hs)
         exec_hs = comp_hs.dynamo_run()
-        self.assertEqual(
-            str(exec_hs.graph._imported_module).count(
-                "llvm.call @_mlir_ciface_buddy_malloc"
-            ),
-            1,
+        ir_hs = str(exec_hs.graph._imported_module)
+        malloc_calls = ir_hs.count("llvm.call @malloc") + ir_hs.count(
+            "llvm.call @_mlir_ciface_buddy_malloc"
         )
+        self.assertEqual(malloc_calls, 1)
         torch.testing.assert_close(
             exec_hs(x_hs)[0], Hardswish()(x_hs), atol=1e-4, rtol=1e-4
         )

@@ -137,6 +137,71 @@ class TestOutputOwnership(unittest.TestCase):
         gc.collect()
         self.assertFalse(released)
 
+    def test_direct_native_allocator_bypass_and_fast_dispatch(self):
+        from buddy.compiler.frontend import DynamoCompiler
+        from buddy.compiler.ops import tosa
+        from torch._inductor.decomposition import decompositions
+
+        class Matmul(torch.nn.Module):
+            def forward(self, a, b):
+                return a @ b
+
+        class WithGlobalConstant(torch.nn.Module):
+            def forward(self, x):
+                return x + torch.tensor([1.0, 2.0, 3.0, 4.0])
+
+        a, b = torch.randn(16, 16), torch.randn(16, 16)
+        compiler = DynamoCompiler(
+            primary_registry=tosa.ops_registry,
+            aot_autograd_decomposition=decompositions,
+        )
+        compiler.importer_by_export(Matmul(), a, b)
+        execute = compiler.dynamo_run()
+        self.assertTrue(execute.direct_native_alloc)
+        self.assertIsNone(execute.allocators)
+        self.assertNotIn(
+            "_mlir_ciface_buddy_malloc", str(execute.graph._imported_module)
+        )
+
+        released = []
+        raw_free = execute._libc.free
+
+        def counted_free(address):
+            released.append(address)
+            raw_free(address)
+
+        execute._libc.free = counted_free
+        first = execute(a, b)[0]
+        torch.testing.assert_close(first, a @ b, atol=1e-4, rtol=1e-4)
+
+        with patch.object(
+            torch.Tensor,
+            "numpy",
+            side_effect=AssertionError("fast path must not call Tensor.numpy"),
+        ):
+            second = execute(a, b)[0]
+        torch.testing.assert_close(second, a @ b, atol=1e-4, rtol=1e-4)
+
+        view = second[1:]
+        del first, second
+        gc.collect()
+        self.assertEqual(len(released), 1)
+        del view
+        gc.collect()
+        self.assertEqual(len(released), 2)
+
+        x = torch.randn(4)
+        compiler_const = DynamoCompiler(
+            primary_registry=tosa.ops_registry,
+            aot_autograd_decomposition=decompositions,
+        )
+        compiler_const.importer(WithGlobalConstant(), x)
+        exec_const = compiler_const.dynamo_run()
+        self.assertFalse(exec_const.direct_native_alloc)
+        torch.testing.assert_close(
+            exec_const(x)[0], x + torch.tensor([1.0, 2.0, 3.0, 4.0])
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
