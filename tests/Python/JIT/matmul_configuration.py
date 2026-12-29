@@ -3,6 +3,7 @@
 import unittest
 
 import torch
+import torch.nn.functional as F
 from buddy.compiler.frontend import DynamoCompiler, make_default_torch_backend
 from buddy.compiler.graph import Graph
 from buddy.compiler.graph.graph import _host_has_riscv_v
@@ -106,6 +107,74 @@ class TestMatmulConfiguration(unittest.TestCase):
                         r"(?s)%(\w+) = llvm\.mlir\.constant\(64 : i64\)"
                         r".*omp\.loop_nest[^\n]*to \(%\1\)",
                     )
+
+    def test_fused_transposed_rhs_matmul_and_mha(self):
+        torch.manual_seed(19)
+
+        class LinearLayer(torch.nn.Module):
+            def forward(self, x, w, b):
+                return F.linear(x, w, b)
+
+        class AddMM2DBias(torch.nn.Module):
+            def forward(self, bias, x, w):
+                return torch.addmm(bias, x, w.t())
+
+        class AttentionScores(torch.nn.Module):
+            def forward(self, q, k):
+                return torch.matmul(q, k.transpose(-2, -1))
+
+        for m, k, n in ((17, 37, 29), (1, 64, 96)):
+            with self.subTest(linear=(m, k, n)):
+                x = torch.randn(m, k)
+                w = torch.randn(n, k)
+                b = torch.randn(n)
+                compiler = DynamoCompiler(
+                    primary_registry=tosa.ops_registry,
+                    aot_autograd_decomposition=decompositions,
+                )
+                compiler.importer_by_export(LinearLayer(), x, w, b)
+                execute = compiler.dynamo_run()
+                torch.testing.assert_close(
+                    execute(x, w, b)[0],
+                    F.linear(x, w, b),
+                    atol=1e-4,
+                    rtol=1e-4,
+                )
+                ir_text = str(execute.graph._imported_module)
+                self.assertNotIn("__constant_", ir_text)
+                self.assertIn("llvm.intr.vector.reduce.fadd", ir_text)
+
+        bias2d = torch.randn(11, 13)
+        x2 = torch.randn(11, 19)
+        w2 = torch.randn(13, 19)
+        compiled_addmm = torch.compile(
+            AddMM2DBias().eval(), backend=make_default_torch_backend()
+        )
+        torch.testing.assert_close(
+            compiled_addmm(bias2d, x2, w2),
+            torch.addmm(bias2d, x2, w2.t()),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
+        q = torch.randn(1, 4, 19, 23)
+        k_t = torch.randn(1, 4, 29, 23)
+        compiler = DynamoCompiler(
+            primary_registry=tosa.ops_registry,
+            aot_autograd_decomposition=decompositions,
+        )
+        compiler.importer_by_export(AttentionScores(), q, k_t)
+        execute_qk = compiler.dynamo_run()
+        torch.testing.assert_close(
+            execute_qk(q, k_t)[0],
+            torch.matmul(q, k_t.transpose(-2, -1)),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+        self.assertIn(
+            "llvm.intr.vector.reduce.fadd",
+            str(execute_qk.graph._imported_module),
+        )
 
     def test_invalid_configuration(self):
         graph = Graph.__new__(Graph)

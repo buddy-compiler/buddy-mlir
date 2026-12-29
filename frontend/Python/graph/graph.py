@@ -37,6 +37,10 @@ import torch
 from buddy_mlir import runtime as rt
 from buddy_mlir.passmanager import PassManager
 
+from ._matmul_lowering import (
+    lower_transposed_and_zero_init_matmuls,
+    sweep_unused_private_memref_globals,
+)
 from .operation import *
 from .type import *
 
@@ -1157,6 +1161,11 @@ class Graph:
             self._readonly_inputs = _analyze_readonly_inputs(
                 self._imported_module.operation, self._func_name
             )
+            lower_transposed_and_zero_init_matmuls(
+                self._imported_module.operation,
+                vector_size=matmul_vector_size,
+                vector_type=matmul_vector_type,
+            )
             use_decode = _should_run_matmul_decode_pass(
                 self._imported_module.operation, effective_vl
             )
@@ -1175,6 +1184,9 @@ class Graph:
                 "}"
             )
             pm.add(f"batchmatmul-optimize{{vector-size={effective_vl}}}")
+            pm.run(self._imported_module.operation)
+            sweep_unused_private_memref_globals(self._imported_module.operation)
+            pm = PassManager("builtin.module")
             pm.add("convert-linalg-to-affine-loops")
             pm.add("convert-vector-to-scf")
             pm.add("lower-affine")
