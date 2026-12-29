@@ -45,6 +45,8 @@ Routes are selected by the descriptor service kind:
 * Embedding: `/v1/embeddings`
 * MaskedLM: `/v1/masked-lm`
 * Transcription: `/v1/audio/transcriptions`
+* [MMS-TTS](../../models/mms/README.md#synthesize-speech) accepts English text
+  at `/v1/audio/speech` and float32 latents at `/v1/audio/vocoder`
 
 ## Source layout
 

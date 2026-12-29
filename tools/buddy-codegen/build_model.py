@@ -94,7 +94,8 @@ def main() -> int:
         help="Local HuggingFace-format model directory for PyTorch import. "
         "For deepseek_r1, this sets BUDDY_DSR1_LOCAL_MODEL and may provide "
         "config.json. For qwen3_vl and bge_m3, this is required and sets "
-        "BUDDY_QWEN3_VL_MODEL_PATH / BUDDY_BGE_M3_MODEL_PATH.",
+        "BUDDY_QWEN3_VL_MODEL_PATH / BUDDY_BGE_M3_MODEL_PATH. "
+        "For mms, it sets BUDDY_MMS_MODEL_PATH.",
     )
     ap.add_argument(
         "--no-configure",
@@ -202,11 +203,12 @@ def main() -> int:
         "proteinglm",
         "paddleocr",
         "yolov8",
+        "mms",
     }:
         print(
             "error: unsupported model_family in spec: "
             f"{model_family!r} (supported: deepseek_r1, qwen3, whisper, qwen3_vl, "
-            "qwen3_vl_moe, qwen4_moe, bge_m3, proteinglm, paddleocr, yolov8)",
+            "qwen3_vl_moe, qwen4_moe, bge_m3, proteinglm, paddleocr, yolov8, mms)",
             file=sys.stderr,
         )
         return 1
@@ -468,6 +470,21 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
+
+    elif model_family == "mms":
+        cmake_args.extend(
+            [
+                f"-DBUDDY_MMS_SPEC={spec}",
+                "-DBUDDY_BUILD_MMS_MODEL=ON",
+                f"-DBUDDY_MMS_MODEL_PATH={local_model or ''}",
+            ]
+        )
+        if args.hf_config is not None:
+            print(
+                "warning: --hf-config is ignored for mms; the importer "
+                "reads config.json from the model snapshot.",
+                file=sys.stderr,
+            )
 
     if args.is_rvv_crosscompile:
         cmake_args.extend(
