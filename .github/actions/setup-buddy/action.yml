@@ -1,15 +1,86 @@
-name: buddy-mlir build
-description: Prepare the environment and build buddy-mlir.
+name: setup-buddy
+description: Prepare the CI workspace, LLVM toolchain, and build buddy-mlir.
 
 inputs:
   arch:
-    description: Target runner architecture.
-    required: true
+    description: Target runner architecture (required when build is true).
+    required: false
+    default: ""
+  python:
+    description: Python version for uv.
+    required: false
+    default: "3.12"
+  setup:
+    description: Checkout the repo/LLVM, prepare caches, and install uv.
+    required: false
+    default: "true"
+  cross-cache:
+    description: Set up the persistent cross-compile cache and llvm symlink.
+    required: false
+    default: "false"
+  install-dependencies:
+    description: Install the Python dependencies needed by the cross-compile job.
+    required: false
+    default: "false"
+  build:
+    description: Configure and build buddy-mlir.
+    required: false
+    default: "true"
 
 runs:
   using: composite
   steps:
+    - name: Prepare the build cache
+      if: ${{ inputs.setup == 'true' && inputs.cross-cache == 'true' }}
+      shell: bash
+      # CACHE_ROOT keeps the Makefile's build trees out of the workspace, so
+      # actions/checkout's clean cannot wipe them.  Set up before the checkout
+      # because checkout_llvm clones into LLVM_SRC's parent, while the `llvm`
+      # symlink `make host` reads must be created after it.
+      run: |
+        set -euo pipefail
+        src="$HOME/src/llvm-project"
+        mkdir -p "$HOME/buddy-cross-cache" "$(dirname "$src")"
+        echo "CACHE_ROOT=$HOME/buddy-cross-cache" >> "$GITHUB_ENV"
+        echo "LLVM_SRC=$src" >> "$GITHUB_ENV"
+
+    - uses: actions/checkout@v6
+      if: ${{ inputs.setup == 'true' }}
+      with:
+        submodules: 'false'
+        fetch-depth: 300
+
+    - uses: ./.github/actions/checkout_llvm
+      if: ${{ inputs.setup == 'true' }}
+
+    - name: Link the cached LLVM source
+      if: ${{ inputs.setup == 'true' && inputs.cross-cache == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        rm -rf llvm
+        ln -s "$LLVM_SRC" llvm
+
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      if: ${{ inputs.setup == 'true' }}
+      with:
+        version: latest-known
+        require-checksums: "true"
+        python-version: ${{ inputs.python }}
+        activate-environment: "true"
+        no-project: "true"
+        enable-cache: "false"
+
+    - name: Install Python dependencies
+      if: ${{ inputs.setup == 'true' && inputs.install-dependencies == 'true' }}
+      shell: bash
+      run: |
+        uv pip install --torch-backend cpu -r requirements.txt huggingface_hub
+        echo "PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+        echo "PARALLEL=$(nproc)" >> "$GITHUB_ENV"
+
     - name: Prepare LLVM variables
+      if: ${{ inputs.build == 'true' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -23,7 +94,7 @@ runs:
         echo "LLVM_BUILD_DIR=${llvm_build_dir}" >> "$GITHUB_ENV"
 
     - name: Install system dependencies (ephemeral riscv64 runner)
-      if: ${{ inputs.arch == 'riscv64' }}
+      if: ${{ inputs.build == 'true' && inputs.arch == 'riscv64' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -44,6 +115,7 @@ runs:
           libpng-dev libjpeg-dev zlib1g-dev libzstd-dev libssl-dev pkg-config
 
     - name: Prepare ccache
+      if: ${{ inputs.build == 'true' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -52,7 +124,7 @@ runs:
         ccache -M 2G
 
     - name: Prepare ENV (x64)
-      if: ${{ inputs.arch == 'x64' }}
+      if: ${{ inputs.build == 'true' && inputs.arch == 'x64' }}
       shell: bash
       run: |
         export PATH="/usr/lib/ccache:$PATH"
@@ -61,7 +133,7 @@ runs:
         uv pip install --torch-backend cpu -r requirements.txt
 
     - name: Prepare ENV (arm64)
-      if: ${{ inputs.arch == 'arm64' }}
+      if: ${{ inputs.build == 'true' && inputs.arch == 'arm64' }}
       shell: bash
       run: |
         export PATH="/opt/homebrew/opt/ccache/libexec:$PATH"
@@ -70,7 +142,7 @@ runs:
         uv pip install --torch-backend cpu -r requirements.txt
 
     - name: Prepare ENV (riscv64)
-      if: ${{ inputs.arch == 'riscv64' }}
+      if: ${{ inputs.build == 'true' && inputs.arch == 'riscv64' }}
       shell: bash
       run: |
         export PATH="/usr/lib/ccache:$PATH"
@@ -96,6 +168,7 @@ runs:
           -r requirements.txt
 
     - name: Compute LLVM cache key
+      if: ${{ inputs.build == 'true' }}
       id: llvm-key
       shell: bash
       run: |
@@ -110,6 +183,7 @@ runs:
         echo "key=${key}" >> "$GITHUB_OUTPUT"
 
     - name: Restore cached LLVM
+      if: ${{ inputs.build == 'true' }}
       id: llvm-restore
       uses: actions/cache/restore@v4
       with:
@@ -117,7 +191,7 @@ runs:
         key: ${{ steps.llvm-key.outputs.key }}
 
     - name: Unpack cached LLVM
-      if: ${{ steps.llvm-restore.outputs.cache-hit == 'true' }}
+      if: ${{ inputs.build == 'true' && steps.llvm-restore.outputs.cache-hit == 'true' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -128,7 +202,7 @@ runs:
         rm -f "${GITHUB_WORKSPACE}/.cache/llvm.tar.zst"
 
     - name: Build LLVM for cache (macOS)
-      if: ${{ steps.llvm-restore.outputs.cache-hit != 'true' && inputs.arch == 'arm64' }}
+      if: ${{ inputs.build == 'true' && steps.llvm-restore.outputs.cache-hit != 'true' && inputs.arch == 'arm64' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -143,7 +217,7 @@ runs:
         echo "LLVM_TAR_READY=true" >> "$GITHUB_ENV"
 
     - name: Save LLVM cache
-      if: ${{ env.LLVM_TAR_READY == 'true' }}
+      if: ${{ inputs.build == 'true' && env.LLVM_TAR_READY == 'true' }}
       # Another job/workflow may have saved the same key concurrently.
       continue-on-error: true
       uses: actions/cache/save@v4
@@ -152,13 +226,14 @@ runs:
         key: ${{ steps.llvm-key.outputs.key }}
 
     - name: Verify LLVM cache restored
-      if: ${{ steps.llvm-restore.outputs.cache-hit != 'true' && inputs.arch != 'arm64' }}
+      if: ${{ inputs.build == 'true' && steps.llvm-restore.outputs.cache-hit != 'true' && inputs.arch != 'arm64' }}
       shell: bash
       run: |
         echo "::error::LLVM cache ${{ steps.llvm-key.outputs.key }} was not restored; _release_llvm.yml must build it first" >&2
         exit 1
 
     - name: Compute ccache key
+      if: ${{ inputs.build == 'true' }}
       id: ccache-key
       shell: bash
       run: |
@@ -169,6 +244,7 @@ runs:
         echo "key=${prefix}${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-${RUNNER_NAME}" >> "$GITHUB_OUTPUT"
 
     - name: Restore ccache
+      if: ${{ inputs.build == 'true' }}
       uses: actions/cache/restore@v4
       with:
         path: .ccache
@@ -176,6 +252,7 @@ runs:
         restore-keys: ${{ steps.ccache-key.outputs.prefix }}
 
     - name: Configure and Build buddy-mlir
+      if: ${{ inputs.build == 'true' }}
       shell: bash
       run: |
         echo "---- CHECK LOCAL SUBMODULE ----"
@@ -204,6 +281,7 @@ runs:
         ccache -s
 
     - name: Save ccache
+      if: ${{ inputs.build == 'true' }}
       continue-on-error: true
       uses: actions/cache/save@v4
       with:

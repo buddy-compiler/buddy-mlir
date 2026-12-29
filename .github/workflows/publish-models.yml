@@ -101,7 +101,7 @@ jobs:
       - name: Prepare runner paths
         # Persistent caches live outside the workspace so actions/checkout's
         # clean does not wipe them. Use the same LLVM source path as
-        # TestBuild.yml (x64) so the existing clone is reused.
+        # test.yml (x64) so the existing clone is reused.
         run: |
           set -euo pipefail
           echo "CACHE_ROOT=$HOME/buddy-rax-cache" >> "$GITHUB_ENV"
