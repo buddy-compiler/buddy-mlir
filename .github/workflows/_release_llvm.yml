@@ -42,7 +42,7 @@ jobs:
           - arch: riscv64
             target_arch: riscv64
             py_key: py312
-            runner: [ubuntu-24.04-riscv, rva23, xlarge]
+            runner: [rva23, xlarge]
 
     runs-on: ${{ matrix.runner }}
     concurrency:
