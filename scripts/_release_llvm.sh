@@ -154,8 +154,9 @@ EOF
 
     init_pip_index_args
     if ! command -v ninja >/dev/null 2>&1 ||
-        ! "${PYBIN}" -c 'import nanobind' >/dev/null 2>&1; then
-      "${PYBIN}" -m pip install --upgrade "${PIP_INDEX_ARGS[@]}" pip ninja 'nanobind>=2.9,<3.0'
+        ! "${PYBIN}" -c 'import nanobind' >/dev/null 2>&1 ||
+        ! "${PYBIN}" -c 'import numpy' >/dev/null 2>&1; then
+      "${PYBIN}" -m pip install --upgrade "${PIP_INDEX_ARGS[@]}" pip ninja numpy 'nanobind>=2.9,<3.0'
     fi
   }
 
@@ -179,6 +180,16 @@ EOF
     )
     if [ -n "${LLVM_RUNTIMES_CMAKE_ARGS_VALUE}" ]; then
       cmake_args+=("-DRUNTIMES_CMAKE_ARGS=${LLVM_RUNTIMES_CMAKE_ARGS_VALUE}")
+    fi
+
+    if [ -f "${build_tree}/CMakeCache.txt" ]; then
+      local cached_cc current_cc
+      cached_cc="$(sed -n 's/^CMAKE_C_COMPILER:[^=]*=//p' "${build_tree}/CMakeCache.txt" | head -n 1)"
+      current_cc="$(command -v gcc)"
+      if [ -n "${cached_cc}" ] && \
+          [ "$(dirname "$(readlink -f "${cached_cc}")")" != "$(dirname "$(readlink -f "${current_cc}")")" ]; then
+        rm -rf "${build_tree}"
+      fi
     fi
 
     cmake -G Ninja -S "${llvm_src}/llvm" -B "${build_tree}" "${cmake_args[@]}"

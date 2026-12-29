@@ -166,7 +166,7 @@ runs:
         if [ "${{ inputs.arch }}" = "arm64" ]; then
           key="llvm-ci-v2-arm64-${py_tag}-${llvm_commit}"
         else
-          key="release-llvm-v1-${{ inputs.arch }}-${py_tag}-${llvm_commit}"
+          key="release-llvm-v2-${{ inputs.arch }}-${py_tag}-${llvm_commit}"
         fi
         echo "key=${key}" >> "$GITHUB_OUTPUT"
 

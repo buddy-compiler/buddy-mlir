@@ -84,15 +84,24 @@ prepare_gcc_env() {
   local gcc_root=""
   local gcc_flags=""
   case "${TARGET_ARCH}" in
-    x86_64)
-      if [ -f /opt/rh/gcc-toolset-14/enable ]; then
-        # shellcheck disable=SC1091
-        source /opt/rh/gcc-toolset-14/enable
-        gcc_root="/opt/rh/gcc-toolset-14/root/usr"
+    x86_64|riscv64)
+      local toolset="/opt/rh/gcc-toolset-15"
+      if [ ! -x "${toolset}/root/usr/bin/gcc" ]; then
+        if command -v dnf >/dev/null 2>&1; then
+          init_dnf_args
+          dnf "${DNF_INSTALL_ARGS[@]}" gcc-toolset-15
+        fi
       fi
-      ;;
-    riscv64)
-      gcc_root="/usr"
+      [ -x "${toolset}/root/usr/bin/gcc" ] || {
+        echo "error: gcc-toolset-15 is required (GCC 15)" >&2
+        exit 1
+      }
+      if [ -f "${toolset}/enable" ]; then
+        # shellcheck disable=SC1091
+        source "${toolset}/enable"
+      fi
+      export PATH="${toolset}/root/usr/bin:${PATH}"
+      gcc_root="${toolset}/root/usr"
       ;;
   esac
   if [ -n "${gcc_root}" ]; then

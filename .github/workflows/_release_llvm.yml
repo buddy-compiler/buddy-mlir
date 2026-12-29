@@ -60,7 +60,7 @@ jobs:
         id: cache-key
         run: |
           set -euo pipefail
-          echo "key=release-llvm-v1-${{ matrix.arch }}-${{ matrix.py_key }}-${{ needs.prepare.outputs.llvm_commit }}" >> "$GITHUB_OUTPUT"
+          echo "key=release-llvm-v2-${{ matrix.arch }}-${{ matrix.py_key }}-${{ needs.prepare.outputs.llvm_commit }}" >> "$GITHUB_OUTPUT"
 
       - name: Restore LLVM cache
         id: restore

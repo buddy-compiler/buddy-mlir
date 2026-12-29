@@ -174,7 +174,7 @@ jobs:
           PY_WHEEL_TAG="${PY_TAG}-abi3"
           BUDDY_HASH="$(git rev-parse HEAD)"
           llvm_commit="$(git ls-tree HEAD llvm | awk '{print $3}')"
-          llvm_cache_key="release-llvm-v1-${{ matrix.arch }}-py${PY_NODOT}-${llvm_commit}"
+          llvm_cache_key="release-llvm-v2-${{ matrix.arch }}-py${PY_NODOT}-${llvm_commit}"
           echo "py_tag=${PY_TAG}" >> "$GITHUB_OUTPUT"
           echo "py_wheel_tag=${PY_WHEEL_TAG}" >> "$GITHUB_OUTPUT"
           echo "buddy_hash=${BUDDY_HASH}" >> "$GITHUB_OUTPUT"
