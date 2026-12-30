@@ -1,4 +1,20 @@
 #!/usr/bin/env python3
+# ===- stage_test.py - Inputs and references of stage_test.cpp ------------===//
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# ===----------------------------------------------------------------------===//
+#
 # Inputs and reference outputs of tests/stage_test.cpp.
 #
 #   stage_test.py make  --stage S --dir D [--checkpoint C] [--size F H W]
@@ -8,11 +24,13 @@
 # writes params.bin, random inputs and the outputs of the PyTorch module
 # (ref<i>.bin). Without a checkpoint the weights are random bf16 values of the
 # same shapes. `check` compares every output listed in shapes.txt (out<i>.bin
-# with ref<i>.bin); a missing file is an error. Tolerance, fixed before the first
-# run: relative L2 2e-5 and all values finite (f32 against f32; only the
+# with ref<i>.bin); a missing file is an error. Tolerance, fixed before the
+# first run: relative L2 2e-5 and all values finite (f32 against f32; only the
 # order of the sums differs). With --ime the activations of the convolutions
 # are rounded to fp16 (ltx_ime.py), 46 of them in a row: 2e-3 for the VAE
 # decoder; the other stages keep 2e-5.
+#
+# ===----------------------------------------------------------------------===//
 
 import argparse
 import os

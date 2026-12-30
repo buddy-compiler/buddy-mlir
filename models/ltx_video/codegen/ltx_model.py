@@ -1,4 +1,4 @@
-# ===- ltx_model.py - LTX-Video for the compiler -===//
+# ===- ltx_model.py - LTX-Video for the compiler --------------------------===//
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -15,13 +15,13 @@
 # ===----------------------------------------------------------------------===//
 #
 # The LTX-Video transformer and VAE (2B, 0.9.6 distilled) and its T5 text
-# encoder in the form the importer compiles: batch 1 without the batch dimension, activations in
-# f32, channels last. Only the products with packed weights and the attention
-# are custom ops, buddy::ltx_*, which the importer turns into calls of the
-# kernels of ltx_kernels.py; here they are implemented in PyTorch on the same
-# packed weights, so that the modules can be compared with the official model
-# before they are compiled (tests/stage_test.py). Everything else is PyTorch
-# that goes through the compiler.
+# encoder in the form the importer compiles: batch 1 without the batch
+# dimension, activations in f32, channels last. Only the products with packed
+# weights and the attention are custom ops, buddy::ltx_*, which the importer
+# turns into calls of the kernels of ltx_kernels.py; here they are implemented
+# in PyTorch on the same packed weights, so that the modules can be compared
+# with the official model before they are compiled (tests/stage_test.py).
+# Everything else is PyTorch that goes through the compiler.
 #
 # The sinusoidal timestep features and the rotary table are inputs: the
 # runner computes them. The compiler orders the arguments by their first use

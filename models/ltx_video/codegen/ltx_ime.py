@@ -1,4 +1,4 @@
-# ===- ltx_ime.py - LTX-Video kernels for the SpacemiT K3 A100 cores -------===//
+# ===- ltx_ime.py - LTX-Video kernels for the SpacemiT K3 A100 cores ------===//
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
