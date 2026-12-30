@@ -60,7 +60,6 @@ KSTEPS = 64  # K steps per cache block of `linear`
 GROUP = 8  # panels of 32 columns per cache block of `linear`
 W_SCALE = 4096.0  # of the packed weights
 P_SCALE = 32768.0  # of the softmax
-CONV_VOXELS = 512  # voxels per parallel unit of `conv3d`
 THREADS = 8
 
 # The TCM: 768 KiB per core pair (runtime/spacemit/BuddySpacemitTcm.c), half
@@ -108,7 +107,7 @@ def _madot(f, accs, a, b):
             f'"ime.intr.vfmadot"({accs[m * 4 + n]}, {a[m]}, {b[n]}) : '
             f"({VF}, {VH}, {VH}) -> {VF}"
         )
-        for m in range(2)
+        for m in range(len(a))
         for n in range(4)
     ]
 
@@ -287,26 +286,41 @@ def gemm_pair(name) -> str:
 def gemm_conv(name) -> str:
     """One tile of three neighbouring filter taps (kx = 0, 1, 2) over all
     input channels: x [c / 8][xs words of a row][8 channels] fp16, 16
-    voxels from `x` on; w [3][c / 8][4]; cb = c / 8 is even."""
+    voxels from `x` on; w [3][c / 8][4]; cb = c / 8 is even. Software
+    pipelined like gemm_two; the last step of a tap loads the first operands
+    of the next one (of tap 0 again after the last, which are not used)."""
 
     def build(f, x, xs, w, init, out, cb, *finish):
-        tys = [VF] * 8
-        kx, accs, res = _loop(f, 0, 3, 1, _load_accs(f, init), tys)
-        xt = f.ptr(x, f.mul(kx, 4))
-        wt = f.ptr(w, f.mul(f.mul(kx, cb), 128))
-        c, inner, r2 = _loop(f, 0, cb, 2, accs, tys)
-        o = f.mul(c, xs)
-        a = f.load(xt, o, VH2)
-        b = f.load(wt, f.mul(c, 128), VH8)
-        a2 = f.load(xt, f.add(o, xs), VH2)
-        cur = inner
-        for v, first in ((a, 0), (a2, 4)):
-            aa = [_part(f, v, j, VH, VH2) for j in range(2)]
-            bb = [_part(f, b, first + j, VH, VH8) for j in range(4)]
-            cur = _madot(f, cur, aa, bb)
-        _end_loop(f, cur, tys)
-        _end_loop(f, r2, tys)
-        _finish(f, res, out, *finish)
+        tys = [VF] * 8 + [VH2, VH4]
+        inits = _load_accs(f, init) + [f.load(x, 0, VH2), f.load(w, 0, VH4)]
+
+        def step(state, xo, wo):
+            """One K step; loads the operands of the next one."""
+            accs, a, b = state[:8], state[8], state[9]
+            aa = [_part(f, a, j, VH, VH2) for j in range(2)]
+            bb = [_part(f, b, j, VH, VH4) for j in range(4)]
+            na = f.load(x, xo, VH2)
+            accs[:4] = _madot(f, accs[:4], aa[:1], bb)
+            nb = f.load(w, wo, VH4)
+            accs[4:] = _madot(f, accs[4:], aa[1:], bb)
+            return accs + [na, nb]
+
+        kx, state, res = _loop(f, 0, 3, 1, inits, tys)
+        xt, wt = f.mul(kx, 4), f.mul(f.mul(kx, cb), 128)
+        c, inner, r2 = _loop(f, 0, f.sub(cb, 2), 2, state, tys)
+        state = list(inner)
+        for n in (1, 2):
+            i = f.add(c, n)
+            at = f.add(xt, f.mul(i, xs))
+            state = step(state, at, f.add(wt, f.mul(i, 128)))
+        _end_loop(f, state, tys)
+        i = f.sub(cb, 1)
+        at = f.add(xt, f.mul(i, xs))
+        state = step(list(r2), at, f.add(wt, f.mul(i, 128)))
+        nx = f.bin("remui", f.add(kx, 1), 3)
+        state = step(state, f.mul(nx, 4), f.mul(f.mul(nx, cb), 128))
+        _end_loop(f, state, tys)
+        _finish(f, res[:8], out, *finish)
 
     args = [("x", PTR), ("xs", "index"), ("w", PTR), ("init", PTR)]
     args += [("out", PTR), ("cb", "index")]
@@ -454,8 +468,8 @@ class _Near:
         return self.f.op(f"arith.select {self.some}, {at}, {other} : {PTR}")
 
     def copy(self, src, dst, words):
-        """`words` (a multiple of 256) from src to a buffer whose `other` is
-        src: nothing without a TCM."""
+        """`words`, rounded up to a multiple of 256, from src to a buffer whose
+        `other` is src: nothing without a TCM."""
         f = self.f
         f.when(self.some)
         i, _, _ = f.loop(0, words, 256)
@@ -594,6 +608,26 @@ def linear(name, helper, m, k, n) -> str:
     return _kernel(name, shapes, [m, n], build)
 
 
+def _conv_block(rows, tiles, cb, panels, line):
+    """Panels and rows of a parallel unit of conv3d: the weights of 3 taps for
+    these panels, a row of the input and the accumulators fill the TCM of a
+    thread. More rows use a copy of the weights more often, more panels one of
+    the input. Per K step, the copies take about 160 ns for the 512 bytes of
+    weights (from DRAM, 8 threads) and 10 ns for the 256 of the input (L2)."""
+    best = None
+    group = 1
+    while group <= panels:
+        left = TCM_WORDS - group * 3 * cb * 128 - pad(line, 256)
+        count = min(left // (group * tiles * ACC), rows)
+        if count > 0:
+            cost = 160 / (count * tiles) + 10 / group
+            best = min(best or (cost, group, count), (cost, group, count))
+        group *= 2
+    if best is None:
+        raise ValueError(f"conv3d: {cb * 8} channels do not fit the TCM")
+    return best[1:]
+
+
 def conv3d(name, helper, fr, h, w, c, n) -> str:
     """3 x 3 x 3, stride 1; zeros around each frame, the first and the last
     frame repeated in time. The input is packed to fp16
@@ -607,11 +641,14 @@ def conv3d(name, helper, fr, h, w, c, n) -> str:
     xs = (tiles * ROWS + 2) * 4  # words of a row of one channel block
     line = cb * xs  # words of a row
     rows = fr * h
-    chunk = max(1, CONV_VOXELS // (tiles * ROWS))
-    chunks = -(-rows // chunk)
+    group, chunk = _conv_block(rows, tiles, cb, panels, line)
+    chunks, groups = -(-rows // chunk), -(-panels // group)
+    units = chunks * groups
+    taps = 3 * cb * 128  # words of the weights of a panel for kx = 0, 1, 2
 
     def build(f, x, wt, b, out):
-        xb, xp = f.scratch(fr * (h + 2) * line)
+        # copies of a row read up to 256 words at its end
+        xb, xp = f.scratch(fr * (h + 2) * line + 256)
         u = f.parallel(fr * (h + 2))
         t, y = f.bin("divui", u, h + 2), f.bin("remui", u, h + 2)
         dst = f.ptr(xp, f.mul(u, line))
@@ -646,59 +683,90 @@ def conv3d(name, helper, fr, h, w, c, n) -> str:
         f.end()
         f.end_parallel()
 
-        # A unit: one panel of output channels for `chunk` rows of voxels.
-        unit = f.parallel(panels * chunks)
-        q, p = f.bin("divui", unit, panels), f.bin("remui", unit, panels)
-        r0 = f.mul(q, chunk)
-        count = f.min(f.sub(rows, r0), chunk)
-        ab, acc = f.scratch(chunk * tiles * ACC)
-        bb, bias = f.scratch(256)
+        # A unit: `group` panels of output channels for `chunk` rows of
+        # voxels. Every thread takes every THREADS-th one: those that run at
+        # the same time read the same rows of the input.
+        u = f.parallel(THREADS)
+        ab, acc = f.scratch(group * chunk * tiles * ACC)
+        bb, bias = f.scratch(group * 256)
         zb, zero = f.scratch(ACC)
         _zero(f, zero, ACC)
-        _bias_tile(f, f.ptr(b, f.mul(p, COLS)), bias)
-        panel = f.ptr(wt, f.mul(p, 27 * cb * 128))
+        near = _Near(
+            f,
+            _tcm_base(f, helper, u),
+            f.mul(f.bin("remui", u, 2), TCM_WORDS),
+            TCM_WORDS,
+        )
+        unit, _, _ = f.loop(u, units, THREADS)
+        q, g = f.bin("divui", unit, groups), f.bin("remui", unit, groups)
+        r0, p0 = f.mul(q, chunk), f.mul(g, group)
+        count = f.min(f.sub(rows, r0), chunk)
+        width = f.min(f.sub(panels, p0), group)
+        j, _, _ = f.loop(0, width)
+        _bias_tile(
+            f,
+            f.ptr(b, f.mul(f.add(p0, j), COLS)),
+            f.ptr(bias, f.mul(j, 256)),
+        )
+        f.end()
         tap, _, _ = f.loop(0, 9)
         kt, ky = f.bin("divui", tap, 3), f.bin("remui", tap, 3)
         first, last = f.cmp("eq", tap, 0), f.cmp("eq", tap, 8)
-        ws = f.ptr(panel, f.mul(tap, 3 * cb * 128))
+        near.used = 0
+        wm = f.ptr(wt, f.mul(f.add(f.mul(p0, 9), tap), taps))
+        wk = near.buffer(group * taps, wm)
+        ws = f.op(
+            f"arith.select {near.some}, {f.x(taps)}, {f.x(9 * taps)} : index"
+        )
+        j, _, _ = f.loop(0, width)
+        near.copy(
+            f.ptr(wm, f.mul(j, 9 * taps)), f.ptr(wk, f.mul(j, taps)), taps
+        )
+        f.end()
+        ak = near.buffer(group * chunk * tiles * ACC, acc)
         r, _, _ = f.loop(0, count)
         row = f.add(r0, r)
         t, y = f.bin("divui", row, h), f.bin("remui", row, h)
         tt = f.sub(f.add(t, kt), 1)
         tt = f.bin("maxsi", f.bin("minsi", tt, fr - 1), 0)
-        xr = f.ptr(xp, f.mul(f.add(f.mul(tt, h + 2), f.add(y, ky)), line))
+        xm = f.ptr(xp, f.mul(f.add(f.mul(tt, h + 2), f.add(y, ky)), line))
+        near.used = group * (taps + chunk * tiles * ACC)
+        xk = near.buffer(pad(line, 256), xm)
+        near.copy(xm, xk, line)
+        j, _, _ = f.loop(0, width)
         i, _, _ = f.loop(0, tiles)
-        a = f.ptr(acc, f.mul(f.add(f.mul(r, tiles), i), ACC))
+        at = f.add(f.mul(f.add(f.mul(r, group), j), tiles), i)
+        a = f.ptr(ak, f.mul(at, ACC))
         init = f.op(f"arith.select {first}, {zero}, {a} : {PTR}")
         _call(
             f,
             gemm,
-            (f.ptr(xr, f.mul(i, ROWS * 4)),),
+            (f.ptr(xk, f.mul(i, ROWS * 4)),),
             xs,
-            (ws,),
+            (f.ptr(wk, f.mul(j, ws)),),
             (init,),
             (a,),
             cb,
             (last, "i1"),
             1 / W_SCALE,
-            (bias,),
+            (f.ptr(bias, f.mul(j, 256)),),
         )
-        f.end()
-        f.end()
-        f.end()
-        r, _, _ = f.loop(0, count)
-        i, _, _ = f.loop(0, tiles)
-        x0 = f.mul(i, ROWS)
-        o = f.add(f.mul(f.add(f.mul(f.add(r0, r), w), x0), n), f.mul(p, COLS))
+        f.when(last)
+        x0, n0 = f.mul(i, ROWS), f.mul(f.add(p0, j), COLS)
+        o = f.add(f.mul(f.add(f.mul(row, w), x0), n), n0)
         _call(
             f,
             store,
-            (f.ptr(acc, f.mul(f.add(f.mul(r, tiles), i), ACC)),),
+            (a,),
             (f.ptr(out, o),),
             n,
             f.sub(w, x0),
-            f.min(f.sub(n, f.mul(p, COLS)), COLS),
+            f.min(f.sub(n, n0), COLS),
         )
+        f.end()
+        f.end()
+        f.end()
+        f.end()
         f.end()
         f.end()
         f.free(ab)

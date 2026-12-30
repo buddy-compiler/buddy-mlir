@@ -91,9 +91,9 @@ disk, December 2026):
 | Text encoder | 3.1 s | not measured |
 | Picture encoder (`--image`) | 0.9 s | not measured |
 | DiT, 8 steps of 28 blocks | 34 s | 241 s |
-| VAE decoder | 10 s | 101 s |
+| VAE decoder | 5.5 s | 101 s |
 | H.264 (X100 cores) | 2 s | not measured |
-| Total: text / text and image | 50 / 51 s | not measured |
+| Total: text / text and image | 46 / 47 s | not measured |
 
 From a disk the first run also reads the 14.6 GB of weights.
 
@@ -125,8 +125,8 @@ sensitive to that: the final latents differ by 0.39 and the frames by 0.15.
 Such a video shows the same scene and motion, but not the same pixels.
 
 The matrix kernels use the TCM of the A100 cores when they get it. Without it
-(another process holds it, or fewer than 8 threads) the results are the same
-and a DiT block takes 3 to 4 times as long.
+(another process holds it, or fewer than 8 threads) the results are the same,
+a DiT block takes 3 to 4 times as long, and the VAE decoder twice as long.
 
 ## Building
 

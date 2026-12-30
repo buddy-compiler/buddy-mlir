@@ -29,6 +29,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -40,6 +41,7 @@
 #include <random>
 #include <string>
 #include <sys/mman.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 #ifdef LTX_IME
@@ -242,6 +244,10 @@ void _mlir_ciface_t_conv3d_3x4x7x128x48(MemRef<4> *, MemRef<3> *, MemRef<1> *,
                                         MemRef<4> *);
 void _mlir_ciface_t_conv3d_2x3x5x128x256(MemRef<4> *, MemRef<3> *, MemRef<1> *,
                                          MemRef<4> *);
+#ifdef LTX_IME
+void _mlir_ciface_t_conv3d_2x5x17x128x96(MemRef<4> *, MemRef<3> *, MemRef<1> *,
+                                         MemRef<4> *);
+#endif
 void ATTN(MemRef<2> *, MemRef<2> *, MemRef<2> *, MemRef<2> *);
 void ATTN_PAIR(MemRef<2> *, MemRef<2> *, MemRef<2> *, MemRef<3> *, MemRef<2> *);
 void ATTN_BIAS(MemRef<2> *, MemRef<2> *, MemRef<2> *, MemRef<1> *, MemRef<2> *);
@@ -287,22 +293,30 @@ static void testConv(const char *name, ConvFn fn, int fr, int h, int w, int c,
   auto out = ref<4>(y, {fr, h, w, n});
   fn(&rx, &rw, &rb, &out);
   std::vector<double> want((size_t)fr * h * w * n);
+  auto row = [&](int t, int y) {
+    for (int xi = 0; xi < w; ++xi) {
+      double *s = &want[(((size_t)t * h + y) * w + xi) * n];
+      std::copy_n(b.begin(), n, s);
+      for (int a = 0; a < 27; ++a) {
+        int tt = std::min(std::max(t + a / 9 - 1, 0), fr - 1);
+        int yy = y + a / 3 % 3 - 1, xx = xi + a % 3 - 1;
+        if (yy < 0 || yy >= h || xx < 0 || xx >= w)
+          continue;
+        const float *px = &x[(((size_t)tt * h + yy) * w + xx) * c];
+        for (int i = 0; i < c; ++i) {
+          const float *pw = &wt[(size_t)(a * c + i) * n];
+          for (int o = 0; o < n; ++o)
+            s[o] += (double)px[i] * pw[o];
+        }
+      }
+    }
+  };
+  std::vector<std::thread> threads; // slow under qemu
   for (int t = 0; t < fr; ++t)
     for (int y = 0; y < h; ++y)
-      for (int xi = 0; xi < w; ++xi)
-        for (int o = 0; o < n; ++o) {
-          double s = b[o];
-          for (int a = 0; a < 27; ++a) {
-            int tt = std::min(std::max(t + a / 9 - 1, 0), fr - 1);
-            int yy = y + a / 3 % 3 - 1, xx = xi + a % 3 - 1;
-            if (yy < 0 || yy >= h || xx < 0 || xx >= w)
-              continue;
-            const float *px = &x[(((size_t)tt * h + yy) * w + xx) * c];
-            for (int i = 0; i < c; ++i)
-              s += (double)px[i] * wt[(size_t)(a * c + i) * n + o];
-          }
-          want[(((size_t)t * h + y) * w + xi) * n + o] = s;
-        }
+      threads.emplace_back(row, t, y);
+  for (auto &t : threads)
+    t.join();
   check(name, y.data(), want, TOLERANCE_CONV);
 }
 
@@ -364,6 +378,8 @@ int main(int argc, char **argv) {
   testConv("conv3d_48", _mlir_ciface_t_conv3d_3x4x7x128x48, 3, 4, 7, 128, 48);
   testConv("conv3d", _mlir_ciface_t_conv3d_2x3x5x128x256, 2, 3, 5, 128, 256);
 #ifdef LTX_IME
+  testConv("conv3d_blk", _mlir_ciface_t_conv3d_2x5x17x128x96, 2, 5, 17, 128,
+           96);
   testAttention("attn", 23, 144, 256, 4, false);
   testAttention("attn_bias", 7, 128, 256, 4, true);
   testAttention("attn_pair", 16, 48, 256, 4, false, true);

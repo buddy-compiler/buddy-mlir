@@ -60,7 +60,9 @@ LMUL 8: fewer, larger loads are better.
   1.97 ns per `vfwmadot` on one core, 4.3 ns on 4 or 8 cores (the cluster
   load path): convolutions on the IME are bound by their operand loads,
   not by the matrix unit (`models/yolov8`, ~55 ns per K step of 768 bytes
-  and 8 `vfwmadot` with 8 cores).
+  and 8 `vfwmadot` with 8 cores). With the weights, the input row and the
+  accumulators in the TCM and the loads one step ahead, such a K step takes
+  ~15 ns (`conv3d` of `models/ltx_video`, 8 cores).
 
 ## Memory access patterns and others (October 2026, one A100 core)
 
