@@ -35,6 +35,11 @@ if [[ "${BUDDY_GRAPH_KIND:-}" == "subgraph" ]]; then
   # The import declares the layouts of the arguments that are not contiguous.
   BUFFERIZE+=" function-boundary-type-conversion=identity-layout-map"
 fi
+# Each buffer is freed after its last use, not at the end of the function: the
+# VAE decoder would hold all its activations at once.
+DEALLOCATE=(-ownership-based-buffer-deallocation -canonicalize
+  -buffer-deallocation-simplification -bufferization-lower-deallocations
+  -cse -canonicalize -optimize-allocation-liveness)
 COPIES="builtin.module(func.func(convert-strided-memref-copy-to-linalg))"
 "$LLVM_BIN/mlir-opt" "$IN" -pass-pipeline "$TOSA" \
   | "$BUDDY_OPT" \
@@ -45,7 +50,7 @@ COPIES="builtin.module(func.func(convert-strided-memref-copy-to-linalg))"
       -empty-tensor-to-alloc-tensor \
       "-one-shot-bufferize=$BUFFERIZE" \
       -canonicalize -cse -canonicalize \
-  | "${PYTHON:-python3}" "$HERE/release_buffers.py" \
+  | "$BUDDY_OPT" "${DEALLOCATE[@]}" \
   | "$BUDDY_OPT" -pass-pipeline "$COPIES" \
   | "$BUDDY_OPT" \
       -lower-linalg-to-vir "${VIR_PASSES[@]}" \

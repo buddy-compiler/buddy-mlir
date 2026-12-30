@@ -230,18 +230,18 @@ extern "C" {
 #define ATTN_BIAS _mlir_ciface_t_attn_bias_7x128x128x2
 #define ATTN_PAIR _mlir_ciface_t_attn_pair_7x132x128x2
 #endif
-void LINEAR_1(MemRef<2> *, MemRef<2> *, MemRef<3> *, MemRef<1> *);
-void LINEAR_2(MemRef<2> *, MemRef<2> *, MemRef<3> *, MemRef<1> *);
-void _mlir_ciface_t_conv3d_3x4x7x128x48(MemRef<4> *, MemRef<4> *, MemRef<3> *,
-                                        MemRef<1> *);
-void _mlir_ciface_t_conv3d_2x3x5x128x256(MemRef<4> *, MemRef<4> *, MemRef<3> *,
-                                         MemRef<1> *);
+void LINEAR_1(MemRef<2> *, MemRef<3> *, MemRef<1> *, MemRef<2> *);
+void LINEAR_2(MemRef<2> *, MemRef<3> *, MemRef<1> *, MemRef<2> *);
+void _mlir_ciface_t_conv3d_3x4x7x128x48(MemRef<4> *, MemRef<3> *, MemRef<1> *,
+                                        MemRef<4> *);
+void _mlir_ciface_t_conv3d_2x3x5x128x256(MemRef<4> *, MemRef<3> *, MemRef<1> *,
+                                         MemRef<4> *);
 void ATTN(MemRef<2> *, MemRef<2> *, MemRef<2> *, MemRef<2> *);
-void ATTN_PAIR(MemRef<2> *, MemRef<2> *, MemRef<2> *, MemRef<2> *, MemRef<3> *);
-void ATTN_BIAS(MemRef<2> *, MemRef<2> *, MemRef<2> *, MemRef<2> *, MemRef<1> *);
+void ATTN_PAIR(MemRef<2> *, MemRef<2> *, MemRef<2> *, MemRef<3> *, MemRef<2> *);
+void ATTN_BIAS(MemRef<2> *, MemRef<2> *, MemRef<2> *, MemRef<1> *, MemRef<2> *);
 }
 
-using LinearFn = void (*)(MemRef<2> *, MemRef<2> *, MemRef<3> *, MemRef<1> *);
+using LinearFn = void (*)(MemRef<2> *, MemRef<3> *, MemRef<1> *, MemRef<2> *);
 static void testLinear(const char *name, LinearFn fn, int m, int k, int n) {
   auto x = random((size_t)m * k), w = random((size_t)k * n, 0.1f),
        b = random(n);
@@ -251,8 +251,9 @@ static void testLinear(const char *name, LinearFn fn, int m, int k, int n) {
   auto rx = ref<2>(x, {m, k});
   auto rw = ref<3>(p, {(n + PANEL - 1) / PANEL, k / 2 * PANEL / 128, 128});
   auto rb = ref<1>(b, {n});
-  MemRef<2> out;
-  fn(&out, &rx, &rw, &rb);
+  Floats y((size_t)m * n, NAN);
+  auto out = ref<2>(y, {m, n});
+  fn(&rx, &rw, &rb, &out);
   std::vector<double> want((size_t)m * n);
   for (int i = 0; i < m; ++i)
     for (int j = 0; j < n; ++j) {
@@ -261,11 +262,10 @@ static void testLinear(const char *name, LinearFn fn, int m, int k, int n) {
         s += (double)x[(size_t)i * k + l] * w[(size_t)l * n + j];
       want[(size_t)i * n + j] = s;
     }
-  check(name, out.data, want, TOLERANCE);
-  guardedFree(out.base);
+  check(name, y.data(), want, TOLERANCE);
 }
 
-using ConvFn = void (*)(MemRef<4> *, MemRef<4> *, MemRef<3> *, MemRef<1> *);
+using ConvFn = void (*)(MemRef<4> *, MemRef<3> *, MemRef<1> *, MemRef<4> *);
 static void testConv(const char *name, ConvFn fn, int fr, int h, int w, int c,
                      int n) {
   int np = (n + PANEL - 1) / PANEL * PANEL, k = 27 * c;
@@ -277,8 +277,9 @@ static void testConv(const char *name, ConvFn fn, int fr, int h, int w, int c,
   auto rx = ref<4>(x, {fr, h, w, c});
   auto rw = ref<3>(p, {np / PANEL, k / 2 * PANEL / 128, 128});
   auto rb = ref<1>(b, {np});
-  MemRef<4> out;
-  fn(&out, &rx, &rw, &rb);
+  Floats y((size_t)fr * h * w * n, NAN);
+  auto out = ref<4>(y, {fr, h, w, n});
+  fn(&rx, &rw, &rb, &out);
   std::vector<double> want((size_t)fr * h * w * n);
   for (int t = 0; t < fr; ++t)
     for (int y = 0; y < h; ++y)
@@ -296,8 +297,7 @@ static void testConv(const char *name, ConvFn fn, int fr, int h, int w, int c,
           }
           want[(((size_t)t * h + y) * w + xi) * n + o] = s;
         }
-  check(name, out.data, want, TOLERANCE_CONV);
-  guardedFree(out.base);
+  check(name, y.data(), want, TOLERANCE_CONV);
 }
 
 static void testAttention(const char *name, int m, int s, int d, int heads,
@@ -310,14 +310,15 @@ static void testAttention(const char *name, int m, int s, int d, int heads,
       bias[i] = -10000;
   auto rq = ref<2>(q, {m, d}), rk = ref<2>(k, {s, d}), rv = ref<2>(v, {s, d});
   auto rb = ref<1>(bias, {s});
-  MemRef<2> out;
+  Floats y((size_t)m * d, NAN);
+  auto out = ref<2>(y, {m, d});
   auto rp = ref<3>(pairBias, {heads, m, s});
   if (pairs)
-    ATTN_PAIR(&out, &rq, &rk, &rv, &rp);
+    ATTN_PAIR(&rq, &rk, &rv, &rp, &out);
   else if (masked)
-    ATTN_BIAS(&out, &rq, &rk, &rv, &rb);
+    ATTN_BIAS(&rq, &rk, &rv, &rb, &out);
   else
-    ATTN(&out, &rq, &rk, &rv);
+    ATTN(&rq, &rk, &rv, &out);
   int hd = d / heads;
   std::vector<double> want((size_t)m * d, 0);
   for (int h = 0; h < heads; ++h)
@@ -339,8 +340,7 @@ static void testAttention(const char *name, int m, int s, int d, int heads,
         for (int l = h * hd; l < (h + 1) * hd; ++l)
           want[(size_t)i * d + l] += p[j] / sum * v[(size_t)j * d + l];
     }
-  check(name, out.data, want, 3e-6);
-  guardedFree(out.base);
+  check(name, y.data(), want, 3e-6);
 }
 
 int main(int argc, char **argv) {

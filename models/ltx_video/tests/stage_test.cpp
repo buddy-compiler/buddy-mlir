@@ -43,15 +43,21 @@ static std::vector<int64_t> descriptor(void *data,
   return d;
 }
 
-static std::vector<float> readFile(const std::string &path) {
+// The numbers of a file: `count` of them, or as many as there are (0).
+static std::vector<float> readFile(const std::string &path, size_t count = 0) {
   std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in) {
     fprintf(stderr, "cannot read %s\n", path.c_str());
     exit(1);
   }
-  std::vector<float> v((size_t)in.tellg() / 4);
+  size_t bytes = in.tellg();
+  std::vector<float> v(bytes / 4);
   in.seekg(0);
-  in.read(reinterpret_cast<char *>(v.data()), v.size() * 4);
+  in.read(reinterpret_cast<char *>(v.data()), bytes / 4 * 4);
+  if (!in || !bytes || bytes % 4 || (count && bytes != count * 4)) {
+    fprintf(stderr, "%s: wrong size or unreadable\n", path.c_str());
+    exit(1);
+  }
   return v;
 }
 
@@ -74,12 +80,19 @@ int main(int argc, char **argv) {
       dims.push_back(d);
     (kind == "in" ? in : out).push_back(dims);
   }
+  if (in.empty() || in.size() > 6 || out.empty()) {
+    fprintf(stderr, "%s/shapes.txt: missing or wrong\n", dir.c_str());
+    return 1;
+  }
   auto params = readFile(dir + "/params.bin");
   auto p = descriptor(params.data(), {(int64_t)params.size()});
   std::vector<std::vector<float>> data;
   std::vector<std::vector<int64_t>> desc;
   for (size_t i = 0; i < in.size(); ++i) {
-    data.push_back(readFile(dir + "/in" + std::to_string(i) + ".bin"));
+    size_t count = 1;
+    for (int64_t d : in[i])
+      count *= d;
+    data.push_back(readFile(dir + "/in" + std::to_string(i) + ".bin", count));
     desc.push_back(descriptor(data.back().data(), in[i]));
   }
   void *a[6] = {};
@@ -110,6 +123,11 @@ int main(int argc, char **argv) {
         std::ofstream f(dir + "/out" + std::to_string(i) + ".bin",
                         std::ios::binary);
         f.write((const char *)((const float *)d[1] + d[2]), n * 4);
+        f.close();
+        if (!f) {
+          fprintf(stderr, "cannot write output %zu\n", i);
+          return 1;
+        }
       }
       free((void *)d[0]);
     }
