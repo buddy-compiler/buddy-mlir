@@ -155,6 +155,8 @@ void registerSiLUFusionPass();
 void registerVectorExpApproximationPass();
 void registerFuseAttentionSoftmaxPass();
 void registerLowerVectorSoftmaxErfPass();
+void registerElideWorkshareBarrierPass();
+void registerBalanceParallelLoopsPass();
 void registerPrefillElementwiseFusionPass();
 void registerSimplifyTosaMatmulScalarPass();
 void registerElideMaskedTileCopiesPass();
@@ -275,6 +277,8 @@ int main(int argc, char **argv) {
   mlir::buddy::registerVectorExpApproximationPass();
   mlir::buddy::registerFuseAttentionSoftmaxPass();
   mlir::buddy::registerLowerVectorSoftmaxErfPass();
+  mlir::buddy::registerElideWorkshareBarrierPass();
+  mlir::buddy::registerBalanceParallelLoopsPass();
   mlir::buddy::registerPrefillElementwiseFusionPass();
   // Register gpu passes
   mlir::buddy::registerConvertMemcpyToGPUPass();

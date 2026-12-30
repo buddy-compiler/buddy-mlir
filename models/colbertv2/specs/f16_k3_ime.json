@@ -1,0 +1,31 @@
+{
+  "model_family": "colbertv2",
+  "model_id": "colbertv2_f16_ime",
+  "hf_model_path": "colbert-ir/colbertv2.0",
+  "variant": "f16",
+  "params_size": 108989952,
+  "query_maxlen": 32,
+  "doc_maxlen": 180,
+  "dim": 128,
+  "num_hidden_layers": 12,
+  "num_attention_heads": 12,
+  "hidden_size": 768,
+  "vocab_size": 30522,
+  "num_threads": 8,
+  "ime": true,
+  "prepack_ime_weights": true,
+  "ime_prefill_fold_zero_init": true,
+  "ime_prefill_pair_rows": true,
+  "prefill_elide_omp_barrier": true,
+  "prefill_balance_parallel_loops": true,
+  "prefill_max_serial_trip_count": 1024,
+  "prefill_vectorize_exp_erf": true,
+  "prefill_vectorize_div_rsqrt": true,
+  "prefill_rvv_vlen_bits": 1024,
+  "ime_prefill_packing": [
+    {"weight_shape": [768, 768], "packed_shape": [24, 96, 4, 8, 8]},
+    {"weight_shape": [768, 3072], "packed_shape": [96, 96, 4, 8, 8]},
+    {"weight_shape": [3072, 768], "packed_shape": [24, 384, 4, 8, 8]},
+    {"weight_shape": [768, 128], "packed_shape": [4, 96, 4, 8, 8]}
+  ]
+}

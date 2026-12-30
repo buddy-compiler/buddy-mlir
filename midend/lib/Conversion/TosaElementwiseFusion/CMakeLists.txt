@@ -5,6 +5,8 @@ add_mlir_library(TosaElementwiseFusion
 
   LINK_LIBS PUBLIC
   BuddyUtils
+  MLIRAffineAnalysis
+  MLIRAffineTransforms
   MLIRTosaDialect
   MLIRLinalgDialect
   MLIRArithDialect

@@ -259,6 +259,13 @@ def build_stages(
     native_vlen = prefill.get("vlen_bits", 0) if is_prefill else 0
     prefill_width = prefill.get("vector_size", 0) if is_prefill else 0
     optimize_silu = bool(prefill.get("optimize_silu", False)) and is_prefill
+    vector_math = pipeline_type == "subgraph" and prefill.get(
+        "vectorize_exp_erf", False
+    )
+    if vector_math and (variant != "f16" or not native_vlen or optimize_silu):
+        raise ValueError(
+            "Prefill exp/erf vectorization requires FP16, native VLEN and no SiLU pipeline"
+        )
     prefill_shapes = prefill.get("ime_shapes", []) if is_prefill else []
     ime_shapes = (ime or {}).get("decode_shapes", [])
     use_ime = bool(ime_shapes) and pipeline_type == "subgraph_decode"
@@ -299,6 +306,15 @@ def build_stages(
                 ]
                 llc_base_args.append(f"{prefix}{native_vlen}")
             exact_rvv_vlen(llc_base_args)  # Also validate the +zvl minimum.
+    packed_count = prefill.get("prepacked_gemm_count", 0) if is_prefill else 0
+    if (
+        type(packed_count) is not int
+        or packed_count < 0
+        or (packed_count and not prefill_shapes)
+    ):
+        raise ValueError(
+            "Prepacked GEMM requires a nonnegative count and IME shapes"
+        )
     if prefill_shapes and native_vlen != 1024:
         raise ValueError("A100 IME Prefill requires VLEN=1024")
     blis_option = "-matmul-vectorization-blis"
@@ -422,6 +438,9 @@ def build_stages(
     ]
     if pipeline_type in ("subgraph", "subgraph_decode"):
         opts.append("-convert-elementwise-to-linalg")
+        if vector_math:
+            # Tensor math.erf becomes a fusible linalg.generic here.
+            opts.append("-fuse-prefill-elementwise")
 
     opts.extend(
         [
@@ -448,12 +467,19 @@ def build_stages(
                 "A100 Prefill packing requires matching 32-column panels"
             )
         panel_width = next(iter(panel_widths.values()))
+        packed_option = (
+            f" prepacked-gemm-count={packed_count}" if packed_count else ""
+        )
+        if prefill.get("fold_gemm_zero_init", False):
+            packed_option += " fold-gemm-zero-init=true"
+        if prefill.get("pair_gemm_rows", False):
+            packed_option += " pair-gemm-rows=true"
         opts.extend(
             [
                 "-staticize-memref-layout",
                 "-lower-linalg-to-ime="
                 f"target=k3 matmul-shapes={','.join(prefill_shapes)} "
-                f"a100-fp16=true a100-gemm=true gemm-panel-width={panel_width}",
+                f"a100-fp16=true a100-gemm=true gemm-panel-width={panel_width}{packed_option}",
                 "-lower-ime=target=k3",
                 "-expand-strided-metadata",
             ]
@@ -539,13 +565,33 @@ def build_stages(
             ]
         )
     elif pipeline_type == "subgraph":
+        parallel = ["-affine-parallelize"]
+        balance = prefill.get("balance_parallel_loops", False)
+        if vector_math or balance:
+            # Keep inner loops available for vectorization. Promote unit
+            # batch dimensions before deciding how to distribute rows.
+            parallel = [
+                "-affine-loop-normalize=promote-single-iter",
+                "-affine-parallelize=max-nested=1",
+            ]
+        if balance:
+            limit = prefill.get("max_serial_trip_count", 0)
+            parallel.append(
+                f"-balance-parallel-loops=num-threads={num_threads} "
+                f"max-serial-trip-count={limit}"
+            )
+        if vector_math:
+            math_pass = f"-approximate-vector-exp=erf=true vector-width={native_vlen // 32}"
+            if prefill.get("vectorize_div_rsqrt", False):
+                math_pass += " vectorize-div-rsqrt=true"
+            parallel.append(math_pass)
         opts.extend(
             [
                 blis_option,
                 "-batchmatmul-optimize",
                 "-batchmatmul-transpose-b-vectorization",
                 "-convert-linalg-to-affine-loops",
-                "-affine-parallelize",
+                *parallel,
                 "-convert-vector-to-scf",
                 "-lower-affine",
                 # -affine-parallelize makes every parallel loop of a nest an
@@ -558,6 +604,8 @@ def build_stages(
                 "-cse",
             ]
         )
+        if prefill.get("elide_omp_barrier", False):
+            opts.append("-elide-omp-workshare-barrier")
     else:  # standard
         opts.extend(
             [

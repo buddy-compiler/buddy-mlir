@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+# ===- import_colbertv2.py - ColBERTv2 AOT importer -----------------------------===//
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# ===----------------------------------------------------------------------===//
+
+import argparse
+import json
+import math
+import os
+import string
+import sys
+import tempfile
+import unicodedata
+from pathlib import Path
+
+import buddy_mlir.ir as ir
+import torch
+import torch.nn.functional as F
+from buddy.compiler.frontend import DynamoCompiler
+from buddy.compiler.graph import GraphDriver
+from buddy.compiler.graph.transform import (
+    mark_packed_ime_arguments,
+    pack_prefill_matmul_weights,
+    simply_fuse,
+)
+from buddy.compiler.ops import tosa
+from safetensors.torch import load_file
+from tokenizers import Tokenizer
+from torch import nn
+from torch._inductor.decomposition import decompositions
+from transformers import BertConfig, BertModel
+
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[3] / "tools/buddy-codegen")
+)
+from gen_config import derive_encoder_config  # noqa: E402
+
+
+def export_tokenizer(source, dest):
+    """Resolve BERT normalization at build time for the dependency-free runner."""
+    tokenizer = Tokenizer.from_file(str(source))
+    config = json.loads(tokenizer.to_str())
+    model = config["model"]
+    if (
+        model["type"] != "WordPiece"
+        or model["continuing_subword_prefix"] != "##"
+        or config["normalizer"]["type"] != "BertNormalizer"
+        or config["pre_tokenizer"]["type"] != "BertPreTokenizer"
+    ):
+        raise ValueError("Expected a BERT WordPiece tokenizer")
+    normalize = tokenizer.normalizer.normalize_str
+    # BertNormalizer handles accents, case, controls and spacing around CJK.
+    # Add the BertPreTokenizer's whitespace and punctuation boundaries.
+    table = {}
+    for i in range(0x110000):
+        if 0xD800 <= i <= 0xDFFF:
+            continue
+        c = chr(i)
+        out = ""
+        for ch in normalize(c):
+            if ch.isspace():
+                out += " "
+            elif ch in string.punctuation or unicodedata.category(
+                ch
+            ).startswith("P"):
+                out += f" {ch} "
+            else:
+                out += ch
+        if out != c:
+            table[c] = out
+    dest.write_text(
+        json.dumps(
+            {
+                "vocab": model["vocab"],
+                "normalization": table,
+                "limit": model["max_input_chars_per_word"],
+                "special": [
+                    t["content"] for t in config["added_tokens"] if t["special"]
+                ],
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+def load_encoder(root, spec):
+    config = BertConfig.from_pretrained(root)
+    metadata = json.loads((root / "artifact.metadata").read_text())
+    if (
+        config.architectures != ["HF_ColBERT"]
+        or config.hidden_size != spec["hidden_size"]
+        or config.num_hidden_layers != spec["num_hidden_layers"]
+        or config.num_attention_heads != spec["num_attention_heads"]
+        or config.vocab_size != spec["vocab_size"]
+        or metadata["dim"] != spec["dim"]
+        or metadata["query_maxlen"] != spec["query_maxlen"]
+        or metadata["doc_maxlen"] != spec["doc_maxlen"]
+        or not metadata["mask_punctuation"]
+        or metadata["attend_to_mask_tokens"]
+        or metadata["similarity"] != "cosine"
+    ):
+        raise ValueError(
+            "Incompatible ColBERTv2 checkpoint or retrieval settings"
+        )
+    bert = BertModel(config, add_pooling_layer=False)
+    head = nn.Linear(config.hidden_size, spec["dim"], bias=False)
+    state = load_file(root / "model.safetensors")
+    head.load_state_dict({"weight": state.pop("linear.weight")})
+    # BertModel creates position IDs itself. ColBERT never consumes the pooler.
+    for key in (
+        "bert.embeddings.position_ids",
+        "bert.pooler.dense.weight",
+        "bert.pooler.dense.bias",
+    ):
+        state.pop(key, None)
+    bert.load_state_dict({k.removeprefix("bert."): v for k, v in state.items()})
+    return (
+        Encoder(bert, head)
+        .eval()
+        .to({"f32": torch.float32, "f16": torch.float16}[spec["variant"]])
+    )
+
+
+def write_weights(path, params):
+    # The build tracks the checkpoint and spec. Publish only a complete blob.
+    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+        tmp = Path(staging) / path.name
+        with tmp.open("wb") as f:
+            for p in params:
+                p.detach().numpy().tofile(f)
+        tmp.replace(path)
+
+
+class Projection(nn.Module):
+    """Store each linear transform as a contiguous [K,N] matrix."""
+
+    def __init__(self, layer):
+        super().__init__()
+        self.weight = nn.Parameter(
+            layer.weight.detach().t().contiguous(), requires_grad=False
+        )
+        self.bias = layer.bias
+
+    def forward(self, x):
+        y = torch.matmul(x.reshape(-1, x.shape[-1]), self.weight)
+        if self.bias is not None:
+            y = y + self.bias
+        return y.reshape(*x.shape[:-1], self.weight.shape[1])
+
+
+class Encoder(nn.Module):
+    def __init__(self, bert, projection):
+        super().__init__()
+        self.row_alignment = 1
+        self.embeddings = bert.embeddings
+        self.layers = bert.encoder.layer
+        self.heads = bert.config.num_attention_heads
+        self.width = bert.config.hidden_size // self.heads
+        self.project = projection
+        for module in list(self.modules()):
+            for name, child in list(module.named_children()):
+                if isinstance(child, nn.Linear):
+                    setattr(module, name, Projection(child))
+
+    @staticmethod
+    def norm(x, layer):
+        return F.layer_norm(
+            x.float(),
+            layer.normalized_shape,
+            layer.weight.float(),
+            layer.bias.float(),
+            layer.eps,
+        ).to(x.dtype)
+
+    def forward(self, ids, bias, valid):
+        # IME consumes full eight-row tiles. Mask internal rows as keys
+        # in every layer and discard them before token normalization.
+        length = ids.shape[1]
+        if self.row_alignment > 1 and length % self.row_alignment:
+            extra = -length % self.row_alignment
+            ids = torch.cat((ids, ids[:, :extra]), dim=1)
+            bias = torch.cat((bias, bias[:, :, :, :extra] - 10000.0), dim=3)
+        e = self.embeddings
+        x = e.word_embeddings(ids)
+        x = x + e.token_type_embeddings.weight[:1]
+        x = self.norm(
+            x + e.position_embeddings.weight[: ids.shape[1]], e.LayerNorm
+        )
+
+        def split(t):
+            return t.reshape(1, ids.shape[1], self.heads, self.width).transpose(
+                1, 2
+            )
+
+        for layer in self.layers:
+            attn = layer.attention
+            q = split(attn.self.query(x))
+            k = split(attn.self.key(x))
+            v = split(attn.self.value(x))
+            logits = (q * (1 / math.sqrt(self.width))) @ k.transpose(-2, -1)
+            probs = torch.softmax(logits.float() + bias, dim=-1).to(v.dtype)
+            context = (probs @ v).transpose(1, 2).reshape(1, ids.shape[1], -1)
+            x = self.norm(attn.output.dense(context) + x, attn.output.LayerNorm)
+            h = F.gelu(layer.intermediate.dense(x))
+            x = self.norm(layer.output.dense(h) + x, layer.output.LayerNorm)
+        z = self.project(x)[:, :length, :].float()
+        return (
+            z * torch.rsqrt((z * z).sum(dim=-1, keepdim=True) + 1e-24) * valid
+        )
+
+
+class MaxSim(nn.Module):
+    def forward(self, q, d, penalty):
+        similarity = q @ d.transpose(-2, -1)
+        return (similarity + penalty).amax(dim=2).sum(dim=1)
+
+
+def trace(name, module, args):
+    torch._dynamo.reset()
+    compiler = DynamoCompiler(
+        func_name=name,
+        primary_registry=tosa.ops_registry,
+        aot_autograd_decomposition=decompositions,
+    )
+    graphs = compiler.importer(module, *args)
+    if len(graphs) != 1:
+        raise ValueError(f"{name}: expected one graph, got {len(graphs)}")
+    graph = graphs[0]
+    return graph, compiler.imported_params[graph]
+
+
+def prepare_weights(model, spec, query_graph, params, doc_graph, doc_params):
+    """Check the common ABI while both parameter lists still use logical weights."""
+    dtype = next(model.parameters()).dtype
+    size = sum(p.numel() for p in params)
+    if size != spec["params_size"]:
+        raise ValueError("Unexpected parameter count")
+
+    def layout(weights):
+        if any(not p.is_contiguous() or p.dtype != dtype for p in weights):
+            raise ValueError("Unexpected parameter layout or type")
+        return [(p.data_ptr(), p.shape) for p in weights]
+
+    signature = layout(params)
+    if layout(doc_params) != signature:
+        raise ValueError("Query and document weight order differs")
+
+    projections = (
+        {
+            layer.weight.data_ptr()
+            for layer in model.modules()
+            if isinstance(layer, Projection)
+        }
+        if spec.get("prepack_ime_weights")
+        else set()
+    )
+    # Both encoders consume every projection once from the same weight blob.
+    config = derive_encoder_config(
+        spec, {"prepacked_gemm_count": 2 * len(projections)}
+    )
+    config["params_size"] = size
+    if not projections:
+        return config, []
+
+    widths = config["compilation"]["prefill"]["ime_widths"]
+    indices = pack_prefill_matmul_weights(
+        query_graph, widths, shared_graphs=(doc_graph,)
+    )
+    if {signature[i][0] for i in indices} != projections:
+        raise ValueError("Every projection must use an IME panel")
+    return config, indices
+
+
+def lower(name, graph, packed):
+    # GraphDriver can reorder arguments, so match packed inputs by name.
+    names = {graph.params[i].name for i in packed}
+    graph.fuse_ops([simply_fuse])
+    kernel = name + "_kernel"
+    graph.op_groups[kernel] = graph.op_groups.pop("subgraph0")
+    graph.group_map_device[kernel] = graph.group_map_device.pop("subgraph0")
+    driver = GraphDriver(graph)
+    (subgraph,) = driver.subgraphs
+    subgraph.lower_to_top_level_ir()
+    mark_packed_ime_arguments(subgraph, names)
+    print(f"Imported {name}", flush=True)
+    return driver.construct_main_graph(True), subgraph._imported_module
+
+
+def write_module(path, parts):
+    """Combine complete functions from the separate importer contexts."""
+    with ir.Context() as ctx:
+        combined = ir.Module.parse(str(parts[0]), context=ctx)
+        for part in parts[1:]:
+            source = ir.Module.parse(str(part), context=ctx)
+            for op in list(source.body.operations):
+                combined.body.append(op.operation.detach_from_parent())
+        combined.operation.verify()
+        path.write_text(str(combined))
+
+
+@torch.no_grad()
+def export(spec, root, dest):
+    dest.mkdir(parents=True, exist_ok=True)
+    model = load_encoder(root, spec)
+    if spec.get("ime"):
+        model.row_alignment = 8
+    q, d, dim = spec["query_maxlen"], spec["doc_maxlen"], spec["dim"]
+
+    def examples(n):
+        return (
+            torch.zeros(1, n, dtype=torch.long),
+            torch.zeros(1, 1, 1, n),
+            torch.ones(1, n, 1),
+        )
+
+    query, weights = trace("query", model, examples(q))
+    document, doc_weights = trace("document", model, examples(d))
+    config, packed = prepare_weights(
+        model, spec, query, weights, document, doc_weights
+    )
+    maxsim, params = trace(
+        "maxsim",
+        MaxSim(),
+        (torch.zeros(1, q, dim), torch.zeros(1, d, dim), torch.zeros(1, 1, d)),
+    )
+    if params:
+        raise ValueError("MaxSim must not require weights")
+
+    stages = [
+        ("query", query, packed),
+        ("document", document, packed),
+        ("maxsim", maxsim, []),
+    ]
+    forwards, kernels = zip(*(lower(*stage) for stage in stages))
+    write_module(dest / "forward.mlir", forwards)
+    write_module(dest / "subgraph0.mlir", kernels)
+    write_weights(dest / "arg0.data", weights)
+    (dest / "import.json").write_text(json.dumps(config))
+    export_tokenizer(root / "tokenizer.json", dest / "colbert_tokenizer.json")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--spec", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    args = parser.parse_args()
+    export(
+        json.loads(args.spec.read_text()),
+        Path(os.environ["BUDDY_LOCAL_MODEL_PATH"]),
+        args.output_dir,
+    )

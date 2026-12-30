@@ -26,6 +26,10 @@ if(BUDDY_BUILD_QWEN4_MOE_MODEL)
   add_subdirectory(qwen4_moe)
 endif()
 
+if(BUDDY_BUILD_COLBERTV2_MODEL)
+  add_subdirectory(colbertv2)
+endif()
+
 if(BUDDY_BUILD_BGE_M3_MODEL)
   add_subdirectory(bge_m3)
 endif()

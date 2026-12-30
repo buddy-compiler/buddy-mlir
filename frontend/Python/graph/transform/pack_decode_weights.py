@@ -14,7 +14,7 @@
 #
 # ===---------------------------------------------------------------------------
 #
-# Repack matmul weights into N-panel layout for the decode (m == 1, GEMV) phase.
+# Pack matrix weights for IME prefill (GEMM) and decode (GEMV).
 # See docs/DecodeWeightPacking.md.
 #
 # ===---------------------------------------------------------------------------
@@ -27,6 +27,118 @@ from ..operation import AddMMOp, MatmulOp, PlaceholderOp
 # AddMMOp, everything else as MatmulOp -- and missing one is not a missed
 # optimisation but a wrong model; see the all-or-nothing check at the end.
 _WEIGHT_OPERAND = {MatmulOp: 1, AddMMOp: 2}
+
+
+def _pack_ime_panel(weight, width):
+    """Store [N/width, K/8, width/8, N8, K8] with the original logical shape."""
+    k, n = weight.shape
+    return (
+        weight.detach()
+        .reshape(k // 8, 8, n // width, width // 8, 8)
+        .permute(2, 0, 3, 4, 1)
+        .contiguous()
+        .reshape(k, n)
+    )
+
+
+def _prefill_panels(graph: Graph, ime_widths: dict) -> dict[int, int]:
+    """Validate every consumer before rewriting any parameter binding."""
+    import torch
+
+    from ..type import TensorDType
+
+    params = graph._params_ref
+    if params is None:
+        raise ValueError("IME packing requires bound parameters")
+    indices = {param.name: i for i, param in enumerate(graph.params)}
+    selected = {}
+    for op in graph.body:
+        rhs = _WEIGHT_OPERAND.get(type(op))
+        if rhs is None:
+            continue
+        weight = graph.node_table[op.args[rhs]]
+        dims = tuple(weight.tensor_meta["shape"])
+        if len(dims) != 2 or len(op.tensor_meta["shape"]) != 2:
+            continue
+        k, n = dims
+        rows = op.tensor_meta["shape"][0]
+        width = ime_widths.get(f"{k}x{n}")
+        if not width or rows < 8 or rows % 8:
+            continue
+        idx = indices.get(weight.name)
+        if (
+            idx is None
+            or idx in selected
+            or len(weight._children) != 1
+            or weight.tensor_meta["dtype"] != TensorDType.Float16
+            or width != 32
+            or k % 8
+            or n % width
+            or params[idx].dtype != torch.float16
+            or tuple(params[idx].shape) != dims
+        ):
+            raise ValueError(f"Invalid or shared IME GEMM weight {weight.name}")
+        selected[idx] = width
+    return selected
+
+
+def pack_prefill_matmul_weights(
+    graph: Graph, ime_widths: dict, *, shared_graphs=()
+) -> list[int]:
+    """Pack each projection once for graphs sharing an ordered weight buffer.
+
+    A parameter may have one compatible GEMM consumer in each graph. Reject
+    mismatched layouts or bindings before replacing any graph's parameters.
+    """
+    panels = _prefill_panels(graph, ime_widths)
+    params = graph._params_ref
+    bindings = [params]
+    for other in shared_graphs:
+        if _prefill_panels(other, ime_widths) != panels:
+            raise ValueError("Incompatible IME projection layouts")
+        other_params = other._params_ref
+        if any(
+            other_params[i].data_ptr() != params[i].data_ptr()
+            or other_params[i].shape != params[i].shape
+            or other_params[i].stride() != params[i].stride()
+            for i in panels
+        ):
+            raise ValueError("Expected shared IME projection weights")
+        bindings.append(other_params)
+    for idx, width in panels.items():
+        packed = _pack_ime_panel(params[idx], width)
+        for binding in bindings:
+            binding[idx] = packed
+    return list(panels)
+
+
+def mark_packed_ime_arguments(subgraph, names):
+    """Bind packed panels by input name, independent of blob order."""
+    if not names:
+        return
+    import buddy_mlir.ir as ir
+
+    if not names.issubset(node.name for node in subgraph.inputs):
+        raise ValueError("Packed IME weight missing from subgraph inputs")
+    module = subgraph._imported_module
+    with module.context:
+        (func,) = module.body.operations
+        try:
+            existing = func.attributes["arg_attrs"]
+        except KeyError:
+            existing = None
+        attrs = []
+        for index, node in enumerate(subgraph.inputs):
+            arg = (
+                {item.name: item.attr for item in existing[index]}
+                if existing is not None
+                else {}
+            )
+            if node.name in names:
+                arg["buddy.ime_n32k8"] = ir.UnitAttr.get()
+            attrs.append(ir.DictAttr.get(arg))
+        func.attributes["arg_attrs"] = ir.ArrayAttr.get(attrs)
+        module.operation.verify()
 
 
 def pack_decode_matmul_weights(
@@ -116,13 +228,7 @@ def pack_decode_matmul_weights(
                     f"Invalid A100 GEMV width {width} for {k}x{n}"
                 )
             # Store [N/width, K/8, width/8, N8, K8] in the weight blob.
-            graph._params_ref[index] = (
-                weight.detach()
-                .reshape(k // 8, 8, n // width, width // 8, 8)
-                .permute(2, 0, 3, 4, 1)
-                .contiguous()
-                .reshape(k, n)
-            )
+            graph._params_ref[index] = _pack_ime_panel(weight, width)
         else:
             graph._params_ref[index] = (
                 weight.detach()
