@@ -33,8 +33,6 @@ PYTHON_WHEEL_TAG="${PY_TAG}-abi3"
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
-# shellcheck source=_release_common.sh
-source "${REPO_ROOT}/scripts/_release_common.sh"
 
 HOST_BUILD_DIR="${HOST_BUILD_DIR:-$REPO_ROOT/build-docker}"
 HOST_LLVM_SRC="${HOST_LLVM_SRC:-$REPO_ROOT/llvm}"
@@ -52,8 +50,47 @@ WORKSPACE_BUILD_DIR=/workspace/build-docker
 # Target-specific defaults
 # -----------------------------------------------------------------------------
 
-set_manylinux_defaults
-prepare_git_auth
+case "${TARGET_ARCH}" in
+  x86_64)
+    MANYLINUX_IMAGE="${MANYLINUX_IMAGE:-quay.io/pypa/manylinux_2_28_x86_64}"
+    MANYLINUX_TAG="${MANYLINUX_TAG:-manylinux_2_28_x86_64}"
+    LLVM_RUNTIME_LIBDIR="x86_64-unknown-linux-gnu"
+    DEFAULT_DOCKER_PLATFORM="linux/amd64"
+    ;;
+  riscv64)
+    MANYLINUX_IMAGE="${MANYLINUX_IMAGE:-quay.io/pypa/manylinux_2_39_riscv64}"
+    MANYLINUX_TAG="${MANYLINUX_TAG:-manylinux_2_39_riscv64}"
+    LLVM_RUNTIME_LIBDIR="riscv64-unknown-linux-gnu"
+    DEFAULT_DOCKER_PLATFORM="linux/riscv64"
+    ;;
+  *)
+    echo "Unsupported target arch: ${TARGET_ARCH}" >&2
+    exit 1
+    ;;
+esac
+
+GIT_AUTH_ARGS=()
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+  header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')"
+  GIT_AUTH_ARGS=(-c "http.extraheader=${header}")
+fi
+
+run_as_host_user() {
+  local script="$1"
+  shift
+  export RUN_AS_HOST_USER=1
+  if command -v setpriv >/dev/null 2>&1; then
+    exec setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --clear-groups \
+      /bin/bash "${script}" "$@"
+  fi
+  exec "${PYBIN:-/opt/python/cp312-cp312/bin/python}" -c '
+import os, sys
+os.setgroups([])
+os.setgid(int(sys.argv[1]))
+os.setuid(int(sys.argv[2]))
+os.execv(sys.argv[3], sys.argv[3:])
+' "${HOST_GID}" "${HOST_UID}" /bin/bash "${script}" "$@"
+}
 
 if [ -z "${IN_DOCKER:-}" ]; then
   # ---------------------------------------------------------------------------
@@ -63,14 +100,43 @@ if [ -z "${IN_DOCKER:-}" ]; then
   BUDDY_HASH="${BUDDY_HASH:-$(git -C "${REPO_ROOT}" rev-parse HEAD)}"
   LLVM_COMMIT="$(git -C "${REPO_ROOT}" ls-tree HEAD llvm | awk '{print $3}')"
 
-  prepare_docker_run
-
   # Check llvm exist
   if [ ! -f "${HOST_LLVM_SRC}/llvm/CMakeLists.txt" ]; then
     echo "HOST_LLVM_SRC is invalid: ${HOST_LLVM_SRC}" >&2
     ls -ld "${HOST_LLVM_SRC}" "${HOST_LLVM_SRC}/llvm" 2>/dev/null || true
     exit 1
   fi
+
+  DOCKER_RUN_ARGS=(run --rm -i --network host)
+  if [ -t 0 ] && [ -t 1 ]; then
+    DOCKER_RUN_ARGS+=(-t)
+  fi
+  host_arch=unknown
+  case "$(uname -m)" in
+    x86_64|amd64) host_arch=x86_64 ;;
+    riscv64) host_arch=riscv64 ;;
+  esac
+  if [ "${host_arch}" = "${TARGET_ARCH}" ] && [ -z "${DOCKER_PLATFORM+x}" ]; then
+    DOCKER_PLATFORM=""
+  else
+    DOCKER_PLATFORM="${DOCKER_PLATFORM:-${DEFAULT_DOCKER_PLATFORM}}"
+  fi
+  if [ -n "${DOCKER_PLATFORM}" ]; then
+    DOCKER_RUN_ARGS+=(--platform "${DOCKER_PLATFORM}")
+  fi
+  if [ "${TARGET_ARCH}" = riscv64 ]; then
+    DOCKER_RUN_ARGS+=(--security-opt seccomp=unconfined)
+  fi
+  DOCKER_RUN_ARGS+=(
+    -v /tmp/buddy_mlir_docker_dnf_cache:/var/cache/dnf
+    -v /tmp/buddy_mlir_docker_pip_cache:/workspace/.cache/pip
+  )
+  DOCKER_ENV_ARGS=()
+  for proxy_var in http_proxy https_proxy ftp_proxy no_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY ALL_PROXY all_proxy; do
+    if [ -n "${!proxy_var:-}" ]; then
+      DOCKER_ENV_ARGS+=(-e "${proxy_var}=${!proxy_var}")
+    fi
+  done
 
   DOCKER_LLVM_TAR_ARGS=()
   if [ -f "${LLVM_TAR}" ]; then
@@ -107,7 +173,7 @@ if [ -z "${IN_DOCKER:-}" ]; then
     -e HOME=/workspace \
     -w "${WORKSPACE}" \
     "${MANYLINUX_IMAGE}" \
-    /bin/bash $0 $@
+    /bin/bash "${WORKSPACE}/scripts/release.sh" "$@"
 else
   # ---------------------------------------------------------------------------
   # Container side: root installs dependencies, then build as host UID
@@ -116,113 +182,111 @@ else
   ARTIFACT_SUFFIX="${PYTHON_WHEEL_TAG}-${MANYLINUX_TAG}"
   PYBIN=/opt/python/${PYTHON_BUILD_TAG}/bin/python
 
-  setup_system_dependencies() {
-    set -x
-
-  # ---------------------------------------------------------------------------
-  # Python toolchain and compiler setup
-  # ---------------------------------------------------------------------------
-
-  # manylinux stores multiple Python versions under /opt/python; PATH does not
-  # select a version by default, so we choose explicitly.
-  # Docs: https://github.com/pypa/manylinux#docker-images
-  prepare_python_env "${PYBIN}"
-  if [ ! -f "${WORKSPACE_LLVM_SRC}/llvm/CMakeLists.txt" ]; then
-    echo "Container LLVM source is invalid: ${WORKSPACE_LLVM_SRC}" >&2
-    ls -ld "${WORKSPACE_LLVM_SRC}" "${WORKSPACE_LLVM_SRC}/llvm" 2>/dev/null || true
-    exit 1
-  fi
-  prepare_gcc_env
-
-  # ---------------------------------------------------------------------------
-  # System and Python dependencies inside the manylinux image
-  # ---------------------------------------------------------------------------
-
-  # Install image deps via dnf.
-  init_dnf_args
-
-  # Prepare packages necessary for buddy-mlir
-  dnf "${DNF_INSTALL_ARGS[@]}" cmake libpng-devel libjpeg-turbo-devel zlib-devel perl zstd
-
-  # soundfile ships no riscv64 wheel, so pip installs its pure-Python wheel,
-  # which loads the system libsndfile.so. Only libsndfile-devel provides the
-  # unversioned .so symlink soundfile looks for, and the import tests need it.
-  if [ "${TARGET_ARCH}" = "riscv64" ]; then
-    dnf "${DNF_INSTALL_ARGS[@]}" libsndfile-devel
-  fi
-
-  # Prepare ccache.
-  case "${TARGET_ARCH}" in
-    x86_64)
-      dnf "${DNF_INSTALL_ARGS[@]}" ccache
-      export CCACHE_BIN="/usr/bin/ccache"
-      ;;
-    riscv64)
-      CCACHE_VERSION="4.13.6"
-      CCACHE_ARCHIVE="ccache-${CCACHE_VERSION}-linux-riscv64-musl-static.tar.gz"
-      CCACHE_URL="https://github.com/ccache/ccache/releases/download/v${CCACHE_VERSION}/${CCACHE_ARCHIVE}"
-      curl -L --fail -o "/tmp/${CCACHE_ARCHIVE}" "${CCACHE_URL}"
-      tar -xzf "/tmp/${CCACHE_ARCHIVE}" -C /tmp
-      export CCACHE_BIN="/tmp/ccache-${CCACHE_VERSION}-linux-riscv64-musl-static/ccache"
-      ;;
-  esac
-  CCACHE_LINK_DIR="/usr/lib64/ccache"
-  mkdir -p "$CCACHE_LINK_DIR"
-  CCACHE_COMPILERS=(gcc g++ cc c++)
-  case "${TARGET_ARCH}" in
-    x86_64)
-      CCACHE_COMPILERS+=(x86_64-redhat-linux-gcc x86_64-redhat-linux-g++)
-      ;;
-    riscv64)
-      CCACHE_COMPILERS+=(riscv64-redhat-linux-gcc riscv64-redhat-linux-g++)
-      ;;
-  esac
-  for cmd in "${CCACHE_COMPILERS[@]}"; do
-    ln -sf "$CCACHE_BIN" "$CCACHE_LINK_DIR/$cmd"
-  done
-  ln -sf "$CCACHE_BIN" "$CCACHE_LINK_DIR/ccache"
-  export PATH="$CCACHE_LINK_DIR:$PATH"
-  export CCACHE_DIR=/tmp/ccache-root
-
-  # Flatbuffer doesn't exist in riscv image.
-  FLATBUFFERS_VERSION="25.12.19"
-  set +x
-  git "${GIT_AUTH_ARGS[@]}" clone --depth 1 --branch "v${FLATBUFFERS_VERSION}" https://github.com/google/flatbuffers.git /tmp/flatbuffers
-  set -x
-  pushd /tmp/flatbuffers
-    mkdir build && cd build
-    cmake .. \
-      -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-      -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-      -DFLATBUFFERS_BUILD_TESTS=OFF \
-      -DFLATBUFFERS_INSTALL=ON \
-      -DCMAKE_POSITION_INDEPENDENT_CODE=ON
-    make -j$(nproc)
-    make install
-  popd
-
-  # This is necessary, old pip versions fail to resolve the torch package correctly.
-  "$PYBIN" -m pip install --upgrade pip
-  "$PYBIN" -m pip --version
-  # PyPI has no riscv64 wheels of torch, tokenizers and others; the Ruyi
-  # index has them. requirements.txt used to list it, but x64 and arm64 must
-  # not resolve through it (the proxy 404s files PyPI serves), and release.sh
-  # reads requirements.txt directly, so pass it here for riscv64 only.
-  init_pip_index_args
-
-  if [ "${TARGET_ARCH}" = "riscv64" ]; then
-    # build transformers need rust toolchain.
-    dnf "${DNF_INSTALL_ARGS[@]}" rust cargo
-  fi
-  "$PYBIN" -m pip install build auditwheel ninja "${PIP_INDEX_ARGS[@]}" -r requirements.txt
-  }
-
   if [ "${RUN_AS_HOST_USER:-0}" != "1" ] && [ "$(id -u)" = "0" ] && \
       [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
-    setup_system_dependencies
-    run_as_host_user "${SCRIPT_PATH}" "$@"
+    set -x
+    if [ ! -f "${WORKSPACE_LLVM_SRC}/llvm/CMakeLists.txt" ]; then
+      echo "Container LLVM source is invalid: ${WORKSPACE_LLVM_SRC}" >&2
+      ls -ld "${WORKSPACE_LLVM_SRC}" "${WORKSPACE_LLVM_SRC}/llvm" 2>/dev/null || true
+      exit 1
+    fi
+
+    DNF_INSTALL_ARGS=(--setopt=keepcache=1 install -y)
+    if [ "${TARGET_ARCH}" = riscv64 ]; then
+      DNF_INSTALL_ARGS+=(--nobest)
+    fi
+
+    dnf "${DNF_INSTALL_ARGS[@]}" \
+      gcc-toolset-15 \
+      cmake \
+      libpng-devel \
+      libjpeg-turbo-devel \
+      zlib-devel \
+      perl \
+      zstd
+    if [ "${TARGET_ARCH}" = riscv64 ]; then
+      # soundfile ships no riscv64 wheel, so pip installs its pure-Python wheel,
+      # which loads the system libsndfile.so. Only libsndfile-devel provides the
+      # unversioned .so symlink soundfile looks for, and the import tests need it.
+      dnf "${DNF_INSTALL_ARGS[@]}" libsndfile-devel
+    fi
+
+    case "${TARGET_ARCH}" in
+      x86_64)
+        dnf "${DNF_INSTALL_ARGS[@]}" ccache
+        CCACHE_BIN="/usr/bin/ccache"
+        ;;
+      riscv64)
+        CCACHE_VERSION="4.13.6"
+        CCACHE_ARCHIVE="ccache-${CCACHE_VERSION}-linux-riscv64-musl-static.tar.gz"
+        CCACHE_URL="https://github.com/ccache/ccache/releases/download/v${CCACHE_VERSION}/${CCACHE_ARCHIVE}"
+        curl -L --fail -o "/tmp/${CCACHE_ARCHIVE}" "${CCACHE_URL}"
+        tar -xzf "/tmp/${CCACHE_ARCHIVE}" -C /tmp
+        CCACHE_BIN="/tmp/ccache-${CCACHE_VERSION}-linux-riscv64-musl-static/ccache"
+        ;;
+    esac
+    CCACHE_LINK_DIR="/usr/lib64/ccache"
+    mkdir -p "${CCACHE_LINK_DIR}"
+    CCACHE_COMPILERS=(gcc g++ cc c++)
+    case "${TARGET_ARCH}" in
+      x86_64)
+        CCACHE_COMPILERS+=(x86_64-redhat-linux-gcc x86_64-redhat-linux-g++)
+        ;;
+      riscv64)
+        CCACHE_COMPILERS+=(riscv64-redhat-linux-gcc riscv64-redhat-linux-g++)
+        ;;
+    esac
+    for cmd in "${CCACHE_COMPILERS[@]}"; do
+      ln -sf "${CCACHE_BIN}" "${CCACHE_LINK_DIR}/${cmd}"
+    done
+    ln -sf "${CCACHE_BIN}" "${CCACHE_LINK_DIR}/ccache"
+
+    # Flatbuffer doesn't exist in riscv image.
+    FLATBUFFERS_VERSION="25.12.19"
+    set +x
+    git "${GIT_AUTH_ARGS[@]}" clone --depth 1 --branch "v${FLATBUFFERS_VERSION}" https://github.com/google/flatbuffers.git /tmp/flatbuffers
+    set -x
+    pushd /tmp/flatbuffers
+      mkdir build && cd build
+      CCACHE_DIR=/tmp/ccache-root cmake .. \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER_LAUNCHER="${CCACHE_BIN}" \
+        -DCMAKE_CXX_COMPILER_LAUNCHER="${CCACHE_BIN}" \
+        -DFLATBUFFERS_BUILD_TESTS=OFF \
+        -DFLATBUFFERS_INSTALL=ON \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+      CCACHE_DIR=/tmp/ccache-root make -j$(nproc)
+      make install
+    popd
+
+    # This is necessary, old pip versions fail to resolve the torch package correctly.
+    "${PYBIN}" -m pip install --upgrade pip
+    "${PYBIN}" -m pip --version
+    PIP_INDEX_ARGS=()
+    if [ "${TARGET_ARCH}" = riscv64 ]; then
+      # PyPI has no riscv64 wheels of torch, tokenizers and others; the Ruyi
+      # index has them. requirements.txt used to list it, but x64 and arm64 must
+      # not resolve through it (the proxy 404s files PyPI serves), and release.sh
+      # reads requirements.txt directly, so pass it here for riscv64 only.
+      PIP_INDEX_ARGS=(
+        --extra-index-url https://ruyirepo.ruyicommunity.cn/pypi/simple/
+        --extra-index-url https://pypi.riseproject.dev/simple/
+      )
+      # build transformers need rust toolchain.
+      dnf "${DNF_INSTALL_ARGS[@]}" rust cargo
+    fi
+    "${PYBIN}" -m pip install \
+      "${PIP_INDEX_ARGS[@]}" \
+      build \
+      auditwheel \
+      ninja \
+      -r requirements.txt
+    run_as_host_user "$@"
   fi
+
+  # ---------------------------------------------------------------------------
+  # Runner build phase
+  # ---------------------------------------------------------------------------
 
   cleanup_workspace_staging() {
     shopt -s globstar nullglob
@@ -246,12 +310,24 @@ else
   export PIP_CACHE_DIR="${BUDDY_BUILD_ROOT}/.cache/pip"
   mkdir -p "${PYTHONPYCACHEPREFIX}" "${ARTIFACT_DIR}" "${HOME}" "${PIP_CACHE_DIR}"
 
-  set -euo pipefail
   set -x
 
-  prepare_python_env "${PYBIN}"
-  prepare_gcc_env
-  export PATH="/usr/lib64/ccache:${PATH}"
+  if [ -f /opt/rh/gcc-toolset-15/enable ]; then
+    # shellcheck disable=SC1091
+    source /opt/rh/gcc-toolset-15/enable
+  fi
+  gcc_root=/opt/rh/gcc-toolset-15/root/usr
+  test -x "${gcc_root}/bin/gcc" || {
+    echo "error: gcc-toolset-15 is required (GCC 15)" >&2
+    exit 1
+  }
+  export PATH="/usr/lib64/ccache:${gcc_root}/bin:$(dirname "${PYBIN}"):${PATH}"
+  LLVM_RUNTIMES_CMAKE_ARGS_VALUE="${LLVM_RUNTIMES_CMAKE_ARGS:-}"
+  gcc_flags="--gcc-toolchain=${gcc_root} --gcc-triple=$(gcc -dumpmachine)"
+  if [ -z "${LLVM_RUNTIMES_CMAKE_ARGS_VALUE}" ]; then
+    LLVM_RUNTIMES_CMAKE_ARGS_VALUE="-DCMAKE_C_FLAGS=${gcc_flags};-DCMAKE_CXX_FLAGS=${gcc_flags}"
+    LLVM_RUNTIMES_CMAKE_ARGS_VALUE="${LLVM_RUNTIMES_CMAKE_ARGS_VALUE};-DOPENMP_TEST_FLAGS=${gcc_flags}"
+  fi
   export CCACHE_DIR="${BUDDY_BUILD_ROOT}/.ccache"
   ccache -M 50G
   PYTHON_SOABI="$("$PYBIN" -c 'import sysconfig; print(sysconfig.get_config_var("SOABI") or "")')"
