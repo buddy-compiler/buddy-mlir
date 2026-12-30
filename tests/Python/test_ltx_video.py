@@ -10,7 +10,7 @@ import tempfile
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
 sys.path.insert(0, os.path.join(ROOT, "models/ltx_video/codegen"))
 from gen_ltx_video_manifest import gen_manifest  # noqa: E402
-from import_ltx_video import sample_sha256, weights_marker  # noqa: E402
+from import_ltx_video import model_abi_marker, sample_sha256  # noqa: E402
 
 SPEC = {
     "model_id": "ltx",
@@ -51,7 +51,7 @@ ABI = {
     "text_params_bytes": 4096 * 5,
     "params_sample_sha256": "0" * 64,
     "text_params_sample_sha256": "1" * 64,
-    "weights_marker": "ltx_weights_0",
+    "model_abi_marker": "ltx_model_abi1_0",
     "text_layers": 2,
     "vocabulary": 32128,
     "latent_mean": [0.0] * 128,
@@ -96,13 +96,30 @@ with tempfile.TemporaryDirectory() as d:
             f.write(first * 5000)
         samples.append(sample_sha256(f"{d}/{name}"))
 a, b, c = samples
-# CHECK: weights: True True True
-print(
-    "weights:", a == c, a != b, weights_marker([a, b]) != weights_marker([b, a])
-)
+# CHECK: weights: True True
+print("weights:", a == c, a != b)
+
+# The model library is known by a marker. It has to differ for every difference
+# in what was compiled: the specs of 512x288 and 256x256 have the same weights.
+same = model_abi_marker(dict(reversed(ABI.items()))) == model_abi_marker(ABI)
+changes = {
+    "latent_frames": 3,
+    "latent_height": 8,
+    "latent_width": 8,
+    "text_tokens": 128,
+    "dim": 1024,
+    "layers": 28,
+    "ime": True,
+    "params_sample_sha256": a,
+    "text_params_sample_sha256": a,
+}
+markers = {model_abi_marker({**ABI, k: v}) for k, v in changes.items()}
+markers.add(model_abi_marker(ABI))
+# CHECK: marker: True True
+print("marker:", same, len(markers) == len(changes) + 1)
 # CHECK: manifest: True True
 print(
     "manifest:",
     f'params_sample_sha256 = "{"0" * 64}"' in text,
-    'weights_marker = "ltx_weights_0"' in text,
+    'model_abi_marker = "ltx_model_abi1_0"' in text,
 )

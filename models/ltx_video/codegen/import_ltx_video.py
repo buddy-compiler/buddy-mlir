@@ -286,11 +286,19 @@ def sample_sha256(path):
     return digest.hexdigest()
 
 
-def weights_marker(samples):
-    """The name of an empty function of the model library: which weights the
-    library was built for."""
-    name = hashlib.sha256("".join(samples).encode()).hexdigest()[:16]
-    return f"ltx_weights_{name}"
+# The interface between the runner and the compiled model, kModelAbi of
+# LtxPackage.h: increase both when the arguments of a stage change.
+MODEL_ABI = 1
+
+
+def model_abi_marker(abi):
+    """The name of an empty function of the model library, by which the runner
+    knows the library of a manifest. It depends on everything in ltx_abi.json:
+    the samples of the weights, their sections, the sizes the stages are
+    compiled for, the kind of kernels."""
+    text = json.dumps(abi, sort_keys=True)
+    digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+    return f"ltx_model_abi{MODEL_ABI}_{digest}"
 
 
 class TextEncoderWeights:
@@ -464,19 +472,9 @@ def import_ltx_video(spec, checkpoint, text_encoder, output_dir):
         sample_sha256(os.path.join(output_dir, name))
         for name in (spec["weight_file"], TEXT_WEIGHTS)
     ]
-    marker = weights_marker(samples)
-    with open(os.path.join(output_dir, KERNELS_MLIR), "w") as out:
-        out.write(
-            kernels.module().replace(
-                "module {\n",
-                f"module {{\nfunc.func @{marker}() {{\nreturn\n}}\n",
-                1,
-            )
-        )
     abi = {
         "params_sample_sha256": samples[0],
         "text_params_sample_sha256": samples[1],
-        "weights_marker": marker,
         "latent_frames": f,
         "latent_height": h,
         "latent_width": w,
@@ -498,6 +496,16 @@ def import_ltx_video(spec, checkpoint, text_encoder, output_dir):
         "timestep_frequencies": ltx_model.timestep_frequencies().tolist(),
         "rotary_frequencies": ltx_model.rotary_frequencies().tolist(),
     }
+    marker = model_abi_marker(abi)
+    abi["model_abi_marker"] = marker
+    with open(os.path.join(output_dir, KERNELS_MLIR), "w") as out:
+        out.write(
+            kernels.module().replace(
+                "module {\n",
+                f"module {{\nfunc.func @{marker}() {{\nreturn\n}}\n",
+                1,
+            )
+        )
     with open(os.path.join(output_dir, "ltx_abi.json"), "w") as out:
         json.dump(abi, out, indent=2)
     print(

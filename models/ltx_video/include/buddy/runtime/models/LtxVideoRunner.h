@@ -30,6 +30,11 @@ namespace runtime {
 /// (dit_prepare, dit_block called once per layer, dit_final). The runner owns
 /// the tokenizer, the preparation of the picture, the noise, the scheduler
 /// and the MP4 encoding (the packaged ffmpeg).
+///
+/// Made for a process of its own, as buddy-cli is. run() changes the process:
+/// it sets malloc options (M_MMAP_MAX, M_TRIM_THRESHOLD, M_ARENA_MAX), which
+/// glibc cannot read back to restore them, so that freed memory stays in the
+/// process; and the model library with its thread pool stays loaded.
 class LtxVideoRunner : public InferenceRunner {
 public:
   void run(const RunConfig &cfg) override;

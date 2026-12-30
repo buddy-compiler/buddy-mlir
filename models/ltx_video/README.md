@@ -98,8 +98,9 @@ disk, December 2026):
 From a disk the first run also reads the 14.6 GB of weights.
 
 The `.rax`, the libraries and the `.data` files belong together: with those of
-another build the run stops with an error. The check reads 1024 pages of each
-weight file; `sha256sum -c SHA256SUMS` in the package finds damaged files.
+another build (other weights, video size or cores) the run stops with an error
+before it computes anything. The check reads 1024 pages of each weight file;
+`sha256sum -c SHA256SUMS` in the package finds damaged files.
 
 Relative L2 error against the official pipeline in f32, K3 build, on the same
 inputs, as `tests/reference_run.py compare` prints it (limits: 1e-4 for the
@@ -161,6 +162,8 @@ and a DiT block takes 3 to 4 times as long.
 
 - `tests/Python/test_ltx_video.py` and `test_ltx_video_kernels.py` (in
   `check-buddy`): the manifest, the lowering of the kernels.
+- `tests/Runtime/ltx/LtxPackageTest.cpp` (in `check-buddy`): a model library
+  of another build is refused, the output files are written together.
 - `tests/run_kernel_test.sh`: the kernels against scalar C++ code under qemu:
   the RVV kernels at VLEN 128 to 1024, those for the matrix engine with a
   function in place of its instruction, with and without a TCM.
