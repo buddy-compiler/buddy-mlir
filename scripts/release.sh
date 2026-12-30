@@ -32,6 +32,7 @@ PYTHON_WHEEL_TAG="${PY_TAG}-abi3"
 # -----------------------------------------------------------------------------
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 # shellcheck source=_release_common.sh
 source "${REPO_ROOT}/scripts/_release_common.sh"
 
@@ -82,8 +83,6 @@ if [ -z "${IN_DOCKER:-}" ]; then
   fi
   mkdir -p "${HOST_BUILD_DIR}"
 
-  # Keep the source writable: some Clang CIR tests write .cir files next to
-  # the test source.
   docker "${DOCKER_RUN_ARGS[@]}" \
     "${DOCKER_ENV_ARGS[@]}" \
     -e IN_DOCKER=1 \
@@ -111,34 +110,14 @@ if [ -z "${IN_DOCKER:-}" ]; then
     /bin/bash $0 $@
 else
   # ---------------------------------------------------------------------------
-  # Container side: build layout and exit cleanup
+  # Container side: root installs dependencies, then build as host UID
   # ---------------------------------------------------------------------------
 
   ARTIFACT_SUFFIX="${PYTHON_WHEEL_TAG}-${MANYLINUX_TAG}"
+  PYBIN=/opt/python/${PYTHON_BUILD_TAG}/bin/python
 
-  cleanup_workspace_staging() {
-    shopt -s globstar nullglob
-    rm -rf "${WORKSPACE}"/**/__pycache__ "${WORKSPACE}"/**/*.py[co]
-    shopt -u globstar nullglob
-    cleanup_permissions "${BUDDY_BUILD_ROOT}"
-  }
-  trap cleanup_workspace_staging EXIT
-
-  # Don't create __pyccache__ in tree
-  export PYTHONDONTWRITEBYTECODE=1
-
-  # Build trees are split by arch + Python ABI tag + source commit to avoid stale CMake cache reuse.
-  export BUDDY_BUILD_ROOT="${WORKSPACE_BUILD_DIR}/${TARGET_ARCH}"
-  export BUDDY_BUILD_DIR="${BUDDY_BUILD_ROOT}/buddy/${PYTHON_WHEEL_TAG}/${BUDDY_HASH}"
-  export BUDDY_INSTALL_DIR="${BUDDY_BUILD_DIR}/dist"
-  export ARTIFACT_DIR="${BUDDY_BUILD_DIR}/target"
-  export LLVM_BUILD_DIR="${BUDDY_BUILD_ROOT}/llvm/${PYTHON_WHEEL_TAG}/${LLVM_COMMIT}"
-  export LLVM_INSTALL_DIR="${LLVM_BUILD_DIR}/dist"
-  export PYTHONPYCACHEPREFIX="${BUDDY_BUILD_ROOT}/.pycache"
-  mkdir -p "${PYTHONPYCACHEPREFIX}" "${ARTIFACT_DIR}"
-
-  set -euo pipefail
-  set -x
+  setup_system_dependencies() {
+    set -x
 
   # ---------------------------------------------------------------------------
   # Python toolchain and compiler setup
@@ -147,7 +126,6 @@ else
   # manylinux stores multiple Python versions under /opt/python; PATH does not
   # select a version by default, so we choose explicitly.
   # Docs: https://github.com/pypa/manylinux#docker-images
-  PYBIN=/opt/python/${PYTHON_BUILD_TAG}/bin/python
   prepare_python_env "${PYBIN}"
   if [ ! -f "${WORKSPACE_LLVM_SRC}/llvm/CMakeLists.txt" ]; then
     echo "Container LLVM source is invalid: ${WORKSPACE_LLVM_SRC}" >&2
@@ -204,8 +182,7 @@ else
   done
   ln -sf "$CCACHE_BIN" "$CCACHE_LINK_DIR/ccache"
   export PATH="$CCACHE_LINK_DIR:$PATH"
-  export CCACHE_DIR="${WORKSPACE_BUILD_DIR}/.ccache"
-  ccache -M 50G
+  export CCACHE_DIR=/tmp/ccache-root
 
   # Flatbuffer doesn't exist in riscv image.
   FLATBUFFERS_VERSION="25.12.19"
@@ -239,6 +216,44 @@ else
     dnf "${DNF_INSTALL_ARGS[@]}" rust cargo
   fi
   "$PYBIN" -m pip install build auditwheel ninja "${PIP_INDEX_ARGS[@]}" -r requirements.txt
+  }
+
+  if [ "${RUN_AS_HOST_USER:-0}" != "1" ] && [ "$(id -u)" = "0" ] && \
+      [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
+    setup_system_dependencies
+    run_as_host_user "${SCRIPT_PATH}" "$@"
+  fi
+
+  cleanup_workspace_staging() {
+    shopt -s globstar nullglob
+    rm -rf "${WORKSPACE}"/**/__pycache__ "${WORKSPACE}"/**/*.py[co]
+    shopt -u globstar nullglob
+  }
+  trap cleanup_workspace_staging EXIT
+
+  # Don't create __pyccache__ in tree
+  export PYTHONDONTWRITEBYTECODE=1
+
+  # Build trees are split by arch + Python ABI tag + source commit to avoid stale CMake cache reuse.
+  export BUDDY_BUILD_ROOT="${WORKSPACE_BUILD_DIR}/${TARGET_ARCH}"
+  export BUDDY_BUILD_DIR="${BUDDY_BUILD_ROOT}/buddy/${PYTHON_WHEEL_TAG}/${BUDDY_HASH}"
+  export BUDDY_INSTALL_DIR="${BUDDY_BUILD_DIR}/dist"
+  export ARTIFACT_DIR="${BUDDY_BUILD_DIR}/target"
+  export LLVM_BUILD_DIR="${BUDDY_BUILD_ROOT}/llvm/${PYTHON_WHEEL_TAG}/${LLVM_COMMIT}"
+  export LLVM_INSTALL_DIR="${LLVM_BUILD_DIR}/dist"
+  export PYTHONPYCACHEPREFIX="${BUDDY_BUILD_ROOT}/.pycache"
+  export HOME="${BUDDY_BUILD_ROOT}/.home"
+  export PIP_CACHE_DIR="${BUDDY_BUILD_ROOT}/.cache/pip"
+  mkdir -p "${PYTHONPYCACHEPREFIX}" "${ARTIFACT_DIR}" "${HOME}" "${PIP_CACHE_DIR}"
+
+  set -euo pipefail
+  set -x
+
+  prepare_python_env "${PYBIN}"
+  prepare_gcc_env
+  export PATH="/usr/lib64/ccache:${PATH}"
+  export CCACHE_DIR="${BUDDY_BUILD_ROOT}/.ccache"
+  ccache -M 50G
   PYTHON_SOABI="$("$PYBIN" -c 'import sysconfig; print(sysconfig.get_config_var("SOABI") or "")')"
 
   # ---------------------------------------------------------------------------

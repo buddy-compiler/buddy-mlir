@@ -130,12 +130,19 @@ init_pip_index_args() {
   fi
 }
 
-cleanup_permissions() {
-  if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
-    for path in "$@"; do
-      if [ -e "${path}" ]; then
-        chown -R "${HOST_UID}:${HOST_GID}" "${path}" || true
-      fi
-    done
+run_as_host_user() {
+  local script="$1"
+  shift
+  export RUN_AS_HOST_USER=1
+  if command -v setpriv >/dev/null 2>&1; then
+    exec setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --clear-groups \
+      /bin/bash "${script}" "$@"
   fi
+  exec "${PYBIN:-/opt/python/cp312-cp312/bin/python}" -c '
+import os, sys
+os.setgroups([])
+os.setgid(int(sys.argv[1]))
+os.setuid(int(sys.argv[2]))
+os.execv(sys.argv[3], sys.argv[3:])
+' "${HOST_GID}" "${HOST_UID}" /bin/bash "${script}" "$@"
 }

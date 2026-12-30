@@ -18,6 +18,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 # shellcheck source=_release_common.sh
 source "${REPO_ROOT}/scripts/_release_common.sh"
 
@@ -45,12 +46,12 @@ if [ -z "${IN_DOCKER:-}" ] && [ -z "${LLVM_BUILD_TREE:-}" ]; then
 
   prepare_docker_run
 
-  mkdir -p "${HOST_BUILD_DIR}" "$(dirname "${LLVM_TAR}")"
+  # Create the mount directories as the runner user; the container root phase
+  # only installs dependencies and then drops to this UID for the build.
+  mkdir -p "${HOST_BUILD_DIR}/${LLVM_BUILD_SUBDIR}/dist" "$(dirname "${LLVM_TAR}")"
   LLVM_TAR_DIR="$(cd "$(dirname "${LLVM_TAR}")" && pwd)"
   LLVM_TAR_BASENAME="$(basename "${LLVM_TAR}")"
 
-  # Keep the source writable: some Clang CIR tests write .cir files next to
-  # the test source.
   docker "${DOCKER_RUN_ARGS[@]}" \
     "${DOCKER_ENV_ARGS[@]}" \
     -e IN_DOCKER=1 \
@@ -82,9 +83,6 @@ else
   build_tree="${LLVM_BUILD_TREE:?LLVM_BUILD_TREE is required}"
   install_dir="${LLVM_INSTALL_DIR:?LLVM_INSTALL_DIR is required}"
   llvm_tar="${LLVM_TAR:?LLVM_TAR is required}"
-  mkdir -p "${build_tree}" "${install_dir}" "$(dirname "${llvm_tar}")"
-
-  trap 'cleanup_permissions "${build_tree}" "${llvm_tar}"' EXIT
 
   install_llvm_lit() {
     local prefix="$1"
@@ -162,6 +160,19 @@ EOF
     fi
   }
 
+  if [ "${IN_DOCKER:-}" = "1" ] && [ "$(id -u)" = "0" ] && \
+      [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ] &&
+      [ "${RUN_AS_HOST_USER:-0}" != "1" ]; then
+    prepare_toolchain
+    run_as_host_user "${SCRIPT_PATH}" "$@"
+  fi
+
+  mkdir -p "${build_tree}" "${install_dir}" "$(dirname "${llvm_tar}")"
+  if [ "${IN_DOCKER:-}" = "1" ]; then
+    export HOME="${build_tree}/.home"
+    mkdir -p "${HOME}"
+  fi
+
   build_and_install_llvm() {
     test -f "${llvm_src}/llvm/CMakeLists.txt" ||
       { echo "error: LLVM source tree not found: ${llvm_src}" >&2; exit 1; }
@@ -203,7 +214,7 @@ EOF
 
     # Buddy's CMake and lit tests look for libomp*.so directly in lib/.
     find "${install_dir}/lib" -mindepth 2 -maxdepth 3 -name 'libomp*.so*' \
-      -exec cp -a {} "${install_dir}/lib/" +
+      -exec cp -a {} "${install_dir}/lib/" \;
   }
 
   if [ -f "${install_dir}/lib/cmake/mlir/MLIRConfig.cmake" ]; then
