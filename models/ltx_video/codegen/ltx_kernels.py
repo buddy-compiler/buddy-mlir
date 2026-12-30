@@ -52,6 +52,8 @@
 #
 # ===----------------------------------------------------------------------===//
 
+import math
+
 import numpy
 
 PANEL = 128  # output columns of a weight panel
@@ -273,27 +275,23 @@ class Body:
         return "\n".join(self.const_lines + self.lines)
 
 
-def mem(shape, dynamic=True):
+def mem(shape):
+    """A contiguous memref at any offset: all that the kernels take."""
+    strides = [math.prod(shape[i + 1 :]) for i in range(len(shape))]
     dims = "x".join(map(str, shape))
-    if not dynamic:
-        return f"memref<{dims}xf32>"
-    strides = ", ".join("?" for _ in shape)
-    return f"memref<{dims}xf32, strided<[{strides}], offset: ?>>"
+    return f"memref<{dims}xf32, strided<{strides}, offset: ?>>"
 
 
 def _kernel(name, in_shapes, out_shape, build) -> str:
-    """A function of memrefs that returns a new memref (the convention of
-    CallExternalOp after bufferization)."""
+    """A function of memrefs, the last one for the result: the buffer is the
+    caller's, so that the compiler sees where it is allocated and frees it."""
     f = Body()
-    tys = [mem(s) for s in in_shapes]
-    ot = mem(out_shape, dynamic=False)
-    ins = [f.address(f"%a{i}", t) for i, t in enumerate(tys)]
-    f.emit(f"%out = memref.alloc() alignment = 64 : {ot}")
-    build(f, *ins, f.address("%out", ot))
-    f.emit(f"return %out : {ot}")
+    tys = [mem(s) for s in (*in_shapes, out_shape)]
+    build(f, *(f.address(f"%a{i}", t) for i, t in enumerate(tys)))
+    f.emit("return")
     sig = ", ".join(f"%a{i}: {t}" for i, t in enumerate(tys))
     return (
-        f"func.func @{name}({sig}) -> {ot} "
+        f"func.func @{name}({sig}) "
         f"attributes {{llvm.emit_c_interface}} {{\n{f.text()}\n}}\n"
     )
 
