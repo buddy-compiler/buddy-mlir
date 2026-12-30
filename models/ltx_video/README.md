@@ -157,8 +157,9 @@ and a DiT block takes 3 to 4 times as long.
 
 - `tests/Python/test_ltx_video.py` and `test_ltx_video_kernels.py` (in
   `check-buddy`): the manifest, the lowering of the kernels.
-- `tests/run_kernel_test.sh`: the kernels against numpy under qemu, VLEN 128
-  to 1024 (the RVV build).
+- `tests/run_kernel_test.sh`: the kernels against scalar C++ code under qemu:
+  the RVV kernels at VLEN 128 to 1024, those for the matrix engine with a
+  function in place of its instruction, with and without a TCM.
 - `tests/build_stage_test.sh` and `tests/stage_test.py`: one stage against
   PyTorch, on a board; `--ime` for the K3 build.
 - `tests/reference_inputs.py` and `tests/reference_run.py`: the official
