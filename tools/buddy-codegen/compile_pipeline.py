@@ -682,6 +682,18 @@ MLIR_FILE_MAP = {
     "a210_kernels": ("a210_kernels.mlir", "a210_kernels.o"),
     "subgraph_decode": ("subgraph0_decode.mlir", "subgraph_decode.o"),
     "subgraph_verify": ("subgraph0_verify.mlir", "subgraph_verify.o"),
+    "forward_mtp_draft": ("forward_mtp_draft.mlir", "forward_mtp_draft.o"),
+    "subgraph_mtp_draft": ("subgraph0_mtp_draft.mlir", "subgraph_mtp_draft.o"),
+    "forward_mtp_kv": ("forward_mtp_kv.mlir", "forward_mtp_kv.o"),
+    "subgraph_mtp_kv": ("subgraph0_mtp_kv.mlir", "subgraph_mtp_kv.o"),
+    "forward_mtp_prefill": (
+        "forward_mtp_prefill.mlir",
+        "forward_mtp_prefill.o",
+    ),
+    "subgraph_mtp_prefill": (
+        "subgraph0_mtp_prefill.mlir",
+        "subgraph_mtp_prefill.o",
+    ),
 }
 
 

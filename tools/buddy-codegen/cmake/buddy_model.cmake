@@ -534,7 +534,7 @@ function(buddy_add_model)
   #   SpacemiT TCM they read their activations from.
   execute_process(
     COMMAND "${Python3_EXECUTABLE}" -c
-            "import json,sys; s=json.load(open(sys.argv[1])); on=lambda k: 'ON' if s.get(k) is True else 'OFF'; print(on('arena') + ';' + str(s.get('variant', '')) + ';' + on('thread_pool') + ';' + on('prefill_ime') + ';' + str(s.get('kernels') or 'k3') + ';' + str(int(s.get('arena_prefault_mb', 0))) + ';' + on('ime') + ';' + str(s.get('verify_rows', 0)))"
+            "import json,sys; s=json.load(open(sys.argv[1])); on=lambda k: 'ON' if s.get(k) is True else 'OFF'; print(on('arena') + ';' + str(s.get('variant', '')) + ';' + on('thread_pool') + ';' + on('prefill_ime') + ';' + str(s.get('kernels') or 'k3') + ';' + str(int(s.get('arena_prefault_mb', 0))) + ';' + on('ime') + ';' + str(s.get('verify_rows', 0)) + ';' + on('mtp'))"
             "${MDL_SPEC}"
     OUTPUT_VARIABLE _mdl_spec_fields
     OUTPUT_STRIP_TRAILING_WHITESPACE
@@ -550,6 +550,8 @@ function(buddy_add_model)
   list(GET _mdl_spec_fields 5 MDL_ARENA_PREFAULT_MB)
   list(GET _mdl_spec_fields 6 MDL_IME)
   list(GET _mdl_spec_fields 7 MDL_VERIFY_ROWS)
+  list(GET _mdl_spec_fields 8 MDL_MTP)
+  set(_mtp_graphs mtp_draft mtp_kv mtp_prefill)
   # The A210 kernels target RVV cores with VLEN 128 and Zvfh
   # (docs/A210DeepSeekR1.md): a RISC-V build for another exact VLEN assumes
   # vector lengths the A210 does not have, and without Zvfh the f16 weight
@@ -811,13 +813,18 @@ function(buddy_add_model)
       VERBATIM
     )
   elseif(NOT MDL_CUSTOM_QWEN3_VL)
+    set(_mtp_manifest_deps)
+    if(MDL_MTP)
+      list(APPEND MDL_GEN_MANIFEST_ARGS --qwen4-abi "${BIN}/qwen4_abi.json")
+      list(APPEND _mtp_manifest_deps "${IMPORT_STAMP}" "${BIN}/qwen4_abi.json")
+    endif()
     add_custom_command(
       OUTPUT  "${GEN_RHAL}"
       COMMAND "${Python3_EXECUTABLE}" "${MDL_MANIFEST_SCRIPT}"
               --config "${GEN_CONFIG}" -o "${GEN_RHAL}"
               --runner-library "${RUNNER_PLUGIN_NAME}"
               ${MDL_GEN_MANIFEST_ARGS}
-      DEPENDS "${GEN_CONFIG}" "${MDL_MANIFEST_SCRIPT}"
+      DEPENDS "${GEN_CONFIG}" "${MDL_MANIFEST_SCRIPT}" ${_mtp_manifest_deps}
       COMMENT "[${MDL_NAME}] Generating ${MDL_NAME}.mlir (RHAL manifest)"
       VERBATIM
     )
@@ -1161,10 +1168,15 @@ function(buddy_add_model)
     if(MDL_VERIFY_ROWS)
       list(APPEND OBJ_FILES "${BIN}/forward_verify.o" "${BIN}/subgraph_verify.o")
     endif()
+    if(MDL_MTP)
+      foreach(_graph IN LISTS _mtp_graphs)
+        list(APPEND OBJ_FILES "${BIN}/forward_${_graph}.o" "${BIN}/subgraph_${_graph}.o")
+      endforeach()
+    endif()
     if(MDL_VARIANT STREQUAL "w4g32")
       list(APPEND OBJ_FILES "${BIN}/${MDL_W4_KERNELS}_kernels.o")
     endif()
-    if(MDL_PREFILL_IME)
+    if(MDL_PREFILL_IME OR MDL_MTP)
       list(APPEND OBJ_FILES "${BIN}/k3_kernels_ime.o")
     endif()
   endif()
@@ -1379,6 +1391,13 @@ function(buddy_add_model)
         list(APPEND OBJ_FILES
           "${MDL_BUILD_DIR}/forward_verify.o" "${MDL_BUILD_DIR}/subgraph_verify.o")
       endif()
+      if(MDL_MTP)
+        foreach(_graph IN LISTS _mtp_graphs)
+          list(APPEND OBJ_FILES
+            "${MDL_BUILD_DIR}/forward_${_graph}.o"
+            "${MDL_BUILD_DIR}/subgraph_${_graph}.o")
+        endforeach()
+      endif()
     endif()
 
   else()
@@ -1461,6 +1480,10 @@ function(buddy_add_model)
         list(APPEND _IMPORT_PAYLOAD_FILES "${BIN}/${_payload}")
         list(APPEND MDL_EXTRA_STAGE4_DEPS "${BIN}/${_payload}")
       endforeach()
+      if(MDL_MTP)
+        list(APPEND _IMPORT_PAYLOAD_FILES
+          "${BIN}/mtp-w4g32-f32.data" "${BIN}/mtp-w4g32-q4.data")
+      endif()
       add_custom_command(
         OUTPUT "${IMPORT_STAMP}"
         BYPRODUCTS ${_IMPORT_PAYLOAD_FILES}
@@ -1502,6 +1525,13 @@ function(buddy_add_model)
           list(APPEND MLIR_COMPILE_DEPS
             "${MLIR_SRC}/forward_verify-w4g32.mlir"
             "${MLIR_SRC}/subgraph0_verify-w4g32.mlir")
+        endif()
+        if(MDL_MTP)
+          foreach(_graph IN LISTS _mtp_graphs)
+            list(APPEND MLIR_COMPILE_DEPS
+              "${MLIR_SRC}/forward_${_graph}-w4g32.mlir"
+              "${MLIR_SRC}/subgraph0_${_graph}-w4g32.mlir")
+          endforeach()
         endif()
       endif()
     endif()
@@ -1547,7 +1577,7 @@ function(buddy_add_model)
       # ── Stage 2: MLIR → .o via compile_pipeline.py ───────────────────────
       # "prefill_ime": the IME kernels go through buddy-translate.
       set(_mdl_tools buddy-opt)
-      if(MDL_PREFILL_IME)
+      if(MDL_PREFILL_IME OR MDL_MTP)
         list(APPEND _mdl_tools buddy-translate)
       endif()
       add_custom_command(
@@ -1625,7 +1655,7 @@ function(buddy_add_model)
   if(MDL_ARENA)
     list(APPEND _mdl_runtime_srcs "${BUDDY_SOURCE_DIR}/runtime/arena/BuddyArena.c")
   endif()
-  if(MDL_PREFILL_IME OR MDL_IME)
+  if(MDL_PREFILL_IME OR MDL_IME OR MDL_MTP)
     # The IME prefill tiles read their activations from the A100 TCM, the
     # IME convolutions of "ime" (models/yolov8) weights.
     list(APPEND _mdl_runtime_srcs

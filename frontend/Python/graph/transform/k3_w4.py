@@ -67,6 +67,7 @@ from ..operation import (
     AddMMOp,
     AmaxOp,
     CacheAttentionOp,
+    CacheUpdateOp,
     CallExternalOp,
     CausalConv1dOp,
     DivOp,
@@ -311,12 +312,14 @@ class _Rewriter:
         router_bf16=False,
         moe_ime=False,
         few=False,
+        mtp=False,
     ):
         self.g = graph
         self.merge_pairs = merge_pairs
         self.router_bf16 = router_bf16
         self.moe_ime = moe_ime
         self.few = few
+        self.mtp = mtp
         self.f32_routers = []  # replaced by bf16 copies (rewrite_moe)
         self.m = m
         self.threads = threads
@@ -345,7 +348,8 @@ class _Rewriter:
     def kernel_spec(self, kind, m, k, ns, bias, ime=False):
         if self.few and kind not in ("plain", "multi"):
             raise ValueError(f"k3_w4: {kind} has no few-row kernel")
-        return kernel_spec(kind, m, k, ns, bias, self.threads, ime, self.few)
+        few = self.few and (not self.mtp or m == self.m)
+        return kernel_spec(kind, m, k, ns, bias, self.threads, ime, few)
 
     def add_param(self, name, array: numpy.ndarray, dtype: TensorDType):
         """A new parameter, after the existing ones (the importer binds
@@ -373,7 +377,11 @@ class _Rewriter:
         the matrix engine."""
         tiles, ime = packed
         self.set_param(name, tiles, TensorDType.Int8)
-        on_ime = self.use_ime and rows == self.m and rows % IME_ROWS == 0
+        on_ime = (
+            self.use_ime
+            and (rows == self.m or (self.mtp and rows % self.m == 0))
+            and rows % IME_ROWS == 0
+        )
         if on_ime:
             self.ime_weights.add(name)
         if name in self.ime_weights:
@@ -848,19 +856,34 @@ class _Rewriter:
     def rewrite_plain(self):
         """Every other Linear -> one "plain" kernel, with the rows of its
         input (the lm_head of a prefill chunk sees its last row only)."""
+        shared = {}
         for node in list(self.g.body):
-            if not isinstance(node, MatmulOp) or not self.is_linear(node):
+            if not isinstance(node, MatmulOp):
+                continue
+            weight_name = str(node.args[1])
+            packed = shared.get(weight_name)
+            if packed is None and not self.is_linear(node):
                 continue
             if node.name in self.keep_f32:
                 continue
-            w = str(node.args[1])
-            W = self.weight(w)
-            kdim, n = W.shape
             rows = list(node.tensor_meta["shape"])[0]
             lhs = str(node.args[0])
             self.unlink(node)
             node._parents = []
-            w, ime = self.set_weights(w, self.pack_q4(W), rows)
+            if packed is None:
+                weight = self.weight(weight_name)
+                kdim, n = weight.shape
+                w, ime = self.set_weights(
+                    weight_name, self.pack_q4(weight), rows
+                )
+                if self.mtp:
+                    shared[weight_name] = (rows, kdim, n, w, ime)
+            else:
+                packed_rows, kdim, n, w, ime = packed
+                if rows != packed_rows:
+                    raise ValueError(
+                        "k3_w4: shared MTP projection has different row counts"
+                    )
             spec = self.kernel_spec("plain", rows, kdim, [n], False, ime)
             if rows == 1 and self.m > 1:
                 # the lm_head of a prefill chunk: computed only when the
@@ -1122,6 +1145,32 @@ class _Rewriter:
                 gi = self.g.node_table[c]
                 if isinstance(gi, GetItemOp) and gi.args[1] in (1, 2):
                     gi._arguments = [gi.args[0], gi.args[1] + 1]
+
+    def rewrite_cache_update(self):
+        for node in list(self.g.body):
+            if not isinstance(node, CacheUpdateOp):
+                continue
+            args = [str(arg) for arg in node.args]
+            key, value, kc, vc, pos = map(self._shape, args)
+            if len(kc) != 4 or kc[0] != 1 or kc != vc:
+                raise ValueError(
+                    "k3_w4: cache_update needs matching [1, Hkv, L, D] caches"
+                )
+            _, heads, context, dim = kc
+            rows = pos[0]
+            if pos != [rows] or key != [rows, heads * dim] or value != key:
+                raise ValueError(
+                    "k3_w4: cache_update has incompatible row and position shapes"
+                )
+            spec = {
+                "name": f"k3_kv_update_m{rows}_h{heads}_c{context}_d{dim}",
+                "kind": "kv_update",
+                "m": rows,
+                "heads": heads,
+                "ctx": context,
+                "dim": dim,
+            }
+            self._call_for(node, spec, args, written=(2, 3))
 
     def rewrite_qk_norm_rope(self):
         """buddy::qk_norm_rope (frontend cache_attention.py: the per-head
@@ -1678,6 +1727,7 @@ def k3_w4_rewrite(
     router_bf16: bool = False,
     moe_ime: bool = False,
     few: bool = False,
+    mtp: bool = False,
 ) -> list:
     """Rewrite the Linear layers and attention of `graph` (m rows per call,
     start position in the graph input `pos_input`) to kernel calls; the
@@ -1715,14 +1765,20 @@ def k3_w4_rewrite(
         router_bf16=router_bf16,
         moe_ime=moe_ime,
         few=few,
+        mtp=mtp,
     )
     rw.mark_moe_routers()
-    rw.rewrite_qkv()
+    # The MTP KV graphs only use K and V; keep their packed weights in
+    # separate parameters that also appear in the draft graph.
+    if not mtp:
+        rw.rewrite_qkv()
     rw.rewrite_glu()
     rw.rewrite_moe()
     rw.rewrite_plain()
     rw.rewrite_attention(pos_input)
     rw.rewrite_cache_attention()
+    if mtp:
+        rw.rewrite_cache_update()
     rw.rewrite_qk_norm_rope()
     rw.rewrite_gated_delta_rule()
     rw.rewrite_causal_conv1d()
@@ -4260,6 +4316,35 @@ def _attn_epilogue(fn, a, outs):
     func.ReturnOp([a["o"], a["lse"], kco, vco])
 
 
+def _kv_update_fn(ty, spec):
+    """Write each normalized K and projected V row into the given cache."""
+    rows, heads, context, dim = (spec[k] for k in ("m", "heads", "ctx", "dim"))
+    cache = _memref([1, heads, context, dim], ty.f32)
+    fn = _Fn(
+        spec["name"],
+        [ty.mat, ty.mat, ty.cache, ty.cache, ty.pos],
+        [cache, cache],
+    )
+    key, value, k_cache, v_cache, position = fn.args
+    lane = _vec(dim, ty.f32)
+    with ir.InsertionPoint(fn.entry):
+        body, (row, head) = _parallel(fn, [fn.idx(rows), fn.idx(heads)])
+        with ir.InsertionPoint(body):
+            src = [row, _muli(head, fn.idx(dim))]
+            pos = arith.IndexCastOp(
+                ty.index, memref.LoadOp(position, [row]).result
+            ).result
+            dst = [fn.idx(0), head, pos, fn.idx(0)]
+            for projected, stored in ((key, k_cache), (value, v_cache)):
+                vector.StoreOp(
+                    vector.LoadOp(lane, projected, src).result, stored, dst
+                )
+            scf.ReduceOp([], 0)
+        func.ReturnOp(
+            [memref.CastOp(cache, x).result for x in (k_cache, v_cache)]
+        )
+
+
 def _decode_heads_per_item(spec) -> int:
     """Heads per work item of _attn_decode_fn: the fewest heads of one KV
     group (a divisor of heads / kv_heads) for which there are no more work
@@ -6768,6 +6853,8 @@ def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
                 _hcpg_fn(ty, s)
             elif s["kind"] == "qknr":
                 _qknr_fn(ty, s)
+            elif s["kind"] == "kv_update":
+                _kv_update_fn(ty, s)
             elif s["kind"] == "attn":
                 if s["m"] <= 4 and not ime:
                     _attn_decode_vir_fn(ty, s)

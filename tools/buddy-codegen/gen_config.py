@@ -1067,6 +1067,24 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
     fp16_optimizations = derive_fp16_optimizations(spec, variant)
 
     shape = derive_shapes(hf, spec)
+    mtp = spec.get("mtp", False)
+    if type(mtp) is not bool:
+        raise ValueError("mtp must be a boolean")
+    if mtp or "mtp_vocab" in spec:
+        if verify_rows is None:
+            raise ValueError("mtp and mtp_vocab require verify_rows")
+        if not mtp:
+            raise ValueError("mtp_vocab requires mtp to be enabled")
+        vocab = shape["vocab_size"]
+        mtp_vocab = spec.get("mtp_vocab", vocab)
+        if (
+            type(mtp_vocab) is not int
+            or not 0 < mtp_vocab <= vocab
+            or mtp_vocab % 128
+        ):
+            raise ValueError(
+                f"mtp_vocab must be a positive multiple of 128 up to {vocab}, got {mtp_vocab!r}"
+            )
     tokens = derive_tokens(hf, spec)
     for phase, options in derive_attention_optimizations(hf, spec).items():
         fp16_optimizations.setdefault(phase, {}).update(options)
@@ -1079,6 +1097,10 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
     prefill_chunk = derive_prefill_chunk(
         spec, shape, tiered_kv_cache["enabled"]
     )
+    if mtp and (not prefill_chunk or prefill_chunk % W4G32_IME_ROWS):
+        raise ValueError(
+            f"MTP prefill needs a chunk that is a positive multiple of {W4G32_IME_ROWS}"
+        )
     param_counts = (
         w4g32_param_counts(
             hf,
@@ -1179,6 +1201,7 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
         # >0: forward_prefill takes this many prompt tokens per call
         "prefill_chunk": prefill_chunk,
         **({"verify_rows": verify_rows} if verify_rows is not None else {}),
+        **({"mtp": True, "mtp_vocab": mtp_vocab} if mtp else {}),
         "cpp_types": {
             "kv": ELEMENT_TYPE_CPP[kv_type],
             "logits": ELEMENT_TYPE_CPP[precision["logits_type"]],
@@ -1204,7 +1227,8 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
                     {
                         "k3_kernels": (
                             "kernels_a100"
-                            if derive_prefill_ime(spec, variant, prefill_chunk)
+                            if mtp
+                            or derive_prefill_ime(spec, variant, prefill_chunk)
                             else "kernels"
                         )
                     }
@@ -1218,7 +1242,7 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
                 ),
                 **(
                     {"k3_kernels_ime": "kernels_ime"}
-                    if derive_prefill_ime(spec, variant, prefill_chunk)
+                    if mtp or derive_prefill_ime(spec, variant, prefill_chunk)
                     else {}
                 ),
                 **(
@@ -1227,6 +1251,18 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
                         "subgraph_verify": "subgraph_decode",
                     }
                     if verify_rows is not None
+                    else {}
+                ),
+                **(
+                    {
+                        "forward_mtp_draft": "standard",
+                        "subgraph_mtp_draft": "subgraph_decode",
+                        "forward_mtp_kv": "standard",
+                        "subgraph_mtp_kv": "subgraph_decode",
+                        "forward_mtp_prefill": "standard",
+                        "subgraph_mtp_prefill": "subgraph",
+                    }
+                    if mtp
                     else {}
                 ),
             },

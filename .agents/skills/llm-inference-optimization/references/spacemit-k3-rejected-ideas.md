@@ -41,21 +41,15 @@ DeepSeek-R1-1.5B `w4g32`, October 2026.
   every layer of token t+1 depends on token t, chosen from token t's
   logits; only speculative decoding gets around this.
 
-## Speculative decoding (evaluated, not built)
+## N-gram prompt lookup
 
-- Verification with the RVV multi-row tiles is a loss: 4 rows cost 2.2-2.5x
-  one row and 8 rows 4.3-4.8x (compute-bound), while one row is
-  bandwidth-bound.
 - Prompt lookup (n-gram 3..1, up to 7 drafts) on greedy outputs of 5
   realistic prompts: 1.31 tokens per step on 512-token outputs, 1.51 on
   outputs up to 1536 tokens (writing code 1.2-1.9, editing code 1.15-1.34,
   summarizing 1.4-1.6, math 1.4-1.5, open questions 1.15-1.27). A Chinese
   prompt reached 3.4 only because the model looped; excluded.
-- With an 8-row IME verification kernel (estimated 1.2-1.3x a decode step,
-  not measured): 1.15-1.3x decode. Needs that kernel, an IME copy of the LM
-  head (+131 MB), a verification graph and runtime support; output differs
-  from plain decode (fp16 IME). Next step if resumed: build and time the
-  8-row IME kernel; drop the idea if verification costs 1.5x or more.
+- This acceptance rate falls below the measured Qwen4 MTP break-even point.
+  MTP measurements are in `spacemit-k3-moe-decode.md`.
 
 ## Prefill
 

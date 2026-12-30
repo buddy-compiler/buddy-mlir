@@ -3,8 +3,8 @@
 The text decoder of Qwen4-35B-A3B runs on the 8 A100 cores of a SpacemiT K3
 with the `w4g32` variant of [K3DeepSeekR1.md](K3DeepSeekR1.md): int4
 weights with one f16 scale per 32 rows, kernels generated per shape by
-`import_model.py`. Prompts are text; the vision encoder and the MTP layer
-are not built.
+`import_model.py`. Prompts are text. The default build uses the ordinary
+text decoder with optional MTP support in a separate specification.
 
 The decoder has 40 layers: 30 Gated DeltaNet (linear attention) layers and
 10 sparse-attention layers, each followed by a MoE block of 256 experts (8
@@ -65,6 +65,45 @@ from the disk); `buddy-cli` extracts it on its first run (~44 GB of disk).
 The weights and the arena of a 512-token prefill call (7.7 GB, faulted in
 when the model loads: `arena_prefault_mb` of the spec) take ~30 GB of the
 board's 32 GB.
+
+### Speculative decoding with MTP
+
+Use `models/qwen4_moe/specs/k3_w4g32_mtp2.json` in the build command above
+to bundle the verification graph, MTP layer, and weights. The full RAX
+package is 44.05 GB. Enable two drafts in a single request or in the REPL:
+
+```bash
+buddy-cli --model qwen4_moe.rax --draft-tokens 2 --prompt "..."
+buddy-cli --model qwen4_moe.rax --draft-tokens 2 --interactive
+```
+
+`--draft-tokens` defaults to 0. The draft layer proposes tokens using the
+main model's embeddings and a 131072-row prefix of its LM head. The
+main model verifies the two drafts together with the confirmed token in
+one three-row graph. The runtime commits only the accepted prefix and
+repairs the draft K/V cache before the next round. Perplexity uses
+ordinary decoding.
+
+For each request, MTP switches to ordinary decoding when the last 64
+verification rounds average fewer than 1.6 committed tokens per round.
+The measured break-even point was about 1.80. The lower threshold gives
+acceptance time to recover from short dips. With `BUDDY_QWEN4_TIMING=1`,
+the runner reports the verification and draft timings and the window
+that triggered any switch.
+
+On a K3 with 8 A100 cores, each of 12 prompts was run once in each mode
+with greedy decoding and reasoning disabled. The output token IDs
+matched. The lowest sampled available memory was 1.21 GiB with MTP.
+
+| Prompts | Decode speedup | Including prefill |
+| --- | ---: | ---: |
+| Code | 1.42× | 1.34× |
+| Math | 1.53× | 1.42× |
+| Summary | 1.32× | 1.15× |
+| Chat | 1.02× | 1.02× |
+| Mean | 1.32× | 1.23× |
+
+Two chat prompts ran about 2% slower with MTP.
 
 ## How it works
 

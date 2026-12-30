@@ -65,5 +65,5 @@ Per head and key the cost is now dominated by the `vfredusum` (~28 ns).
   halves = 8 items, 146 -> 129 us at position 900 but slower at positions 63
   and 320.
 - f16 KV cache: halves KV reads; a few percent at long contexts only.
-- Speculative decoding: see `spacemit-k3-rejected-ideas.md` (evaluated,
-  needs an 8-row IME verification kernel first).
+- Qwen4 MTP speculative decoding measurements are in
+  `spacemit-k3-moe-decode.md`.

@@ -47,12 +47,18 @@
 #
 # ===---------------------------------------------------------------------------
 
+import json
 import math
+from pathlib import Path
 
 import numpy
 import torch
 import torch.nn.functional as F
-from buddy.compiler.cache_attention import cache_attention, qk_norm_rope
+from buddy.compiler.cache_attention import (
+    cache_attention,
+    cache_update,
+    qk_norm_rope,
+)
 from buddy.compiler.hyper_connection import (
     group_rms_norm,
     hc_mix,
@@ -215,7 +221,7 @@ def _conv_taps(conv) -> torch.Tensor:
 
 
 class Qwen4Step(nn.Module):
-    def __init__(self, model, max_token_len: int):
+    def __init__(self, model, max_token_len: int, *, return_hidden=False):
         super().__init__()
         self.model = model
         self.tc = model.config
@@ -226,6 +232,7 @@ class Qwen4Step(nn.Module):
                 f"not attend to every position"
             )
         self.max_token_len = max_token_len
+        self.return_hidden = return_hidden
         self.specs = state_specs(self.tc, max_token_len)
         tc = self.tc
         self.rotary_dim = int(
@@ -473,10 +480,220 @@ class Qwen4Step(nn.Module):
             model.hyper_connection_mixer, last, self.mixer_norm
         )
         logits = self.model.lm_head(last).view(1, 1, -1)
+        if self.return_hidden:
+            return (logits, *out_state, hidden)
         return (logits, *out_state)
 
     def initial_state(self, dtype=torch.float32) -> list[torch.Tensor]:
         return [torch.zeros(shape, dtype=dtype) for _, shape in self.specs]
+
+
+class Qwen4MtpWeights(nn.Module):
+    """Checkpoint tensors for the single text MTP layer."""
+
+    def __init__(self, config):
+        super().__init__()
+        from transformers.models.qwen4_moe import modeling_qwen4_moe as qwen4
+
+        index = next(
+            i
+            for i, kind in enumerate(config.layer_types)
+            if kind != "linear_attention" and i + 1 not in config.ple_layer_ids
+        )
+        self.layers = nn.ModuleList(
+            [qwen4.Qwen4MoeTextDecoderLayer(config, index)]
+        )
+        self.hyper_connection_mixer = qwen4.Qwen4MoeTextGatedResidual(
+            config, use_combine=False
+        )
+        self.pre_fc_norm_hidden = qwen4.Qwen4MoeTextRMSNorm(
+            config.hc_count * config.hidden_size, eps=config.rms_norm_eps
+        )
+        self.pre_fc_norm_embedding = qwen4.Qwen4MoeTextRMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
+        )
+        self.fc_hidden = nn.Linear(
+            config.hidden_size, config.hidden_size, bias=False
+        )
+        self.fc_embedding = nn.Linear(
+            config.hidden_size, config.hidden_size, bias=False
+        )
+
+
+def load_mtp(model_path, config):
+    """Load only the MTP tensors from the main checkpoint's safetensors."""
+    from safetensors import safe_open
+
+    path = Path(model_path)
+    with torch.device("meta"):
+        mtp = Qwen4MtpWeights(text_config_of(config))
+    required = {f"mtp.{name}" for name in mtp.state_dict()}
+    index = path / "model.safetensors.index.json"
+    if index.is_file():
+        weight_map = json.loads(index.read_text())["weight_map"]
+    else:
+        with safe_open(path / "model.safetensors", framework="pt") as shard:
+            weight_map = dict.fromkeys(shard.keys(), "model.safetensors")
+    if missing := required - weight_map.keys():
+        raise ValueError(
+            f"Qwen4 MTP checkpoint is missing: {', '.join(sorted(missing))}"
+        )
+    by_file = {}
+    for name in sorted(required):
+        by_file.setdefault(weight_map[name], []).append(name)
+    weights = {}
+    for filename, names in by_file.items():
+        with safe_open(path / filename, framework="pt") as shard:
+            for name in names:
+                weights[name.removeprefix("mtp.")] = shard.get_tensor(
+                    name
+                ).float()
+    mtp.load_state_dict(weights, assign=True)
+    return mtp.eval()
+
+
+class Qwen4MtpStep(nn.Module):
+    """Draft from the target streams at t and the embedding of token t + 1."""
+
+    _attention = Qwen4Step._attention
+    _hyper_in = Qwen4Step._hyper_in
+    _moe = Qwen4Step._moe
+
+    def __init__(self, weights, config, max_token_len: int):
+        super().__init__()
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import (
+            Qwen4MoeTextRotaryEmbedding,
+        )
+
+        self.weights = weights
+        self.tc = config
+        self.kv_shape = (
+            1,
+            config.num_key_value_heads,
+            max_token_len,
+            config.head_dim,
+        )
+        layer = weights.layers[0]
+
+        def scale(norm):
+            return (1.0 + norm.weight.detach().float()).contiguous()
+
+        self.register_buffer(
+            "inv_freq", Qwen4MoeTextRotaryEmbedding(config).inv_freq
+        )
+        self.register_buffer("q_norm0", scale(layer.self_attn.q_norm))
+        self.register_buffer("k_norm0", scale(layer.self_attn.k_norm))
+        self.register_buffer(
+            "attn_norm", scale(layer.attn_hyper_connection.hc_norm)
+        )
+        self.register_buffer(
+            "mlp_norm", scale(layer.mlp_hyper_connection.hc_norm)
+        )
+        self.register_buffer(
+            "mixer_norm", scale(weights.hyper_connection_mixer.hc_norm)
+        )
+        self.register_buffer("embed_norm", scale(weights.pre_fc_norm_embedding))
+        self.register_buffer("stream_norm", scale(weights.pre_fc_norm_hidden))
+        shared = layer.mlp.shared_expert
+        self.register_buffer(
+            "shared_gate_up0",
+            torch.cat(
+                (
+                    shared.gate_proj.weight.detach(),
+                    shared.up_proj.weight.detach(),
+                )
+            ),
+        )
+
+    def initial_state(self):
+        return torch.zeros(self.kv_shape), torch.zeros(self.kv_shape)
+
+    def _inputs(self, embeds, streams, pos):
+        weights = self.weights
+        rows, width = embeds.shape
+        groups, eps = self.tc.hc_count, self.tc.rms_norm_eps
+        # Normalize over all streams together, then project each stream
+        # independently with the same hidden-to-hidden weight.
+        hidden = group_rms_norm(streams, self.stream_norm, eps, 1)
+        hidden = hidden.view(rows * groups, width)
+        if 1 < rows <= 3:
+            # Each token has four streams. Reuse the four-row projection
+            # used by the draft graph for each token of a short KV update.
+            weight = weights.fc_hidden.weight.t()
+            hidden = torch.cat(
+                [
+                    hidden[row * groups : (row + 1) * groups] @ weight
+                    for row in range(rows)
+                ]
+            )
+        else:
+            hidden = weights.fc_hidden(hidden)
+        embedding = group_rms_norm(embeds, self.embed_norm, eps, 1)
+        embedding = weights.fc_embedding(embedding)
+        hidden = (
+            hidden.view(rows, groups, width) + embedding[:, None]
+        ).flatten(1)
+        freqs = pos.float().view(-1, 1) * self.inv_freq.view(1, -1)
+        rotary = torch.cat((freqs, freqs), dim=-1)
+        return hidden, rotary.cos(), rotary.sin()
+
+    def forward(self, embeds, streams, cache_position, k_cache, v_cache):
+        x, cos, sin = self._inputs(embeds, streams, cache_position)
+        layer = self.weights.layers[0]
+        mixed, inject = self._hyper_in(
+            layer.attn_hyper_connection, x, self.attn_norm
+        )
+        y, k_cache, v_cache = self._attention(
+            0,
+            layer.self_attn,
+            mixed,
+            cos,
+            sin,
+            cache_position,
+            k_cache,
+            v_cache,
+        )
+        x = hc_post(x, y, inject)
+        mixed, inject = self._hyper_in(
+            layer.mlp_hyper_connection, x, self.mlp_norm
+        )
+        x = hc_post(x, self._moe(0, layer.mlp, mixed), inject)
+        mixed, _ = self._hyper_in(
+            self.weights.hyper_connection_mixer, x, self.mixer_norm
+        )
+        return x, mixed, k_cache, v_cache
+
+
+class Qwen4MtpKv(nn.Module):
+    """Update only the K/V cache from known target rows."""
+
+    def __init__(self, step):
+        super().__init__()
+        self.step = step
+
+    def forward(self, embeds, streams, cache_position, k_cache, v_cache):
+        step = self.step
+        layer = step.weights.layers[0]
+        attn = layer.self_attn
+        x, cos, sin = step._inputs(embeds, streams, cache_position)
+        mixed, _ = step._hyper_in(
+            layer.attn_hyper_connection, x, step.attn_norm
+        )
+        rows = embeds.shape[0]
+        # The unused query is a constant. Use the same key normalization
+        # and rotary implementation as the graph that drafts.
+        _, _, key = qk_norm_rope(
+            embeds.new_zeros((rows, 2 * attn.head_dim)),
+            attn.k_proj(mixed),
+            step.k_norm0,
+            step.k_norm0,
+            cos,
+            sin,
+            attn.k_norm.eps,
+        )
+        return cache_update(
+            key, attn.v_proj(mixed), k_cache, v_cache, cache_position
+        )
 
 
 def verify_result_roles(specs):

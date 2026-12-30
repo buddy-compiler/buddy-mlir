@@ -46,6 +46,7 @@ def gen_manifest(
     runner_library: str | None = None,
     model_library: str | None = None,
     version: str = "0.1.0",
+    qwen4_abi: dict | None = None,
 ) -> str:
     """Generate the complete RHAL .mlir manifest text."""
     out = StringIO()
@@ -105,7 +106,19 @@ def gen_manifest(
         p(f'                         uri = "file:{fname}"}}')
     # Further files a model's session loads after its weights, in this order
     # (config["extra_constants"]: the n-gram table of models/qwen4_moe).
-    for w in config.get("extra_constants", []):
+    extras = config.get("extra_constants", [])
+    if config.get("mtp"):
+        if qwen4_abi is None or "mtp" not in qwen4_abi:
+            raise ValueError(
+                "Qwen4 MTP manifest needs the imported qwen4_abi.json"
+            )
+        draft = qwen4_abi["mtp"]["weights"]
+        extras = [
+            *extras,
+            {"tag": "mtp_f32", "mlir_type": "f32", **draft["f32"]},
+            {"tag": "mtp_q4", "mlir_type": "i8", **draft["q4"]},
+        ]
+    for w in extras:
         p(f'  rhal.constant @{w["tag"]} {{id = 1 : i32, storage = "external",')
         p(
             f"                         type = tensor<{w['num_elements']}x"
@@ -260,18 +273,26 @@ def main():
         default="0.1.0",
         help="RAX module version string (usually the CLI release version).",
     )
+    parser.add_argument(
+        "--qwen4-abi", help="Imported ABI with MTP weight sizes"
+    )
     args = parser.parse_args()
 
     with open(args.config) as f:
         config = json.load(f)
 
     try:
+        qwen4_abi = None
+        if args.qwen4_abi is not None:
+            with open(args.qwen4_abi) as f:
+                qwen4_abi = json.load(f)
         mlir_text = gen_manifest(
             config,
             dep_shared_libs=args.dep_shared_lib,
             runner_library=args.runner_library,
             model_library=args.model_library,
             version=args.version,
+            qwen4_abi=qwen4_abi,
         )
     except (ValueError, RuntimeError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)

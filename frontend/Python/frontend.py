@@ -471,6 +471,7 @@ class DynamoCompiler:
             "hc_mix_inject.default": HCMixInjectOp,
             "hc_post.default": HCPostOp,
             "cache_attention.default": CacheAttentionOp,
+            "cache_update.default": CacheUpdateOp,
             "qk_norm_rope.default": QKNormRopeOp,
             "unbind.int": UnbindOp,
             # Batched matrix operations

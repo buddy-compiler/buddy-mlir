@@ -80,6 +80,30 @@ def _(q, k, v, k_cache, v_cache, pos, scale):
     )
 
 
+@torch.library.custom_op("buddy::cache_update", mutates_args=())
+def cache_update(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    position: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Write projected [rows, heads * dim] K/V at the supplied positions."""
+    _, heads, _, dim = k_cache.shape
+    rows = key.shape[0]
+    key = key.view(rows, heads, dim).transpose(0, 1).unsqueeze(0)
+    value = value.view(rows, heads, dim).transpose(0, 1).unsqueeze(0)
+    return (
+        k_cache.index_copy(2, position, key),
+        v_cache.index_copy(2, position, value),
+    )
+
+
+@cache_update.register_fake
+def _(key, value, k_cache, v_cache, position):
+    return k_cache.new_empty(k_cache.shape), v_cache.new_empty(v_cache.shape)
+
+
 # The preparation of q / k of a gated attention with per-head RMSNorm and
 # partial RoPE (Qwen3-Next, Qwen4-MoE), as one graph node:
 #

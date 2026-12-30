@@ -59,3 +59,21 @@ the attention items) -> lower with the residual fusion. Prefill also gained
   not help).
 - Barrier waits ~1.9 ms per token, mostly in gate / up: one expert per
   thread, ~16 us of imbalance per call.
+
+## Qwen4-35B-A3B MTP decode
+
+The `k3_w4g32_mtp2` specification verifies two drafts using a three-row
+target graph. Few-row RVV dense kernels share packed weights with decode,
+and the IME MoE kernels share the activation block. The runtime commits
+the accepted prefix and repairs the draft cache. Generic multi-row RVV
+tiles were slower to verify: four rows cost 2.2-2.5 ordinary steps and
+eight rows cost 4.3-4.8.
+
+The fallback threshold was calibrated on 8 A100 cores. Ordinary decode
+took about 97.6 ms per step and MTP took
+176.1 ms per round, giving a break-even point of about 1.80 tokens per
+round. The default falls back below a 1.6-token mean over 64 rounds.
+Across 12 greedy, reasoning-disabled prompts, the measured mean speedup
+was 1.32× in decode and 1.23× with prefill. All token IDs matched and the
+lowest available memory was 1.21 GiB. Chat averaged 1.02×.
+Two chat prompts ran about 2% slower with MTP.

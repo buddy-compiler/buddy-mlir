@@ -34,6 +34,7 @@
 #include "buddy/LLM/TextContainer.h"
 #include "buddy/runtime/core/ModelManifest.h"
 #include "buddy/runtime/llm/Perplexity.h"
+#include "buddy/runtime/llm/SpeculativeSession.h"
 #include "buddy/runtime/llm/TextGeneration.h"
 #include "buddy/runtime/models/ModelSession.h"
 
@@ -41,10 +42,14 @@
 
 using buddy::Text;
 
+#include <algorithm>
+#include <cmath>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -60,6 +65,68 @@ std::string reasoningEffort() {
   return env && *env ? std::string(env) : std::string("off");
 }
 
+constexpr int kMtpAcceptanceWindow = 64;
+
+#ifdef BUDDY_QWEN4_MOE_MTP
+std::vector<std::string> separateMtpWeights(ModelManifest &manifest) {
+  std::vector<std::string> paths(2);
+  for (const auto &constant : manifest.constants) {
+    if (constant.name != "mtp_f32" && constant.name != "mtp_q4")
+      continue;
+    const size_t index = constant.name == "mtp_f32" ? 0 : 1;
+    auto &weights = manifest.weightPaths;
+    const auto found = std::find(weights.begin(), weights.end(), constant.path);
+    if (constant.storage != rhal::rax::ConstantStorage_External ||
+        constant.path.empty() || !paths[index].empty() ||
+        found == weights.end())
+      throw std::runtime_error("Invalid Qwen4 MTP constant: " + constant.name);
+    paths[index] = constant.path;
+    weights.erase(found);
+  }
+  return paths;
+}
+
+double mtpMinTokensPerRound() {
+  const char *value = std::getenv("BUDDY_QWEN4_MIN_TOKENS_PER_ROUND");
+  if (!value)
+    return 1.6;
+  char *end = nullptr;
+  const double threshold = std::strtod(value, &end);
+  if (end == value || *end || !std::isfinite(threshold) || threshold < 0)
+    throw std::invalid_argument(
+        "BUDDY_QWEN4_MIN_TOKENS_PER_ROUND must be a finite nonnegative number");
+  return threshold;
+}
+#endif
+
+void reportGeneration(const GenerationResult &result,
+                      const SpeculativeSession *speculative, bool suppress,
+                      bool verbose = false) {
+  const bool timing = std::getenv("BUDDY_QWEN4_TIMING") != nullptr;
+  if (!suppress)
+    printStats(result, verbose);
+  else if (timing)
+    std::fprintf(stderr, "[Qwen4] generation prefill_ms=%.3f decode_ms=%.3f\n",
+                 result.prefillSecs * 1000.0, result.decodeSecs * 1000.0);
+  if (!speculative || (suppress && !timing))
+    return;
+  const auto &stats = speculative->stats();
+  const double perRound =
+      stats.rounds ? 1.0 + static_cast<double>(stats.accepted) / stats.rounds
+                   : 0;
+  const double rate =
+      result.decodeSecs > 0 ? result.generatedTokens / result.decodeSecs : 0;
+  std::fprintf(stderr,
+               "[Qwen4] speculation rounds=%ld drafts=%ld accepted=%ld "
+               "tokens_per_round=%.3f plain=%ld decode_tok_s=%.3f\n",
+               stats.rounds, stats.drafts, stats.accepted, perRound,
+               stats.plain, rate);
+  if (stats.disableRound)
+    std::fprintf(
+        stderr, "[Qwen4] MTP disabled round=%ld window=%d window_tokens=%d\n",
+        stats.disableRound, kMtpAcceptanceWindow, stats.disableWindowTokens);
+}
+
 // The REPL of the other runners (runInteractiveSession), with the Qwen4
 // scaffold tokens from tokenizeQwen4: each input line is one turn with the
 // current system prompt (no conversation history, no chat template).
@@ -67,7 +134,8 @@ void runInteractive(LLMSession &session, const std::string &vocabPath,
                     const RunConfig &cfg,
                     const std::vector<long long> &stopTokenIds,
                     buddy::Sampler &sampler, const TextCodec &codec,
-                    std::string &systemPrompt) {
+                    std::string &systemPrompt,
+                    const SpeculativeSession *speculative) {
   const bool suppress = cfg.suppressStats || cfg.streamJsonl;
 
   std::cerr << "\033[33;1mInteractive mode\033[0m (type :exit to quit)\n"
@@ -143,8 +211,7 @@ void runInteractive(LLMSession &session, const std::string &vocabPath,
         runGeneration(bufferedInput, session, vocabPath, cfg.maxNewTokens,
                       stopTokenIds, sampler, codec, suppress, cfg.streamJsonl);
 
-    if (!suppress)
-      printStats(result);
+    reportGeneration(result, speculative, suppress);
 
     bufferedInput.clear();
   }
@@ -157,9 +224,14 @@ void runInteractive(LLMSession &session, const std::string &vocabPath,
 
 void Qwen4MoeRunner::run(const RunConfig &cfgIn) {
   RunConfig cfg = cfgIn;
-  if (cfg.draftTokens)
+  if (cfg.draftTokens && !cfg.perplexityIdsPath.empty())
     throw std::runtime_error(
-        "this Qwen4 build does not support --draft-tokens");
+        "--draft-tokens cannot be combined with --perplexity");
+#ifndef BUDDY_QWEN4_MOE_MTP
+  if (cfg.draftTokens)
+    throw std::runtime_error("Qwen4 --draft-tokens requires a package built "
+                             "with k3_w4g32_mtp2.json");
+#endif
   const bool suppress = cfg.suppressStats || cfg.streamJsonl;
   if (!suppress)
     std::cerr << "\033[33;1mQwen4-MoE Inference (buddy-cli / "
@@ -180,6 +252,31 @@ void Qwen4MoeRunner::run(const RunConfig &cfgIn) {
   ModelManifest manifest;
   std::unique_ptr<ModelSession> session =
       ModelSession::createFromRax(cfg.raxPath, manifest);
+
+  LLMSession *generationSession = session.get();
+  SpeculativeSession *speculative = nullptr;
+#ifdef BUDDY_QWEN4_MOE_MTP
+  std::optional<MtpDrafter> drafter;
+  std::optional<SpeculativeSession> speculativeSession;
+  const auto mtpWeights = separateMtpWeights(manifest);
+  if (cfg.draftTokens) {
+    if (cfg.draftTokens != session->maxDrafts())
+      throw std::runtime_error("Qwen4 --draft-tokens must be 0 or " +
+                               std::to_string(session->maxDrafts()));
+    if (mtpWeights[0].empty() || mtpWeights[1].empty())
+      throw std::runtime_error(
+          "Qwen4 MTP weights are absent from the manifest. "
+          "Repack with k3_w4g32_mtp2.json.");
+    session->loadDraftWeights(mtpWeights);
+    // At 176.1 ms per round and 97.6 ms per ordinary step, the K3
+    // breaks even at about 1.80 tokens per round. A lower threshold
+    // gives acceptance time to recover from short dips.
+    speculative = &speculativeSession.emplace(
+        *session, drafter.emplace(*session), mtpMinTokensPerRound(),
+        kMtpAcceptanceWindow);
+    generationSession = speculative;
+  }
+#endif
   const std::string vocabPath =
       manifest.vocabPath.empty()
           ? (std::filesystem::path(manifest.soPath).parent_path() / "vocab.txt")
@@ -227,16 +324,15 @@ void Qwen4MoeRunner::run(const RunConfig &cfgIn) {
   buddy::Sampler sampler(cfg.samplerConfig);
 
   if (cfg.interactive) {
-    runInteractive(*session, vocabPath, cfg, stopTokenIds, sampler, codec,
-                   systemPrompt);
+    runInteractive(*generationSession, vocabPath, cfg, stopTokenIds, sampler,
+                   codec, systemPrompt, speculative);
     return;
   }
 
   GenerationResult result =
-      runGeneration(cfg.prompt, *session, vocabPath, cfg.maxNewTokens,
+      runGeneration(cfg.prompt, *generationSession, vocabPath, cfg.maxNewTokens,
                     stopTokenIds, sampler, codec, suppress, cfg.streamJsonl);
-  if (!suppress)
-    printStats(result, /*verbose=*/true);
+  reportGeneration(result, speculative, suppress, /*verbose=*/true);
 }
 
 } // namespace runtime
