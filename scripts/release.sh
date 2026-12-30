@@ -122,7 +122,7 @@ if [ -z "${IN_DOCKER:-}" ]; then
   git -C "${HOST_LLVM_SRC}" checkout -f "${LLVM_COMMIT}"
   git -C "${HOST_LLVM_SRC}" reset --hard HEAD
   git -C "${HOST_LLVM_SRC}" clean -fdx
-  "${REPO_ROOT}/scripts/apply_llvm_patches.sh" "${HOST_LLVM_SRC}"
+  "${REPO_ROOT}/scripts/_apply_llvm_patches.sh" "${HOST_LLVM_SRC}"
 
   # Containers on the default bridge cannot resolve mirrors.almalinux.org
   # (dnf fails with "Couldn't resolve host name"): on the x64 runner host,
@@ -190,6 +190,7 @@ if [ -z "${IN_DOCKER:-}" ]; then
     -e PY_TAG="${PY_TAG}" \
     -e BUDDY_PACKAGE_VERSION="${VERSION}" \
     -e LLVM_CACHE_MODE="${LLVM_CACHE_MODE}" \
+    -e SKIP_ARCHIVE="${SKIP_ARCHIVE:-0}" \
     -e BUDDY_HASH="${BUDDY_HASH}" \
     -e LLVM_HASH="${LLVM_HASH}" \
     -e MANYLINUX_TAG="${MANYLINUX_TAG}" \
@@ -481,7 +482,11 @@ EOF
     ccache -s || true
     cmake --build "${LLVM_BUILD_DIR}" --target install -j
     install_llvm_lit "${LLVM_INSTALL_DIR}"
-    package_llvm_install
+    if [ "${SKIP_ARCHIVE:-0}" = "1" ]; then
+      echo "Skipping LLVM archive packaging (SKIP_ARCHIVE=1)"
+    else
+      package_llvm_install
+    fi
     printf 'ready\n' > "${LLVM_STAMP_FILE}"
   }
 
@@ -565,10 +570,14 @@ EOF
   "$PYBIN" -m build --wheel --outdir "${ARTIFACT_DIR}" $PWD
   auditwheel repair "${ARTIFACT_DIR}"/buddy-${BUDDY_PACKAGE_VERSION}-${PYTHON_WHEEL_TAG}-linux_*.whl -w "${ARTIFACT_DIR}"
 
-  BUDDY_TAR_NAME="buddy-${BUDDY_PACKAGE_VERSION}-${ARTIFACT_SUFFIX}.tar.zst"
-  BUDDY_TAR_TMP="${BUDDY_BUILD_DIR}/${BUDDY_TAR_NAME}"
-  tar -C "${BUDDY_INSTALL_DIR}" -cf - . | zstd -q -19 --long=27 -T0 -o "${BUDDY_TAR_TMP}"
-  mv -f "${BUDDY_TAR_TMP}" "${ARTIFACT_DIR}/${BUDDY_TAR_NAME}"
+  if [ "${SKIP_ARCHIVE:-0}" = "1" ]; then
+    echo "Skipping Buddy archive packaging (SKIP_ARCHIVE=1)"
+  else
+    BUDDY_TAR_NAME="buddy-${BUDDY_PACKAGE_VERSION}-${ARTIFACT_SUFFIX}.tar.zst"
+    BUDDY_TAR_TMP="${BUDDY_BUILD_DIR}/${BUDDY_TAR_NAME}"
+    tar -C "${BUDDY_INSTALL_DIR}" -cf - . | zstd -q -19 --long=27 -T0 -o "${BUDDY_TAR_TMP}"
+    mv -f "${BUDDY_TAR_TMP}" "${ARTIFACT_DIR}/${BUDDY_TAR_NAME}"
+  fi
 
   # ---------------------------------------------------------------------------
   # Cache pruning and final summary

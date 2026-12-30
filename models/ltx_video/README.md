@@ -48,8 +48,10 @@ All of it runs on the board.
 | `specs/k3_ime_512x288.json` | the A100 cores of the SpacemiT K3 | matrix engine, `codegen/ltx_ime.py` |
 | `specs/bf16_512x288.json` | any RVV 1.0 CPU, VLEN 128 to 1024 | RVV, `codegen/ltx_kernels.py` |
 
-Everything else (norms, activations, softmax, ...) is RVV code in both. In
-the K3 build the runner moves the inference to the A100 cores by itself
+Only these products and the attention are kernels; `ltx_kernels.py` says what
+the compiler lacks for each of them. Everything else (norms, activations,
+rotary embedding, ...) is compiled from PyTorch to RVV by Linalg -> VIR. In the
+K3 build the runner moves the inference to the A100 cores by itself
 (`/proc/set_ai_thread`); reading the package and the encoder stay on the
 other cores.
 

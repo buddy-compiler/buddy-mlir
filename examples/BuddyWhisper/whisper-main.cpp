@@ -18,6 +18,8 @@
 //
 // ------------------------------------------------------------------------===//
 
+#include <CLI11.hpp>
+#include <algorithm>
 #include <buddy/Core/Container.h>
 #include <buddy/DAP/DAP.h>
 #include <buddy/LLM/TextContainer.h>
@@ -108,7 +110,11 @@ int findMaxIndex(const float *start, const float *end) {
 // Whisper Inference Main Entry
 // -----------------------------------------------------------------------------
 
-int main() {
+int main(int argc, char **argv) {
+  CLI::App app{"Whisper inference"};
+  int maxNewTokens = static_cast<int>(MaxTokenLength - 1);
+  app.add_option("--max-tokens", maxNewTokens, "Maximum generated tokens");
+  CLI11_PARSE(app, argc, argv);
 
   /// Print the title of this example.
   const std::string title = "Whisper Inference Powered by Buddy Compiler";
@@ -117,8 +123,8 @@ int main() {
   /// Define directories of vacabulary and parameter file.
   std::string whisperDir = WHISPER_EXAMPLE_PATH;
   std::string whisperBuildDir = WHISPER_EXAMPLE_BUILD_PATH;
-  const std::string vocabDir =  whisperDir + "/vocab.txt";
-  const std::string paramsDir =  whisperBuildDir + "/arg0.data";
+  const std::string vocabDir = whisperDir + "/vocab.txt";
+  const std::string paramsDir = whisperBuildDir + "/arg0.data";
 
   /// Initialize data containers
   //  - Result container
@@ -147,7 +153,9 @@ int main() {
   //  - Find and append the generated token.
   //  - Continue iterating until the terminal condition is met.
 
-  for (size_t i = 0; i < MaxTokenLength - 1; i++) {
+  const size_t maxGeneratedTokens =
+      static_cast<size_t>(std::max(0, maxNewTokens));
+  for (size_t i = 0; i < MaxTokenLength - 1 && i < maxGeneratedTokens; i++) {
     const auto inferenceStart = std::chrono::high_resolution_clock::now();
     // Execute the forward pass of the model.
     _mlir_ciface_forward(resultContainer, &paramsContainer, &audioInput,
