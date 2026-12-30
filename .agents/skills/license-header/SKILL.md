@@ -15,6 +15,9 @@ python3 $S --fix <new or changed files>   # aligns, reports the rest
 python3 $S <new or changed files>         # must print nothing
 ```
 
+`--fix` changes a file only if its first line names a file and the license
+follows; it reports what it does not recognize and leaves it alone.
+
 Run it on the files of your change only; many old files differ from this
 format, and aligning them does not belong in an unrelated PR.
 
