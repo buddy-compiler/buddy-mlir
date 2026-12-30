@@ -25,9 +25,12 @@
 import contextlib
 import ctypes
 import ctypes.util
+import functools
 import operator
 import os
 import platform
+import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +43,7 @@ from torch._functorch.aot_autograd import aot_module_simplified
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from .graph import DeviceType, Graph, NodeType, TensorDType
+from .graph.graph import _validate_partial_matmul_vector_config
 from .graph.operation import *
 from .graph.source_meta import extract_source_meta
 from .graph.transform import (
@@ -61,6 +65,120 @@ EXTERNAL_CALL_TRANSFORM_GROUPS = {
 EXTERNAL_CALL_GROUP_LIBS = {
     "rng": "libbuddy_external_rng",
 }
+
+
+class _RiscvHwprobePair(ctypes.Structure):
+    _fields_ = [("key", ctypes.c_int64), ("value", ctypes.c_uint64)]
+
+
+def _riscv_isa_has_ratified_v(isa: str) -> bool:
+    """Return True when a /proc/cpuinfo ISA string advertises RVV 1.0."""
+    tokens = [tok for tok in isa.strip().lower().split("_") if tok]
+    if not tokens or "xtheadvector" in tokens:
+        return False
+    base = tokens[0]
+    if not re.fullmatch(r"rv64([a-z](\d+p\d+)?)+", base):
+        return False
+    for ext, ver in re.findall(r"([a-z])(\d+p\d+)?", base[4:]):
+        if ext == "v":
+            if not ver:
+                return True
+            major = int(ver.split("p", 1)[0])
+            return major >= 1
+    return False
+
+
+def _riscv_isa_extensions(isa: str) -> frozenset[str]:
+    """Extract ratified RVV 1.0 extension names from a /proc/cpuinfo ISA line."""
+    if not _riscv_isa_has_ratified_v(isa):
+        return frozenset()
+    tokens = [tok for tok in isa.strip().lower().split("_") if tok]
+    exts = {"v"}
+    for tok in tokens[1:]:
+        name = re.sub(r"\d+p\d+$", "", tok)
+        if name:
+            exts.add(name)
+    return frozenset(exts)
+
+
+def _parse_cpuinfo_riscv_extensions(cpuinfo_text: str) -> frozenset[str]:
+    """Return the RVV 1.0 extension intersection across /proc/cpuinfo harts."""
+    common: set[str] | None = None
+    for line in cpuinfo_text.splitlines():
+        key, sep, val = line.partition(":")
+        if not sep or key.strip() != "isa":
+            continue
+        hart_exts = _riscv_isa_extensions(val)
+        if not hart_exts:
+            return frozenset()
+        if common is None:
+            common = set(hart_exts)
+        else:
+            common &= hart_exts
+    return frozenset(common) if common else frozenset()
+
+
+def _riscv_hwprobe_extensions() -> frozenset[str] | None:
+    """Query Linux riscv_hwprobe for ratified RVV 1.0 extensions."""
+    with contextlib.suppress(Exception):
+        libc = ctypes.CDLL(None)
+        syscall = libc.syscall
+        syscall.argtypes = [
+            ctypes.c_long,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+        ]
+        syscall.restype = ctypes.c_long
+        # __NR_riscv_hwprobe == 258 on riscv64 Linux;
+        # RISCV_HWPROBE_KEY_IMA_EXT_0 == 4:
+        #   IMA_V == 1 << 2, EXT_ZVFH == 1 << 30,
+        #   EXT_ZVFHMIN == 1 << 31, EXT_ZVFBFMIN == 1 << 53.
+        pair = _RiscvHwprobePair(4, 0)
+        rc = syscall(258, ctypes.byref(pair), 1, 0, None, 0)
+        if rc == 0 and pair.key == 4:
+            if not (pair.value & (1 << 2)):
+                return frozenset()
+            exts = {"v"}
+            if pair.value & (1 << 30):
+                exts.add("zvfh")
+            if pair.value & (1 << 31):
+                exts.add("zvfhmin")
+            if pair.value & (1 << 53):
+                exts.add("zvfbfmin")
+            return frozenset(exts)
+    return None
+
+
+@functools.lru_cache(maxsize=1)
+def _host_riscv_extensions() -> frozenset[str]:
+    """Return ratified RVV 1.0 extensions supported across all host CPUs."""
+    if platform.machine() != "riscv64":
+        return frozenset()
+    if sys.platform.startswith("linux"):
+        hwprobe = _riscv_hwprobe_extensions()
+        cpuinfo_exts: frozenset[str] = frozenset()
+        with (
+            contextlib.suppress(OSError),
+            open("/proc/cpuinfo", encoding="utf-8") as cpuinfo,
+        ):
+            cpuinfo_exts = _parse_cpuinfo_riscv_extensions(cpuinfo.read())
+        if hwprobe is not None:
+            if "v" not in hwprobe:
+                return frozenset()
+            return hwprobe | cpuinfo_exts
+        if cpuinfo_exts:
+            return cpuinfo_exts
+    if torch.backends.cpu.get_cpu_capability() == "RVV":
+        return frozenset({"v"})
+    return frozenset()
+
+
+def _host_has_riscv_v() -> bool:
+    """Return whether the active execution host supports RISC-V Vector 1.0."""
+    return "v" in _host_riscv_extensions()
 
 
 def _is_unsupported_get_attr(gm_node) -> bool:
@@ -121,6 +239,9 @@ class DynamoCompiler:
         enable_external_calls: bool = False,
         capture_scalar_outputs: bool = False,
         trace: _TraceConfig | None = None,
+        *,
+        matmul_vector_size: int | None = None,
+        matmul_vector_type: str | None = None,
     ) -> None:
         """
         Initializes the Dynamo Compiler.
@@ -151,6 +272,9 @@ class DynamoCompiler:
             _ops_map: The torch aten ops map with buddy ops.
 
         """
+        _validate_partial_matmul_vector_config(
+            matmul_vector_size, matmul_vector_type
+        )
         # Make custom dynamo compiler take effect.
         dynamo.reset()
         dynamo.config.capture_scalar_outputs = capture_scalar_outputs
@@ -164,6 +288,8 @@ class DynamoCompiler:
             Path(verbose_path) if verbose_path is not None else None
         )
         self._enable_external_calls = enable_external_calls
+        self._matmul_vector_size = matmul_vector_size
+        self._matmul_vector_type = matmul_vector_type
         self._imported_graphs = []
         self._ops_registry = {}
         self._imported_params = {}
@@ -1368,10 +1494,23 @@ class DynamoCompiler:
         self._compile_fx(exported_program.graph_module, list(args))
         return self._imported_graphs
 
-    def _dynamo_run_for_graph(self, graph):
+    def _dynamo_run_for_graph(
+        self,
+        graph,
+        *,
+        matmul_vector_size: int | None = None,
+        matmul_vector_type: str | None = None,
+    ):
         """
         Build an execution callable for a specific Buddy graph.
         """
+        _validate_partial_matmul_vector_config(
+            matmul_vector_size, matmul_vector_type
+        )
+        if matmul_vector_size is None:
+            matmul_vector_size = self._matmul_vector_size
+        if matmul_vector_type is None:
+            matmul_vector_type = self._matmul_vector_type
 
         def get_lib_extension():
             if platform.system() == "Linux":
@@ -1432,7 +1571,10 @@ class DynamoCompiler:
 
             return os.path.join(lib_base_path, "libomp" + lib_extension)
 
-        graph.compile()
+        graph.compile(
+            matmul_vector_size=matmul_vector_size,
+            matmul_vector_type=matmul_vector_type,
+        )
 
         # Collect dependency libraries.
         lib_extension = get_lib_extension()
@@ -1550,17 +1692,26 @@ class DynamoCompiler:
 
         return exec_buddy_graph
 
-    def dynamo_run(self):
+    def dynamo_run(
+        self,
+        *,
+        matmul_vector_size: int | None = None,
+        matmul_vector_type: str | None = None,
+    ):
         """
-        A callable method that wraps around the `exec_buddy_graph` method.
+        Return a callable for the most recently imported graph.
 
-        Returns:
-            exec_buddy_graph: The function of the ahead-of-time compiled module,
-            return for torchdynamo's call.
+        matmul_vector_size and matmul_vector_type configure matmul lowering.
+        For example, size 4 with type "scalable" is useful on RVV targets.
+        The caller must ensure the execution target supports scalable vectors.
         """
         # Dynamo's graph break may import more than one graph.
         graph = self._imported_graphs[-1]
-        return self._dynamo_run_for_graph(graph)
+        return self._dynamo_run_for_graph(
+            graph,
+            matmul_vector_size=matmul_vector_size,
+            matmul_vector_type=matmul_vector_type,
+        )
 
 
 class TorchCompileBackend:
@@ -1586,7 +1737,11 @@ class TorchCompileBackend:
         )
 
 
-def make_default_torch_backend() -> TorchCompileBackend:
+def make_default_torch_backend(
+    *,
+    matmul_vector_size: int | None = None,
+    matmul_vector_type: str | None = None,
+) -> TorchCompileBackend:
     with contextlib.suppress(Exception):
         # Some builds do not eagerly expose `torch._inductor.lowering` as an
         # attribute. Inductor decompositions may access it via
@@ -1599,6 +1754,8 @@ def make_default_torch_backend() -> TorchCompileBackend:
     compiler = DynamoCompiler(
         primary_registry=tosa_ops_registry,
         aot_autograd_decomposition=inductor_decomp,
+        matmul_vector_size=matmul_vector_size,
+        matmul_vector_type=matmul_vector_type,
     )
     return TorchCompileBackend(compiler)
 

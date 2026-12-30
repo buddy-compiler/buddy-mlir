@@ -100,6 +100,194 @@ def make_output_memref_descriptor(ranks, dtypes):
     return OutputDescriptor
 
 
+def _walk_operations(root_op):
+    stack = [root_op]
+    while stack:
+        op = stack.pop()
+        yield op
+        for region in op.regions:
+            for block in region.blocks:
+                for child in block.operations:
+                    stack.append(child.operation)
+
+
+_VALID_INT_CONTRACTION_WIDTHS = (8, 16, 32, 64)
+
+
+def _element_bitwidth(elem: ir.Type) -> int | None:
+    if isinstance(elem, (ir.F16Type, ir.BF16Type)):
+        return 16
+    if isinstance(elem, ir.F32Type):
+        return 32
+    if isinstance(elem, ir.F64Type):
+        return 64
+    if (
+        isinstance(elem, ir.IntegerType)
+        and elem.width in _VALID_INT_CONTRACTION_WIDTHS
+    ):
+        return int(elem.width)
+    return None
+
+
+def _has_unit_minor_stride(memref_ty: ir.MemRefType) -> bool:
+    if memref_ty.rank < 2:
+        return False
+    strides, _ = memref_ty.get_strides_and_offset()
+    return bool(strides) and strides[-1] == 1
+
+
+def _has_default_contraction_indexing_maps(op, *, batch: bool) -> bool:
+    if "indexing_maps" not in op.attributes:
+        return True
+    maps_attr = ir.ArrayAttr(op.attributes["indexing_maps"])
+    if len(maps_attr) != 3:
+        return False
+    ctx = op.context
+    if batch:
+        b = ir.AffineDimExpr.get(0, ctx)
+        m = ir.AffineDimExpr.get(1, ctx)
+        n = ir.AffineDimExpr.get(2, ctx)
+        k = ir.AffineDimExpr.get(3, ctx)
+        expected = [
+            ir.AffineMap.get(4, 0, [b, m, k], ctx),
+            ir.AffineMap.get(4, 0, [b, k, n], ctx),
+            ir.AffineMap.get(4, 0, [b, m, n], ctx),
+        ]
+    else:
+        m = ir.AffineDimExpr.get(0, ctx)
+        n = ir.AffineDimExpr.get(1, ctx)
+        k = ir.AffineDimExpr.get(2, ctx)
+        expected = [
+            ir.AffineMap.get(3, 0, [m, k], ctx),
+            ir.AffineMap.get(3, 0, [k, n], ctx),
+            ir.AffineMap.get(3, 0, [m, n], ctx),
+        ]
+    actual = [ir.AffineMapAttr(attr).value for attr in maps_attr]
+    return actual == expected
+
+
+def _can_run_matmul_vectorization(module_op) -> bool:
+    found = False
+    for op in _walk_operations(module_op):
+        if op.name != "linalg.matmul":
+            continue
+        found = True
+        if len(op.operands) < 3 or not _has_default_contraction_indexing_maps(
+            op, batch=False
+        ):
+            return False
+        a_ty, b_ty, c_ty = (
+            op.operands[0].type,
+            op.operands[1].type,
+            op.operands[2].type,
+        )
+        if not (
+            isinstance(a_ty, ir.MemRefType)
+            and isinstance(b_ty, ir.MemRefType)
+            and isinstance(c_ty, ir.MemRefType)
+            and a_ty.rank == 2
+            and b_ty.rank == 2
+            and c_ty.rank == 2
+            and _has_unit_minor_stride(b_ty)
+            and _has_unit_minor_stride(c_ty)
+        ):
+            return False
+        a_el, b_el, c_el = (
+            a_ty.element_type,
+            b_ty.element_type,
+            c_ty.element_type,
+        )
+        c_is_int = (
+            isinstance(c_el, ir.IntegerType)
+            and c_el.width in _VALID_INT_CONTRACTION_WIDTHS
+        )
+        c_is_float = isinstance(
+            c_el, (ir.F16Type, ir.BF16Type, ir.F32Type, ir.F64Type)
+        )
+        if not (c_is_int or c_is_float):
+            return False
+        if c_is_int and not (
+            isinstance(a_el, ir.IntegerType)
+            and a_el.width in _VALID_INT_CONTRACTION_WIDTHS
+            and isinstance(b_el, ir.IntegerType)
+            and b_el.width in _VALID_INT_CONTRACTION_WIDTHS
+        ):
+            return False
+        if c_is_float and not (
+            isinstance(a_el, (ir.F16Type, ir.BF16Type, ir.F32Type, ir.F64Type))
+            and isinstance(
+                b_el, (ir.F16Type, ir.BF16Type, ir.F32Type, ir.F64Type)
+            )
+        ):
+            return False
+    return found
+
+
+def _can_run_batchmatmul_optimize(module_op) -> bool:
+    found = False
+    for op in _walk_operations(module_op):
+        if op.name != "linalg.batch_matmul":
+            continue
+        if len(op.operands) < 3 or not _has_default_contraction_indexing_maps(
+            op, batch=True
+        ):
+            continue
+        a_ty, b_ty, c_ty = (
+            op.operands[0].type,
+            op.operands[1].type,
+            op.operands[2].type,
+        )
+        if not (
+            isinstance(a_ty, ir.MemRefType)
+            and isinstance(b_ty, ir.MemRefType)
+            and isinstance(c_ty, ir.MemRefType)
+            and a_ty.rank == 3
+            and b_ty.rank == 3
+            and c_ty.rank == 3
+        ):
+            continue
+        elem = a_ty.element_type
+        if b_ty.element_type != elem or c_ty.element_type != elem:
+            continue
+        if _element_bitwidth(elem) is None:
+            return False
+        if not (_has_unit_minor_stride(b_ty) and _has_unit_minor_stride(c_ty)):
+            return False
+        found = True
+    return found
+
+
+def _validate_partial_matmul_vector_config(
+    matmul_vector_size: int | None,
+    matmul_vector_type: str | None,
+) -> None:
+    if matmul_vector_size is not None and (
+        type(matmul_vector_size) is not int or matmul_vector_size <= 0
+    ):
+        raise ValueError("matmul_vector_size must be a positive integer")
+    if matmul_vector_type is not None and matmul_vector_type not in (
+        "fixed",
+        "scalable",
+    ):
+        raise ValueError("matmul_vector_type must be fixed or scalable")
+
+
+def _resolve_matmul_vector_config(
+    matmul_vector_size: int | None,
+    matmul_vector_type: str | None,
+) -> tuple[int, str]:
+    """Resolve optional matmul vector parameters with target-neutral defaults."""
+    _validate_partial_matmul_vector_config(
+        matmul_vector_size, matmul_vector_type
+    )
+    resolved_type = (
+        "fixed" if matmul_vector_type is None else matmul_vector_type
+    )
+    if matmul_vector_size is not None:
+        return matmul_vector_size, resolved_type
+    return (4 if resolved_type == "scalable" else 32), resolved_type
+
+
 class NodeType(Enum):
     FakeNode = auto()
     InputNode = auto()
@@ -742,10 +930,23 @@ class Graph:
             element_dtype=element_dtype,
         )
 
-    def lower_to_llvm_ir(self):
+    def lower_to_llvm_ir(
+        self,
+        *,
+        matmul_vector_size: int | None = None,
+        matmul_vector_type: str | None = None,
+    ):
         """
         Lower graph to llvm ir.
+
+        Scalable matmul vectors require support from the compilation target.
         """
+        _validate_partial_matmul_vector_config(
+            matmul_vector_size, matmul_vector_type
+        )
+        resolved_size, resolved_type = _resolve_matmul_vector_config(
+            matmul_vector_size, matmul_vector_type
+        )
         if self._imported_module is None:
             self.lower_to_top_level_ir()
 
@@ -772,7 +973,18 @@ class Graph:
             pm.add("func.func(eliminate-memref-copy)")
             pm.add("func.func(assume-tight-memref-layout)")
             pm.add("func.func(staticize-memref-layout)")
-            pm.add("matmul-vectorization")
+            pm.run(self._imported_module.operation)
+            module_op = self._imported_module.operation
+            pm = PassManager("builtin.module")
+            if _can_run_matmul_vectorization(module_op):
+                pm.add(
+                    "matmul-vectorization{"
+                    f"vector-size={resolved_size} "
+                    f"vector-type={resolved_type}"
+                    "}"
+                )
+            if _can_run_batchmatmul_optimize(module_op):
+                pm.add(f"batchmatmul-optimize{{vector-size={resolved_size}}}")
             pm.add("convert-linalg-to-affine-loops")
             pm.add("convert-vector-to-scf")
             pm.add("lower-affine")
@@ -796,12 +1008,20 @@ class Graph:
             pm.add("reconcile-unrealized-casts")
             pm.run(self._imported_module.operation)
 
-    def compile(self):
+    def compile(
+        self,
+        *,
+        matmul_vector_size: int | None = None,
+        matmul_vector_type: str | None = None,
+    ):
         """
         Compile graph from Buddy Graph to LLVM IR.
         """
         self.lower_to_top_level_ir()
-        self.lower_to_llvm_ir()
+        self.lower_to_llvm_ir(
+            matmul_vector_size=matmul_vector_size,
+            matmul_vector_type=matmul_vector_type,
+        )
 
 
 class GraphImporter:
