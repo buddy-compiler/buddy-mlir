@@ -204,6 +204,7 @@ else
       zlib-devel \
       perl \
       zstd
+    export PATH="/opt/rh/gcc-toolset-15/root/usr/bin:${PATH}"
     if [ "${TARGET_ARCH}" = riscv64 ]; then
       # soundfile ships no riscv64 wheel, so pip installs its pure-Python wheel,
       # which loads the system libsndfile.so. Only libsndfile-devel provides the
@@ -312,10 +313,6 @@ else
 
   set -x
 
-  if [ -f /opt/rh/gcc-toolset-15/enable ]; then
-    # shellcheck disable=SC1091
-    source /opt/rh/gcc-toolset-15/enable
-  fi
   gcc_root=/opt/rh/gcc-toolset-15/root/usr
   test -x "${gcc_root}/bin/gcc" || {
     echo "error: gcc-toolset-15 is required (GCC 15)" >&2

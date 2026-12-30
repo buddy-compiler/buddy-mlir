@@ -165,6 +165,7 @@ else
       zlib-devel \
       perl \
       zstd
+    export PATH="/opt/rh/gcc-toolset-15/root/usr/bin:${PATH}"
     PIP_INDEX_ARGS=()
     if [ "${TARGET_ARCH}" = riscv64 ]; then
       PIP_INDEX_ARGS=(
@@ -195,10 +196,6 @@ else
         echo "error: gcc-toolset-15 is required (GCC 15)" >&2
         exit 1
       }
-      if [ -f /opt/rh/gcc-toolset-15/enable ]; then
-        # shellcheck disable=SC1091
-        source /opt/rh/gcc-toolset-15/enable
-      fi
       export PATH="${gcc_root}/bin:${PATH}"
       gcc_flags="--gcc-toolchain=${gcc_root} --gcc-triple=$(gcc -dumpmachine)"
       if [ -z "${LLVM_RUNTIMES_CMAKE_ARGS_VALUE}" ]; then
