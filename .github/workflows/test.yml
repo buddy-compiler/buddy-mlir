@@ -139,9 +139,8 @@ jobs:
           uname -a
 
       - uses: actions/checkout@v6
-        with:
-          submodules: 'false'
-          fetch-depth: 300
+
+      - uses: ./.github/actions/checkout-llvm
 
       - name: Setup and build buddy-mlir
         continue-on-error: ${{ matrix.arch == 'arm64' }}
@@ -231,9 +230,8 @@ jobs:
     runs-on: ${{ matrix.arch == 'riscv64' && fromJSON('["rva23", "xlarge"]') || fromJSON(format('["self-hosted", "{0}"]', matrix.arch)) }}
     steps:
       - uses: actions/checkout@v6
-        with:
-          submodules: 'false'
-          fetch-depth: 300
+
+      - uses: ./.github/actions/checkout-llvm
 
       - name: Build LLVM/MLIR and buddy-mlir
         uses: ./.github/actions/setup-buddy
@@ -301,9 +299,8 @@ jobs:
       cancel-in-progress: true
     steps:
       - uses: actions/checkout@v6
-        with:
-          submodules: 'false'
-          fetch-depth: 300
+
+      - uses: ./.github/actions/checkout-llvm
 
       - uses: ./.github/actions/setup-buddy
         with:
@@ -361,9 +358,8 @@ jobs:
       cancel-in-progress: true
     steps:
       - uses: actions/checkout@v6
-        with:
-          submodules: 'false'
-          fetch-depth: 300
+
+      - uses: ./.github/actions/checkout-llvm
 
       - name: Build LLVM/MLIR and buddy-mlir
         # setup-buddy, not `make host`: it carries the riscv64 OpenMP flags.
@@ -420,9 +416,8 @@ jobs:
           uname -a
 
       - uses: actions/checkout@v6
-        with:
-          submodules: 'false'
-          fetch-depth: 300
+
+      - uses: ./.github/actions/checkout-llvm
 
       - name: Setup and build buddy-mlir
         continue-on-error: ${{ matrix.arch == 'arm64' }}

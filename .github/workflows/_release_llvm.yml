@@ -71,7 +71,7 @@ jobs:
 
       - name: Checkout LLVM source
         if: steps.restore.outputs.cache-hit != 'true'
-        uses: ./.github/actions/checkout_llvm
+        uses: ./.github/actions/checkout-llvm
 
       - name: Build LLVM
         if: steps.restore.outputs.cache-hit != 'true'
@@ -81,7 +81,7 @@ jobs:
           HOST_BUILD_DIR: ${{ runner.temp }}/buddy-mlir-release-llvm
         run: |
           set -euo pipefail
-          export HOST_LLVM_SRC="$HOME/src/llvm-project"
+          export HOST_LLVM_SRC="${GITHUB_WORKSPACE}/llvm"
           mkdir -p "$HOST_BUILD_DIR" "$(dirname "$LLVM_TAR")"
           ./scripts/_release_llvm.sh "${{ matrix.target_arch }}"
 

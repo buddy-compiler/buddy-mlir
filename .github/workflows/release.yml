@@ -181,11 +181,10 @@ jobs:
           echo "llvm_cache_key=${llvm_cache_key}" >> "$GITHUB_OUTPUT"
           if [[ "${{ matrix.target_arch }}" == "riscv64" ]]; then
             host_build_dir="$RUNNER_TEMP/buddy-mlir-release"
-            llvm_src="$HOME/src/llvm-project"
           else
             host_build_dir="$HOME/actions-runner/workspace/buddy-mlir-release"
-            llvm_src="$HOME/actions-runner/workspace/llvm-project"
           fi
+          llvm_src="$GITHUB_WORKSPACE/llvm"
           echo "host_build_dir=${host_build_dir}" >> "$GITHUB_OUTPUT"
           echo "llvm_src=${llvm_src}" >> "$GITHUB_OUTPUT"
 
@@ -201,10 +200,7 @@ jobs:
           test -f .cache/llvm.tar.zst
 
       - name: Checkout LLVM source
-        id: setup-llvm
-        uses: ./.github/actions/checkout_llvm
-        with:
-          llvm-src: ${{ steps.vars.outputs.llvm_src }}
+        uses: ./.github/actions/checkout-llvm
 
       - name: Build manylinux wheel in container
         env:

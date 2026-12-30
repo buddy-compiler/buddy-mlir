@@ -71,7 +71,9 @@ if [ -z "${IN_DOCKER:-}" ] && [ -z "${LLVM_BUILD_TREE:-}" ]; then
   LLVM_COMMIT="$(git -C "${REPO_ROOT}" ls-tree HEAD llvm | awk '{print $3}')"
   LLVM_BUILD_SUBDIR="llvm-build-${LLVM_COMMIT}"
   git -C "${REPO_ROOT}" submodule sync --recursive
-  git -C "${HOST_LLVM_SRC}" "${GIT_AUTH_ARGS[@]}" fetch origin "${LLVM_COMMIT}"
+  if ! git -C "${HOST_LLVM_SRC}" cat-file -e "${LLVM_COMMIT}^{commit}" 2>/dev/null; then
+    git -C "${HOST_LLVM_SRC}" "${GIT_AUTH_ARGS[@]}" fetch origin "${LLVM_COMMIT}"
+  fi
   git -C "${HOST_LLVM_SRC}" checkout -f "${LLVM_COMMIT}"
   git -C "${HOST_LLVM_SRC}" reset --hard HEAD
   git -C "${HOST_LLVM_SRC}" clean -fdx
