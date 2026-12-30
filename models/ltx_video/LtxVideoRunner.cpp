@@ -329,8 +329,8 @@ void timestepFeatures(float t, float scale, const std::vector<float> &freq,
   }
 }
 
-/// The rotary table of the tokens: cos, and sin with the sign of the first
-/// element of each pair negated. Positions are the time in seconds over 20
+/// The rotary table of the tokens: the cos and sin of their dim / 2 angles, the
+/// first dim % 6 / 2 of which are 0. Positions are the time in seconds over 20
 /// and the pixel coordinates over 2048; the first latent frame covers one
 /// video frame, the others eight.
 void rotaryTable(int64_t frames, int64_t height, int64_t width, float fps,
@@ -339,13 +339,13 @@ void rotaryTable(int64_t frames, int64_t height, int64_t width, float fps,
   // In f32 and in the order of the official code: the highest angles are
   // around 1.5e4 rad, where f32 rounds by 1e-3 rad. The model has only seen
   // the rounded ones, exact angles change its output by 2.5e-4.
-  const int64_t bands = dim / 6, pad = dim % 6;
-  cosTable.assign(frames * height * width * dim, 1.0f);
-  sinTable.assign(frames * height * width * dim, 0.0f);
+  const int64_t bands = dim / 6, pad = dim % 6 / 2, angles = dim / 2;
+  cosTable.assign(frames * height * width * angles, 1.0f);
+  sinTable.assign(frames * height * width * angles, 0.0f);
   size_t row = 0;
   for (int64_t f = 0; f < frames; ++f)
     for (int64_t y = 0; y < height; ++y)
-      for (int64_t x = 0; x < width; ++x, row += dim) {
+      for (int64_t x = 0; x < width; ++x, row += angles) {
         const float seconds =
             float(std::max<int64_t>(f * 8 - 7, 0)) * float(1.0 / fps);
         const float pos[3] = {seconds / 20.0f, float(y * 32) / 2048.0f,
@@ -353,10 +353,9 @@ void rotaryTable(int64_t frames, int64_t height, int64_t width, float fps,
         for (int64_t i = 0; i < bands; ++i)
           for (int a = 0; a < 3; ++a) {
             const float angle = freq[i] * (pos[a] * 2.0f - 1.0f);
-            const size_t at = row + pad + (i * 3 + a) * 2;
-            cosTable[at] = cosTable[at + 1] = std::cos(angle);
-            sinTable[at + 1] = std::sin(angle);
-            sinTable[at] = -sinTable[at + 1];
+            const size_t at = row + pad + i * 3 + a;
+            cosTable[at] = std::cos(angle);
+            sinTable[at] = std::sin(angle);
           }
       }
 }
@@ -909,8 +908,8 @@ void LtxVideoRunner::run(const RunConfig &cfg) {
     rotaryTable(lf, lh, lw, float(fps), dim, rotaryFreq, cosTable, sinTable);
     D2 text = describe<2>(given.text.data(), {textTokens, 4096});
     D1 textBias = describe<1>(bias.data(), {textTokens});
-    D2 cosDesc = describe<2>(cosTable.data(), {tokens, dim});
-    D2 sinDesc = describe<2>(sinTable.data(), {tokens, dim});
+    D2 cosDesc = describe<2>(cosTable.data(), {tokens, dim / 2});
+    D2 sinDesc = describe<2>(sinTable.data(), {tokens, dim / 2});
 
     TorchRandn randn{uint32_t(seed)};
     // The first frame is given, or generated like the others.
