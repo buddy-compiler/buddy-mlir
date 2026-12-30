@@ -74,6 +74,6 @@ took about 97.6 ms per step and MTP took
 176.1 ms per round, giving a break-even point of about 1.80 tokens per
 round. The default falls back below a 1.6-token mean over 64 rounds.
 Across 12 greedy, reasoning-disabled prompts, the measured mean speedup
-was 1.32× in decode and 1.23× with prefill. All token IDs matched and the
-lowest available memory was 1.21 GiB. Chat averaged 1.02×.
+was 1.32x in decode and 1.23x with prefill. All token IDs matched and the
+lowest available memory was 1.21 GiB. Chat averaged 1.02x.
 Two chat prompts ran about 2% slower with MTP.

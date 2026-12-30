@@ -11,6 +11,13 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+//===----------------------------------------------------------------------===//
+//
+// Adapts batched draft verification to the one-token LLMSession interface.
+// A model implements SpecTarget to expose candidate logits and commit the
+// accepted prefix, and Drafter to propose tokens and track committed text.
+//
 //===----------------------------------------------------------------------===//
 
 #ifndef BUDDY_RUNTIME_LLM_SPECULATIVESESSION_H

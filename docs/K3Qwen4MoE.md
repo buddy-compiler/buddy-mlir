@@ -97,11 +97,11 @@ matched. The lowest sampled available memory was 1.21 GiB with MTP.
 
 | Prompts | Decode speedup | Including prefill |
 | --- | ---: | ---: |
-| Code | 1.42× | 1.34× |
-| Math | 1.53× | 1.42× |
-| Summary | 1.32× | 1.15× |
-| Chat | 1.02× | 1.02× |
-| Mean | 1.32× | 1.23× |
+| Code | 1.42x | 1.34x |
+| Math | 1.53x | 1.42x |
+| Summary | 1.32x | 1.15x |
+| Chat | 1.02x | 1.02x |
+| Mean | 1.32x | 1.23x |
 
 Two chat prompts ran about 2% slower with MTP.
 
