@@ -104,6 +104,13 @@ struct RunConfig {
   int perplexityContext = 512;
   /// At most this many chunks (0: all).
   int perplexityChunks = 0;
+
+  // ── File output ──
+  /// File to write, for runners whose result is a file (a video). Relative
+  /// paths are relative to the working directory of the caller. buddy-cli
+  /// only passes it to packages whose manifest says `output = "file"`.
+  /// Only for file output runners (see CreateInferenceRunnerFn).
+  std::string outputPath;
 };
 
 /// Abstract base class for model inference runners.
@@ -120,6 +127,15 @@ public:
   virtual void run(const RunConfig &cfg) = 0;
 };
 
+/// Functions a runner plugin exports, by the kind of its package:
+///   buddy_{create,destroy}_inference_runner_v1
+///   buddy_{create,destroy}_file_output_runner_v1   (output = "file")
+///
+/// Plugins and buddy-cli are built separately. A buddy-cli that is older than
+/// RunConfig::outputPath does not know the second pair and refuses the plugin,
+/// instead of passing a RunConfig without the field. For the same reason a
+/// runner that needs a field added later exports a new version (_v2) of its
+/// pair. New fields go at the end of RunConfig.
 using CreateInferenceRunnerFn = InferenceRunner *(*)();
 using DestroyInferenceRunnerFn = void (*)(InferenceRunner *);
 

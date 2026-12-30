@@ -136,8 +136,7 @@ jobs:
           python-version: "3.12"
           activate-environment: "true"
           no-project: "true"
-          enable-cache: "true"
-          cache-dependency-glob: requirements.txt
+          enable-cache: "false"
 
       - name: Install Python dependencies
         # LLVM's MLIR python bindings configure step needs nanobind; the model
