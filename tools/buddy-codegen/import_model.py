@@ -1588,6 +1588,7 @@ def align_mtp_parameters(graphs):
 
 
 def apply_mtp_w4(graphs, config, width):
+    """Pack the three MTP graphs into a shared layout and add the LM head kernel."""
     from buddy.compiler.graph.transform.k3_w4 import k3_w4_rewrite, kernel_spec
 
     threads = config["compilation"]["num_threads"]
@@ -2074,8 +2075,8 @@ def export_mlir(
         print(f"[import] Written: {name}", file=sys.stderr)
 
 
-def export_mtp_graphs(graphs, main_graph, head_kernel, config, tc, output_dir):
-    """Write the MTP modules and the offsets into the two existing weight blobs."""
+def _mtp_shared_weight_offsets(main_graph, width, vocab):
+    """Check the shared layouts and return the embedding and head offsets."""
     from buddy.compiler.graph.transform.k3_w4 import packed_bytes
     from buddy.compiler.graph.type import TensorDType
 
@@ -2093,21 +2094,48 @@ def export_mtp_graphs(graphs, main_graph, head_kernel, config, tc, output_dir):
         buckets[dtype] += tensor.numel()
     embed_dtype, embed_offset, embed_size = offsets["embedding"]
     lm_dtype, head_offset, head_size = offsets["lm_head"]
-    width = tc.hidden_size
-    if (
-        embed_dtype != TensorDType.Float32
-        or embed_size != tc.vocab_size * width
-    ):
+    if embed_dtype != TensorDType.Float32 or embed_size != vocab * width:
         raise RuntimeError(
             "Qwen4 MTP: the main embedding does not match the f32 layout"
         )
-    if lm_dtype != TensorDType.Int8 or head_size != packed_bytes(
-        width, tc.vocab_size
-    ):
+    if lm_dtype != TensorDType.Int8 or head_size != packed_bytes(width, vocab):
         raise RuntimeError(
             "Qwen4 MTP: the main LM head does not match the W4G32 layout"
         )
+    return embed_offset, head_offset
 
+
+def _export_mtp_weights(graph, output_dir):
+    """Write the draft parameters in the order used by the compiled functions."""
+    from buddy.compiler.graph.type import TensorDType
+
+    weights = {}
+    for dtype, tag in ((TensorDType.Float32, "f32"), (TensorDType.Int8, "q4")):
+        name = f"mtp-w4g32-{tag}.data"
+        size = 0
+        with open(os.path.join(output_dir, name), "wb") as file:
+            for param, value in zip(
+                graph.params, graph._params_ref, strict=True
+            ):
+                if param.tensor_meta["dtype"] == dtype:
+                    value = (
+                        value.float() if dtype == TensorDType.Float32 else value
+                    )
+                    value.contiguous().numpy().tofile(file)
+                    size += value.numel()
+        weights[tag] = {"file": name, "num_elements": size}
+        print(f"[import] Written: {name} ({size:,} elements)", file=sys.stderr)
+    return weights
+
+
+def export_mtp_graphs(graphs, main_graph, head_kernel, config, tc, output_dir):
+    """Write the MTP modules and record the offsets into the main weights."""
+    from buddy.compiler.graph.transform.k3_w4 import packed_bytes
+
+    width = tc.hidden_size
+    embed_offset, head_offset = _mtp_shared_weight_offsets(
+        main_graph, width, tc.vocab_size
+    )
     cache = [
         1,
         tc.num_key_value_heads,
@@ -2153,24 +2181,7 @@ def export_mtp_graphs(graphs, main_graph, head_kernel, config, tc, output_dir):
         }
         abi[function] = qwen4_abi(graph)
         check_qwen4_abi(path, function, abi[function], shape)
-    graph = graphs["mtp_draft"]
-    weights = {}
-    for dtype, tag in ((TensorDType.Float32, "f32"), (TensorDType.Int8, "q4")):
-        name = f"mtp-w4g32-{tag}.data"
-        size = 0
-        with open(os.path.join(output_dir, name), "wb") as file:
-            for param, value in zip(
-                graph.params, graph._params_ref, strict=True
-            ):
-                if param.tensor_meta["dtype"] == dtype:
-                    value = (
-                        value.float() if dtype == TensorDType.Float32 else value
-                    )
-                    value.contiguous().numpy().tofile(file)
-                    size += value.numel()
-        weights[tag] = {"file": name, "num_elements": size}
-        print(f"[import] Written: {name} ({size:,} elements)", file=sys.stderr)
-    abi["weights"] = weights
+    abi["weights"] = _export_mtp_weights(graphs["mtp_draft"], output_dir)
     return abi
 
 

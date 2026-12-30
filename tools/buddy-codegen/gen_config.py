@@ -743,16 +743,18 @@ def derive_prefill_chunk(spec: dict, shape: dict, tiered: bool) -> int:
             f"prefill_chunk must be true/false or a non-negative integer, "
             f"got {raw!r}"
         )
-    if chunk == 0:
-        return 0
-    if chunk > shape["max_token_len"]:
+    if chunk and chunk > shape["max_token_len"]:
         raise ValueError(
             f"prefill_chunk ({chunk}) must not exceed max_token_len "
             f"({shape['max_token_len']})"
         )
-    if tiered:
+    if chunk and tiered:
         raise ValueError(
             "prefill_chunk and tiered_kv_cache are mutually exclusive"
+        )
+    if spec.get("mtp", False) and (not chunk or chunk % W4G32_IME_ROWS):
+        raise ValueError(
+            f"MTP prefill needs a chunk that is a positive multiple of {W4G32_IME_ROWS}"
         )
     return chunk
 
@@ -1039,6 +1041,49 @@ def derive_attention_optimizations(hf: dict, spec: dict) -> dict:
     return result
 
 
+def derive_verify_rows(spec: dict) -> int | None:
+    """Validate the optional width of the Qwen4 K3 verification graph."""
+    if "verify_rows" not in spec:
+        return None
+    verify_rows = spec.get("verify_rows")
+    if type(verify_rows) is not int or verify_rows not in (2, 3, 4):
+        raise ValueError(f"verify_rows must be 2, 3 or 4, got {verify_rows!r}")
+    variant = spec["variant"]
+    if (
+        spec.get("model_family") != "qwen4_moe"
+        or variant != "w4g32"
+        or derive_kernels(spec, variant) != "k3"
+    ):
+        raise ValueError("verify_rows needs qwen4_moe with w4g32 K3 kernels")
+    return verify_rows
+
+
+def derive_mtp(
+    spec: dict, verify_rows: int | None, vocab: int
+) -> tuple[bool, int | None]:
+    """Validate MTP and derive the vocabulary prefix used by its head."""
+    mtp = spec.get("mtp", False)
+    if type(mtp) is not bool:
+        raise ValueError("mtp must be a boolean")
+    if not mtp and "mtp_vocab" not in spec:
+        return False, None
+    if verify_rows is None:
+        raise ValueError("mtp and mtp_vocab require verify_rows")
+    if not mtp:
+        raise ValueError("mtp_vocab requires mtp to be enabled")
+    mtp_vocab = spec.get("mtp_vocab", vocab)
+    if (
+        type(mtp_vocab) is not int
+        or not 0 < mtp_vocab <= vocab
+        or mtp_vocab % 128
+    ):
+        raise ValueError(
+            f"mtp_vocab must be a positive multiple of 128 up to {vocab}, "
+            f"got {mtp_vocab!r}"
+        )
+    return True, mtp_vocab
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Main entry
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1050,41 +1095,11 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
 
     variant = spec["variant"]
     model_family = spec.get("model_family", "unknown")
-    verify_rows = spec.get("verify_rows")
-    if "verify_rows" in spec:
-        if type(verify_rows) is not int or verify_rows not in (2, 3, 4):
-            raise ValueError(
-                f"verify_rows must be 2, 3 or 4, got {verify_rows!r}"
-            )
-        if (
-            model_family != "qwen4_moe"
-            or variant != "w4g32"
-            or derive_kernels(spec, variant) != "k3"
-        ):
-            raise ValueError(
-                "verify_rows needs qwen4_moe with w4g32 K3 kernels"
-            )
+    verify_rows = derive_verify_rows(spec)
     fp16_optimizations = derive_fp16_optimizations(spec, variant)
 
     shape = derive_shapes(hf, spec)
-    mtp = spec.get("mtp", False)
-    if type(mtp) is not bool:
-        raise ValueError("mtp must be a boolean")
-    if mtp or "mtp_vocab" in spec:
-        if verify_rows is None:
-            raise ValueError("mtp and mtp_vocab require verify_rows")
-        if not mtp:
-            raise ValueError("mtp_vocab requires mtp to be enabled")
-        vocab = shape["vocab_size"]
-        mtp_vocab = spec.get("mtp_vocab", vocab)
-        if (
-            type(mtp_vocab) is not int
-            or not 0 < mtp_vocab <= vocab
-            or mtp_vocab % 128
-        ):
-            raise ValueError(
-                f"mtp_vocab must be a positive multiple of 128 up to {vocab}, got {mtp_vocab!r}"
-            )
+    mtp, mtp_vocab = derive_mtp(spec, verify_rows, shape["vocab_size"])
     tokens = derive_tokens(hf, spec)
     for phase, options in derive_attention_optimizations(hf, spec).items():
         fp16_optimizations.setdefault(phase, {}).update(options)
@@ -1097,10 +1112,6 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
     prefill_chunk = derive_prefill_chunk(
         spec, shape, tiered_kv_cache["enabled"]
     )
-    if mtp and (not prefill_chunk or prefill_chunk % W4G32_IME_ROWS):
-        raise ValueError(
-            f"MTP prefill needs a chunk that is a positive multiple of {W4G32_IME_ROWS}"
-        )
     param_counts = (
         w4g32_param_counts(
             hf,

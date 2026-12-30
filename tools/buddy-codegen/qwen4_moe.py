@@ -38,6 +38,17 @@
 #     the PLE layer: ple_conv           [1, 1, (Kp - 1) * n, 4 H]
 #   all f32 (the recurrent state must be f32).
 #
+# Qwen4Verify takes the same token, position, n-gram and state inputs for
+# T candidate rows. It returns logits [1, T, V], hidden streams [T, 4 H],
+# the full-attention caches and the intermediate inputs for committing
+# the convolution and recurrent states.
+#
+# Qwen4MtpStep takes embeddings [T, H], target streams [T, 4 H], cache
+# positions [T] and the draft K/V caches [1, Hkv, L, D]. It returns draft
+# streams [T, 4 H], mixed hidden rows [T, H] for the LM head, and the
+# updated caches. Qwen4MtpKv takes the same inputs and returns only the
+# updated caches for the accepted rows.
+#
 # Sparse attention. The full-attention layers attend to the tokens their
 # indexer selects, at most indexer_budget (2048) of them plus the tokens of
 # the last incomplete group. With L <= indexer_budget every complete group is
@@ -345,6 +356,11 @@ class Qwen4Step(nn.Module):
     def _linear_attention(
         self, i, la, x, conv_state, rec_state, valid, n_valid
     ):
+        """Return the output and updated convolution and recurrent states.
+
+        With no validity mask, verification instead returns the output,
+        convolution input, convolution output, g and beta for later commit.
+        """
         tokens = x.shape[0]
         hk, dk = la.num_k_heads, la.head_k_dim
         hv, dv = la.num_v_heads, la.head_v_dim
