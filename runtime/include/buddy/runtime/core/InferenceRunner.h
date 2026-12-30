@@ -109,7 +109,8 @@ struct RunConfig {
   /// File to write, for runners whose result is a file (a video). Relative
   /// paths are relative to the working directory of the caller. buddy-cli
   /// only passes it to packages whose manifest says `output = "file"`.
-  /// (New fields go at the end: runner plugins are built separately.)
+  /// Since v2 of the plugin interface: a runner that reads it exports the v2
+  /// functions (see CreateInferenceRunnerFn).
   std::string outputPath;
 };
 
@@ -127,6 +128,18 @@ public:
   virtual void run(const RunConfig &cfg) = 0;
 };
 
+/// Functions a runner plugin exports:
+///   buddy_create_inference_runner_v<N>, buddy_destroy_inference_runner_v<N>
+///
+/// Plugins and buddy-cli are built separately, and a buddy-cli that is older
+/// than the plugin passes a RunConfig without the newest fields. N states the
+/// RunConfig the runner needs:
+///   v1: the fields before outputPath
+///   v2: also outputPath
+/// buddy-cli runs both. Export only the version the runner needs: a buddy-cli
+/// that does not know it then refuses the plugin instead of passing a RunConfig
+/// that is too short. New fields go at the end of RunConfig and get a new
+/// version.
 using CreateInferenceRunnerFn = InferenceRunner *(*)();
 using DestroyInferenceRunnerFn = void (*)(InferenceRunner *);
 
