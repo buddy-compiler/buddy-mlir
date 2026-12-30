@@ -97,6 +97,10 @@ disk, December 2026):
 
 From a disk the first run also reads the 14.6 GB of weights.
 
+The `.rax`, the libraries and the `.data` files belong together: with those of
+another build the run stops with an error. The check reads 1024 pages of each
+weight file; `sha256sum -c SHA256SUMS` in the package finds damaged files.
+
 Relative L2 error against the official pipeline in f32, K3 build, on the same
 inputs, as `tests/reference_run.py compare` prints it (limits: 1e-4 for the
 embedding, 1e-3 for the first frame, 2e-2 for the final latents, 5e-2 for the

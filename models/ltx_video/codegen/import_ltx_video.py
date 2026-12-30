@@ -273,6 +273,26 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def sample_sha256(path):
+    """SHA-256 of 1024 pages spread evenly over a file (LtxVideoRunner.cpp has
+    the same function): tells other weights or another layout of them without
+    reading all the 15 GB. It does not find single damaged bytes."""
+    digest = hashlib.sha256()
+    pages = -(-os.path.getsize(path) // PAGE)
+    with open(path, "rb") as f:
+        for i in range(1024):
+            f.seek(pages * i // 1024 * PAGE)
+            digest.update(f.read(PAGE))
+    return digest.hexdigest()
+
+
+def weights_marker(samples):
+    """The name of an empty function of the model library: which weights the
+    library was built for."""
+    name = hashlib.sha256("".join(samples).encode()).hexdigest()[:16]
+    return f"ltx_weights_{name}"
+
+
 class TextEncoderWeights:
     """The tensors of a sharded safetensors directory, read on use."""
 
@@ -440,9 +460,23 @@ def import_ltx_video(spec, checkpoint, text_encoder, output_dir):
         os.path.join(output_dir, "tokenizer.json"),
     )
 
+    samples = [
+        sample_sha256(os.path.join(output_dir, name))
+        for name in (spec["weight_file"], TEXT_WEIGHTS)
+    ]
+    marker = weights_marker(samples)
     with open(os.path.join(output_dir, KERNELS_MLIR), "w") as out:
-        out.write(kernels.module())
+        out.write(
+            kernels.module().replace(
+                "module {\n",
+                f"module {{\nfunc.func @{marker}() {{\nreturn\n}}\n",
+                1,
+            )
+        )
     abi = {
+        "params_sample_sha256": samples[0],
+        "text_params_sample_sha256": samples[1],
+        "weights_marker": marker,
         "latent_frames": f,
         "latent_height": h,
         "latent_width": w,

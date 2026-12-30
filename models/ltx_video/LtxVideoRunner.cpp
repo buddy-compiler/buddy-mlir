@@ -245,68 +245,6 @@ std::string constantPath(const ModelManifest &m, const char *name) {
   fail(std::string("the manifest lacks the constant '") + name + "'");
 }
 
-/// A read-only mapping of the weight file.
-class Weights {
-public:
-  Weights(const std::string &path, int64_t bytes) : bytes_(bytes) {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
-      fail("cannot open the weights " + path + ": " + std::strerror(errno));
-    struct stat st;
-    const bool statOk = ::fstat(fd, &st) == 0;
-    if (!statOk || st.st_size != bytes) {
-      ::close(fd);
-      fail("the weights " + path + " have " +
-           (statOk ? std::to_string(st.st_size) : "?") + " bytes, expected " +
-           std::to_string(bytes) + " (incomplete copy?)");
-    }
-    void *p = ::mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
-    ::close(fd);
-    if (p == MAP_FAILED)
-      fail("cannot map the weights " + path + ": " + std::strerror(errno));
-    data_ = static_cast<char *>(p);
-  }
-  Weights(const Weights &) = delete;
-  Weights &operator=(const Weights &) = delete;
-  ~Weights() { ::munmap(data_, bytes_); }
-
-  D1 section(int64_t offset, int64_t size) const {
-    if (offset % 4 || size % 4 || offset + size > bytes_)
-      fail("bad weight section in the manifest");
-    return describe<1>(reinterpret_cast<const float *>(data_ + offset),
-                       {size / 4});
-  }
-  const void *bytes(int64_t offset, int64_t size) const {
-    if (offset + size > bytes_)
-      fail("bad weight section in the manifest");
-    return data_ + offset;
-  }
-  /// Starts to read [offset, offset + size) from the disk.
-  void prefetch(int64_t offset, int64_t size) {
-    const int64_t end = std::min(offset + size, bytes_);
-    offset &= ~int64_t(::sysconf(_SC_PAGESIZE) - 1);
-    if (offset < end)
-      ::madvise(data_ + offset, end - offset, MADV_WILLNEED);
-  }
-  /// Drops the pages of [0, end) from memory.
-  void release(int64_t end) {
-    ::madvise(data_, end & ~int64_t(::sysconf(_SC_PAGESIZE) - 1),
-              MADV_DONTNEED);
-  }
-
-private:
-  char *data_ = nullptr;
-  int64_t bytes_ = 0;
-};
-
-/// What a video is generated from.
-struct Conditions {
-  std::string prompt;
-  std::vector<float> text;       // [text tokens, 4096]
-  std::vector<float> textMask;   // [text tokens], 1 = a token of the prompt
-  std::vector<float> firstFrame; // [tokens per frame, 128], or empty
-};
-
 std::string hexDigest(const void *data, size_t size) {
   llvm::SHA256 sha;
   const auto *p = static_cast<const uint8_t *>(data);
@@ -626,6 +564,86 @@ std::string fileDigest(const fs::path &path) {
   return hexDigest(data.data(), data.size());
 }
 
+/// A read-only mapping of the weight file.
+class Weights {
+public:
+  Weights(const std::string &path, int64_t bytes) : bytes_(bytes) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+      fail("cannot open the weights " + path + ": " + std::strerror(errno));
+    struct stat st;
+    const bool statOk = ::fstat(fd, &st) == 0;
+    if (!statOk || st.st_size != bytes) {
+      ::close(fd);
+      fail("the weights " + path + " have " +
+           (statOk ? std::to_string(st.st_size) : "?") + " bytes, expected " +
+           std::to_string(bytes) + " (incomplete copy?)");
+    }
+    void *p = ::mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (p == MAP_FAILED)
+      fail("cannot map the weights " + path + ": " + std::strerror(errno));
+    data_ = static_cast<char *>(p);
+  }
+  Weights(const Weights &) = delete;
+  Weights &operator=(const Weights &) = delete;
+  ~Weights() { ::munmap(data_, bytes_); }
+
+  D1 section(int64_t offset, int64_t size) const {
+    if (offset % 4 || size % 4 || offset + size > bytes_)
+      fail("bad weight section in the manifest");
+    return describe<1>(reinterpret_cast<const float *>(data_ + offset),
+                       {size / 4});
+  }
+  const void *bytes(int64_t offset, int64_t size) const {
+    if (offset + size > bytes_)
+      fail("bad weight section in the manifest");
+    return data_ + offset;
+  }
+  /// Fails unless these are the weights the package was built with. As
+  /// sample_sha256 of import_ltx_video.py: 1024 pages, not the whole file.
+  void verify(const std::string &path, const std::string &expected) const {
+    constexpr int64_t page = 4096, count = 1024;
+    const int64_t pages = (bytes_ + page - 1) / page;
+    std::vector<char> sample;
+    sample.reserve(page * count);
+    for (int64_t i = 0; i < count; ++i) {
+      const int64_t at = pages * i / count * page;
+      sample.insert(sample.end(), data_ + at,
+                    data_ + std::min(at + page, bytes_));
+    }
+    if (hexDigest(sample.data(), sample.size()) != expected)
+      fail("the weights " + path +
+           " are not those this package was built "
+           "with: take the .rax, the libraries and the .data files from one "
+           "package");
+  }
+  /// Starts to read [offset, offset + size) from the disk.
+  void prefetch(int64_t offset, int64_t size) {
+    const int64_t end = std::min(offset + size, bytes_);
+    offset &= ~int64_t(::sysconf(_SC_PAGESIZE) - 1);
+    if (offset < end)
+      ::madvise(data_ + offset, end - offset, MADV_WILLNEED);
+  }
+  /// Drops the pages of [0, end) from memory.
+  void release(int64_t end) {
+    ::madvise(data_, end & ~int64_t(::sysconf(_SC_PAGESIZE) - 1),
+              MADV_DONTNEED);
+  }
+
+private:
+  char *data_ = nullptr;
+  int64_t bytes_ = 0;
+};
+
+/// What a video is generated from.
+struct Conditions {
+  std::string prompt;
+  std::vector<float> text;       // [text tokens, 4096]
+  std::vector<float> textMask;   // [text tokens], 1 = a token of the prompt
+  std::vector<float> firstFrame; // [tokens per frame, 128], or empty
+};
+
 int64_t peakRssMb(int who) {
   rusage u;
   return ::getrusage(who, &u) == 0 ? u.ru_maxrss / 1024 : -1;
@@ -756,6 +774,9 @@ void LtxVideoRunner::run(const RunConfig &cfg) {
   Weights weights(constantPath(m, "params"), intAttr(m, "params_bytes"));
   auto textWeights = std::make_unique<Weights>(constantPath(m, "text_params"),
                                                intAttr(m, "text_params_bytes"));
+  weights.verify(constantPath(m, "params"), attr(m, "params_sample_sha256"));
+  textWeights->verify(constantPath(m, "text_params"),
+                      attr(m, "text_params_sample_sha256"));
 
   uint64_t seed = cfg.samplerConfig.seed;
   if (seed > 0xFFFFFFFFull)
@@ -782,6 +803,10 @@ void LtxVideoRunner::run(const RunConfig &cfg) {
     void *model = ::dlopen(m.soPath.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!model)
       fail("cannot load the model " + m.soPath + ": " + ::dlerror());
+    if (!::dlsym(model, attr(m, "weights_marker").c_str()))
+      fail("the model library " + m.soPath +
+           " was built for other weights: "
+           "take the .rax, the libraries and the .data files from one package");
     const auto prepare = symbol<PrepareFn>(model, "dit_prepare");
     const auto block = symbol<BlockFn>(model, "dit_block");
     const auto final = symbol<FinalFn>(model, "dit_final");
