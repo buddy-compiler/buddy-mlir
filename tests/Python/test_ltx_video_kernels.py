@@ -14,6 +14,7 @@ import numpy
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
 CODEGEN = os.path.join(ROOT, "models/ltx_video/codegen")
 sys.path.insert(0, CODEGEN)
+import ltx_ime  # noqa: E402
 from ltx_kernels import KernelSet, pack_matrix  # noqa: E402
 
 
@@ -46,21 +47,40 @@ print("kernels:", rc, len(names) == 5 and all(n in ir for n in names))
 # Shapes the kernels do not take are errors.
 bad = [("attn", 6, 100, 129, 2), ("attn", 6, 100, 128, 0)]
 bad += [("conv3d", 2, 2, 2, 100, 48), ("linear", 7, 3, 128)]
+bad += [("linear", 7, 0, 128), ("linear", -7, 128, 128)]
+bad += [("attn", 16, 0, 256, 4), ("conv3d", 1, 1, 0, 128, 8)]
 
 
-def rejected(*args):
+def rejected(ime, *args):
     try:
-        KernelSet("b").get(*args)
+        KernelSet("b", ime).get(*args)
     except ValueError:
         return True
     return False
 
 
-# CHECK: bad shapes: True
-print("bad shapes:", all(rejected(*b) for b in bad))
+# CHECK: bad shapes: True True
+print("bad shapes:", *(all(rejected(i, *b) for b in bad) for i in (0, 1)))
 
 # Two rows of bf16 weights share a word: 1.0 = 0x3F80, -2.0 = 0xC000.
 w = numpy.zeros((2, 128), numpy.float32)
 w[0, 0], w[1, 0] = 1.0, -2.0
 # CHECK: packed: 0x3f80c000
 print("packed:", hex(pack_matrix(w).view(numpy.uint32)[0, 0, 0]))
+
+# The kernels for the matrix engine of the K3 A100 cores.
+kernels = KernelSet("i", ime=True)
+kernels.get("linear", 7, 128, 128)
+kernels.get("conv3d", 2, 2, 2, 128, 48)
+kernels.get("attn", 6, 48, 256, 4)
+kernels.get("attn_bias", 6, 48, 256, 4)
+kernels.get("attn_pair", 16, 48, 256, 4)
+rc, ir = lower(kernels)
+# CHECK: ime kernels: 0 True
+print("ime kernels:", rc, "@llvm.riscv.ime.vfmadot" in ir)
+
+# fp16 for the matrix engine, times 2^12: 4096 = 0x6C00, -8192 = 0xF000.
+w = numpy.zeros((16, 32), numpy.float32)
+w[0, 0], w[1, 0] = 1.0, -2.0
+# CHECK: packed fp16: 0xf0006c00
+print("packed fp16:", hex(ltx_ime.pack_matrix(w).view(numpy.uint32)[0, 0, 0]))

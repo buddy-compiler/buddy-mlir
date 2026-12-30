@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-# Writes the kernels of kernel_test.cpp (kernels.mlir): small shapes that
-# cover the full tiles, the remainders and the paddings.
+# Writes the kernels of kernel_test.cpp: small shapes that cover the full tiles,
+# the remainders and the paddings. With --ime those of ltx_ime.py, which call
+# the function `vfmadot` of kernel_test.cpp in place of the instruction.
+# Usage: gen_kernel_test.py <out.mlir> [--ime]
 import os
 import sys
 
@@ -9,13 +11,30 @@ sys.path.insert(
 )
 from ltx_kernels import KernelSet  # noqa: E402
 
-ks = KernelSet("t")
-ks.get("linear", 13, 6, 128)
-ks.get("linear", 164, 2100, 256)
+ime = "--ime" in sys.argv
+ks = KernelSet("t", ime)
 ks.get("conv3d", 3, 4, 7, 128, 48)
 ks.get("conv3d", 2, 3, 5, 128, 256)
-ks.get("attn", 23, 140, 128, 2)
-ks.get("attn_bias", 7, 128, 128, 2)
-ks.get("attn_pair", 7, 132, 128, 2)
+if ime:
+    ks.get("linear", 13, 128, 128)
+    ks.get("linear", 36, 640, 320)
+    ks.get("attn", 23, 144, 256, 4)
+    ks.get("attn_bias", 7, 128, 256, 4)
+    ks.get("attn_pair", 16, 48, 256, 4)
+else:
+    ks.get("linear", 13, 6, 128)
+    ks.get("linear", 164, 2100, 256)
+    ks.get("attn", 23, 140, 128, 2)
+    ks.get("attn_bias", 7, 128, 128, 2)
+    ks.get("attn_pair", 7, 132, 128, 2)
+text = ks.module()
+if ime:
+    a, c = "vector<[4]xf16>", "vector<[4]xf32>"
+    call = "func.call @vfmadot("
+    text = text.replace('"ime.intr.vfmadot"(', call).replace(
+        "module {",
+        f"module {{\nfunc.func private @vfmadot({c}, {a}, {a}) -> {c}",
+    )
+    assert "ime.intr" not in text and call in text
 with open(sys.argv[1], "w") as f:
-    f.write(ks.module())
+    f.write(text)

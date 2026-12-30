@@ -688,20 +688,40 @@ ATTENTION = {"attn": None, "attn_bias": "column", "attn_pair": "pair"}
 class KernelSet:
     """The kernels a graph calls, each generated once."""
 
-    def __init__(self, prefix):
-        self.prefix, self.parts = prefix, {}
+    def __init__(self, prefix, ime=False):
+        """ime: the matrix products on the matrix engine of the SpacemiT K3
+        A100 cores (ltx_ime.py)."""
+        self.prefix, self.parts, self.ime = prefix, {}, ime
 
     def _gemm(self):
         name = f"{self.prefix}_gemm_block"
-        self.parts.setdefault(name, gemm_block(name))
+        if name not in self.parts:
+            self.parts[name] = gemm_block(name)
+        return name
+
+    def _helper(self, kind):
+        import ltx_ime
+
+        name = f"{self.prefix}_{kind}"
+        if name not in self.parts:
+            self.parts[name] = ltx_ime.HELPERS[kind](name)
         return name
 
     def get(self, kind, *args) -> str:
         """The name of the kernel `kind` for the shapes `args`."""
-        tag = "x".join(str(a) for a in args).replace("-", "m")
+        if any(a <= 0 for a in args):
+            raise ValueError(f"{kind} of shape {args}")
+        tag = "x".join(str(a) for a in args)
         name = f"{self.prefix}_{kind}_{tag}"
         if name not in self.parts:
-            if kind == "linear":
+            if self.ime and kind in ("linear", "conv3d", *ATTENTION):
+                import ltx_ime
+
+                if kind in ATTENTION:
+                    args += (ATTENTION[kind],)
+                make = getattr(ltx_ime, "attn" if kind in ATTENTION else kind)
+                text = make(name, self._helper, *args)
+            elif kind == "linear":
                 text = linear(name, self._gemm(), *args)
             elif kind == "conv3d":
                 text = conv3d(name, self._gemm(), *args)
@@ -713,4 +733,13 @@ class KernelSet:
         return name
 
     def module(self) -> str:
-        return "module {\n" + "\n".join(self.parts.values()) + "}\n"
+        parts = list(self.parts.values())
+        if self.ime:
+            parts.insert(
+                0,
+                "func.func private @buddy_spacemit_tcm_here(i64, i64) -> i64 "
+                "attributes {llvm.emit_c_interface}\n"
+                "func.func private @buddy_spacemit_tcm_pair(i64, i64, i64) -> "
+                "i64 attributes {llvm.emit_c_interface}\n",
+            )
+        return "module {\n" + "\n".join(parts) + "}\n"
