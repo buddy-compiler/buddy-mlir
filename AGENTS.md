@@ -57,3 +57,4 @@ docs/K3DeepSeekR1.md).
 | RVV code generation: LMUL, register pressure, instruction choice | `riscv-rvv-optimization` |
 | Facts about a specific chip (SpacemiT K3, Tenstorrent, ...) | `hardware-targets` |
 | Preparing a commit or pull request | `upstream-pr` |
+| Creating or renaming a source file: its license header | `license-header` |
