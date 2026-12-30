@@ -53,6 +53,7 @@ target_link_libraries(buddy-opt
   LowerGemminiPass
   LowerLinalgToBOSCAMEPass
   LowerLinalgToAMEPass
+  LowerLinalgToBDLAMEPass
   BuddyKernelContract
   LowerLinalgToGemminiPass
   LowerLinalgToIMEPass

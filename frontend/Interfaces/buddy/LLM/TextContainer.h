@@ -98,13 +98,17 @@ public:
   // Tokenizes the prompt with the byte-level BPE encoder of tokenizeQwen3()
   // and the Qwen4 vocabulary (that of Qwen3.5), and wraps it in the Qwen4
   // chat scaffold: <|im_start|>system\nReasoning effort is set to
-  // {effort}.<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n
+  // {effort}.<|im_end|>\n[<|im_start|>system\n{systemPrompt}<|im_end|>\n]
+  // <|im_start|>user\n{prompt}<|im_end|>\n
   // <|im_start|>assistant\n<think>, followed by </think> when the effort is
-  // "off" (no reasoning). `reasoningEffort`: "off", "low", "high", "xhigh".
-  // An invalid effort, a prompt of more than `length` tokens or one the
-  // vocabulary cannot encode throws, and the container keeps its tokens.
+  // "off" (no reasoning). The optional system prompt is its own turn after
+  // the reasoning effort turn, empty: no turn. `reasoningEffort`: "off",
+  // "low", "high", "xhigh". An invalid effort, a prompt of more than
+  // `length` tokens or one the vocabulary cannot encode throws, and the
+  // container keeps its tokens.
   void tokenizeQwen4(const std::string &vocab, size_t length,
-                     const std::string &reasoningEffort = "off");
+                     const std::string &reasoningEffort = "off",
+                     const std::string &systemPrompt = "");
   // Gemma4 Tokenizer
   // This function is designed for tokenizing input text for Gemma4 models.
   // Uses SentencePiece-style BPE with '▁' as the space replacement character.
@@ -203,7 +207,7 @@ private:
   // The ids of the Qwen4 chat scaffold around `str` into `ids`
   // (tokenizeQwen4); throws if they need more than `length`.
   void encodeQwen4(std::vector<size_t> &ids, const std::string &reasoningEffort,
-                   size_t length);
+                   size_t length, const std::string &systemPrompt);
   // Decodes token ids to UTF-8 by the byte-level BPE mapping, stopping at
   // the id `stopId`.
   std::string decodeBpe(int stopId);
@@ -876,8 +880,8 @@ std::vector<size_t> Text<T, N>::encodeBpeDP(const std::string &text,
 
 template <typename T, size_t N>
 void Text<T, N>::encodeQwen4(std::vector<size_t> &ids,
-                             const std::string &reasoningEffort,
-                             size_t length) {
+                             const std::string &reasoningEffort, size_t length,
+                             const std::string &systemPrompt) {
   const size_t imStart = 248045, imEnd = 248046, newline = 198;
   const size_t thinkOpen = 248068, thinkClose = 248069;
   auto text = [&](const std::string &s) {
@@ -888,6 +892,12 @@ void Text<T, N>::encodeQwen4(std::vector<size_t> &ids,
   text("system\nReasoning effort is set to " + reasoningEffort + ".");
   ids.push_back(imEnd);
   ids.push_back(newline);
+  if (!systemPrompt.empty()) {
+    ids.push_back(imStart);
+    text("system\n" + systemPrompt);
+    ids.push_back(imEnd);
+    ids.push_back(newline);
+  }
   ids.push_back(imStart);
   text("user\n" + this->str);
   ids.push_back(imEnd);
@@ -904,7 +914,8 @@ void Text<T, N>::encodeQwen4(std::vector<size_t> &ids,
 
 template <typename T, size_t N>
 void Text<T, N>::tokenizeQwen4(const std::string &vocab, size_t length,
-                               const std::string &reasoningEffort) {
+                               const std::string &reasoningEffort,
+                               const std::string &systemPrompt) {
   if (reasoningEffort != "off" && reasoningEffort != "low" &&
       reasoningEffort != "high" && reasoningEffort != "xhigh")
     throw std::invalid_argument("Qwen4 reasoning effort must be off, low, "
@@ -918,7 +929,7 @@ void Text<T, N>::tokenizeQwen4(const std::string &vocab, size_t length,
   T *data = nullptr;
   try {
     loadVocab(vocab);
-    encodeQwen4(ids, reasoningEffort, length);
+    encodeQwen4(ids, reasoningEffort, length, systemPrompt);
     data = (T *)malloc(sizeof(T) * length);
     if (!data)
       throw std::bad_alloc();

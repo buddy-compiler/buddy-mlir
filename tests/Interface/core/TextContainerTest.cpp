@@ -415,6 +415,31 @@ int main() {
           qwen4Ids(qwen4Container) == qwen4High,
           qwen4Padded(qwen4Container, 36));
 
+  // A system prompt is its own turn between the reasoning effort turn and
+  // the user turn; an empty one adds no turn (qwen4Off above).
+  std::vector<size_t> qwen4SystemExpected(qwen4Off.begin(),
+                                          qwen4Off.begin() + 13);
+  qwen4SystemExpected.insert(qwen4SystemExpected.end(), {248045, 8678, 198});
+  qwen4SystemExpected.insert(qwen4SystemExpected.end(), qwen4Off.begin() + 16,
+                             qwen4Off.begin() + 27);
+  qwen4SystemExpected.insert(qwen4SystemExpected.end(), {248046, 198});
+  qwen4SystemExpected.insert(qwen4SystemExpected.end(), qwen4Off.begin() + 13,
+                             qwen4Off.end());
+  qwen4Container.tokenizeQwen4(qwen4VocabPath, 56, "off", "Hello, 世界! 1+1=2");
+  // CHECK-NEXT: qwen4 system turn: 1 padded: 1
+  fprintf(stderr, "qwen4 system turn: %d padded: %d\n",
+          qwen4Ids(qwen4Container) == qwen4SystemExpected,
+          qwen4Padded(qwen4Container, 56));
+  // CHECK-NEXT: <|im_start|>system
+  // CHECK-NEXT: Reasoning effort is set to off.<|im_end|>
+  // CHECK-NEXT: <|im_start|>system
+  // CHECK-NEXT: Hello, 世界! 1+1=2<|im_end|>
+  // CHECK-NEXT: <|im_start|>user
+  // CHECK-NEXT: Hello, 世界! 1+1=2<|im_end|>
+  // CHECK-NEXT: <|im_start|>assistant
+  // CHECK-NEXT: <think></think>
+  fprintf(stderr, "%s\n", qwen4Container.revertQwen4().c_str());
+
   // A refused call with another vocabulary keeps the earlier one: the
   // earlier tokens still decode.
   std::string qwen4Before = qwen4Container.revertQwen4();

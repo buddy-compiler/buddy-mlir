@@ -14,8 +14,31 @@ name: test cross
 on:
   push:
     branches: [ main ]
+    # Example changes are covered by test-example.yml.
+    paths-ignore:
+      - "examples/**"
+      - "**.md"
+      - "docs/**"
+      - "benchmarks/**"
+      - "tests/**"
+      - ".agents/**"
+      - ".claude/**"
+      - "flake.nix"
+      - "flake.lock"
+      - "nix/**"
   pull_request:
     branches: [ main ]
+    paths-ignore:
+      - "examples/**"
+      - "**.md"
+      - "docs/**"
+      - "benchmarks/**"
+      - "tests/**"
+      - ".agents/**"
+      - ".claude/**"
+      - "flake.nix"
+      - "flake.lock"
+      - "nix/**"
   workflow_dispatch:
 
 permissions:
@@ -72,8 +95,7 @@ jobs:
           python-version: "3.12"
           activate-environment: "true"
           no-project: "true"
-          enable-cache: "true"
-          cache-dependency-glob: requirements.txt
+          enable-cache: "false"
 
       - name: Install Python dependencies
         run: |
@@ -138,8 +160,7 @@ jobs:
           python-version: "3.12"
           activate-environment: "true"
           no-project: "true"
-          enable-cache: "true"
-          cache-dependency-glob: requirements.txt
+          enable-cache: "false"
 
       - name: Build LLVM/MLIR and buddy-mlir
         # ci-common, not `make host`: it carries the riscv64 OpenMP flags.

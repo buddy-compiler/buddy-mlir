@@ -3,8 +3,28 @@ name: test-examples
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "benchmarks/**"
+      - "tests/**"
+      - ".agents/**"
+      - ".claude/**"
+      - "flake.nix"
+      - "flake.lock"
+      - "nix/**"
   pull_request:
     branches: [ main ]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "benchmarks/**"
+      - "tests/**"
+      - ".agents/**"
+      - ".claude/**"
+      - "flake.nix"
+      - "flake.lock"
+      - "nix/**"
   workflow_dispatch:
 
 permissions:
@@ -72,8 +92,7 @@ jobs:
           python-version: ${{ matrix.python }}
           activate-environment: "true"
           no-project: "true"
-          enable-cache: "true"
-          cache-dependency-glob: requirements.txt
+          enable-cache: "false"
 
       - name: Build buddy-mlir
         continue-on-error: ${{ matrix.arch == 'arm64' }}
