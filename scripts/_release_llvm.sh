@@ -178,7 +178,7 @@ else
       ninja \
       numpy \
       'nanobind>=2.9,<3.0'
-    run_as_host_user "$@"
+    run_as_host_user "${SCRIPT_PATH}" "$@"
   fi
 
   # ---------------------------------------------------------------------------

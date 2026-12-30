@@ -281,7 +281,7 @@ else
       auditwheel \
       ninja \
       -r requirements.txt
-    run_as_host_user "$@"
+    run_as_host_user "${SCRIPT_PATH}" "$@"
   fi
 
   # ---------------------------------------------------------------------------
