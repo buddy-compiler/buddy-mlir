@@ -49,16 +49,16 @@ bad = [("attn", 6, 100, 129, 2), ("attn", 6, 100, 128, 0)]
 bad += [("conv3d", 2, 2, 2, 100, 48), ("linear", 7, 3, 128)]
 
 
-def rejected(*args):
+def rejected(ime, *args):
     try:
-        KernelSet("b").get(*args)
+        KernelSet("b", ime).get(*args)
     except ValueError:
         return True
     return False
 
 
-# CHECK: bad shapes: True
-print("bad shapes:", all(rejected(*b) for b in bad))
+# CHECK: bad shapes: True True
+print("bad shapes:", *(all(rejected(i, *b) for b in bad) for i in (0, 1)))
 
 # Two rows of bf16 weights share a word: 1.0 = 0x3F80, -2.0 = 0xC000.
 w = numpy.zeros((2, 128), numpy.float32)
