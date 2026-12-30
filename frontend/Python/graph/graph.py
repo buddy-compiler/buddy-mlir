@@ -100,6 +100,106 @@ def make_output_memref_descriptor(ranks, dtypes):
     return OutputDescriptor
 
 
+_READONLY_MEMREF_OPS = frozenset(
+    {
+        "affine.load",
+        "memref.dim",
+        "memref.load",
+        "memref.rank",
+        "vector.gather",
+        "vector.load",
+        "vector.maskedload",
+        "vector.transfer_read",
+    }
+)
+
+_MEMREF_VIEW_OPS = frozenset(
+    {
+        "memref.cast",
+        "memref.collapse_shape",
+        "memref.expand_shape",
+        "memref.extract_strided_metadata",
+        "memref.memory_space_cast",
+        "memref.reinterpret_cast",
+        "memref.reshape",
+        "memref.subview",
+        "memref.transpose",
+    }
+)
+
+
+def _is_readonly_memref_arg(arg) -> bool:
+    """Return whether a bufferized entry argument is only read and unreturned."""
+    if not isinstance(arg.type, ir.MemRefType):
+        return False
+    worklist = [arg]
+    seen = [arg]
+    while worklist:
+        current = worklist.pop()
+        for use in current.uses:
+            op = getattr(use.owner, "operation", use.owner)
+            idx = use.operand_number
+            name = op.name
+            if name in _READONLY_MEMREF_OPS:
+                continue
+            if name == "memref.copy":
+                if idx != 0:
+                    return False
+                continue
+            if name in _MEMREF_VIEW_OPS:
+                for res in op.results:
+                    if isinstance(res.type, ir.MemRefType) and not any(
+                        res == item for item in seen
+                    ):
+                        seen.append(res)
+                        worklist.append(res)
+                continue
+            if name.startswith("linalg.") and name != "linalg.yield":
+                if "operandSegmentSizes" in op.attributes:
+                    seg = ir.DenseI32ArrayAttr(
+                        op.attributes["operandSegmentSizes"]
+                    )
+                    if (
+                        len(seg) == 2
+                        and int(seg[0]) + int(seg[1]) == len(op.operands)
+                        and idx < int(seg[0])
+                    ):
+                        continue
+                elif name in (
+                    "linalg.broadcast",
+                    "linalg.copy",
+                    "linalg.softmax",
+                    "linalg.transpose",
+                ):
+                    if idx == 0:
+                        continue
+                elif name == "linalg.reduce":
+                    if idx < len(op.operands) // 2:
+                        continue
+            return False
+    return True
+
+
+def _analyze_readonly_inputs(module_op, func_name: str):
+    """Identify entry memref arguments that are never written or returned."""
+    for region in module_op.regions:
+        for block in region.blocks:
+            for child in block.operations:
+                op = child.operation
+                if op.name != "func.func" or "sym_name" not in op.attributes:
+                    continue
+                name = ir.StringAttr(op.attributes["sym_name"]).value
+                if name != func_name:
+                    continue
+                if not op.regions or not len(op.regions[0].blocks):
+                    return None
+                entry = op.regions[0].blocks[0]
+                return tuple(
+                    _is_readonly_memref_arg(arg) for arg in entry.arguments
+                )
+    return None
+
+
 class NodeType(Enum):
     FakeNode = auto()
     InputNode = auto()
@@ -180,6 +280,7 @@ class Graph:
         self._ctx = ir.Context()
         self._output_memref = None
         self._output_descriptor = None
+        self._readonly_inputs: tuple[bool, ...] | None = None
         self.execution_engine = None
         self.op_groups: dict[str, list[Op]] = {}
         self.group_map_device: dict[str, DeviceType] = {}
@@ -772,6 +873,11 @@ class Graph:
             pm.add("func.func(eliminate-memref-copy)")
             pm.add("func.func(assume-tight-memref-layout)")
             pm.add("func.func(staticize-memref-layout)")
+            pm.run(self._imported_module.operation)
+            self._readonly_inputs = _analyze_readonly_inputs(
+                self._imported_module.operation, self._func_name
+            )
+            pm = PassManager("builtin.module")
             pm.add("matmul-vectorization")
             pm.add("convert-linalg-to-affine-loops")
             pm.add("convert-vector-to-scf")
