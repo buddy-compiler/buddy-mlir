@@ -16,11 +16,12 @@
 #
 # The LTX-Video transformer and VAE (2B, 0.9.6 distilled) and its T5 text
 # encoder in the form the importer compiles: batch 1 without the batch dimension, activations in
-# f32, channels last. The heavy operations are the custom ops buddy::ltx_*,
-# which the importer turns into calls of the kernels of ltx_kernels.py; here
-# they are implemented in PyTorch on the same packed weights, so that the
-# modules can be compared with the official model before they are compiled
-# (tests/stage_test.py).
+# f32, channels last. Only the products with packed weights and the attention
+# are custom ops, buddy::ltx_*, which the importer turns into calls of the
+# kernels of ltx_kernels.py; here they are implemented in PyTorch on the same
+# packed weights, so that the modules can be compared with the official model
+# before they are compiled (tests/stage_test.py). Everything else is PyTorch
+# that goes through the compiler.
 #
 # The sinusoidal timestep features and the rotary table are inputs: the
 # runner computes them. The compiler orders the arguments by their first use
@@ -154,85 +155,63 @@ def attn_pair(
     return _attention(q, k, v, heads, bias)
 
 
-@_op("ltx_rope", lambda x, cos, ssin: x.shape)
-def rope(
-    x: torch.Tensor, cos: torch.Tensor, ssin: torch.Tensor
-) -> torch.Tensor:
-    swapped = x.unflatten(-1, (-1, 2)).flip(-1).flatten(-2)
-    return x * cos + swapped * ssin
+silu = nn.functional.silu
 
 
-@_op("ltx_silu", lambda x: x.shape)
-def silu(x: torch.Tensor) -> torch.Tensor:
-    return nn.functional.silu(x)
-
-
-@_op("ltx_gelu", lambda x: x.shape)
-def gelu(x: torch.Tensor) -> torch.Tensor:
+def gelu(x):
     return nn.functional.gelu(x, approximate="tanh")
 
 
-def _rows(table, x, cond):
-    """Per row of x the row of table [1 or 2, d]: 0 below cond, else 1."""
-    if len(table) == 1:
-        return table[0]
-    index = (torch.arange(len(x)) >= cond).long()
-    return table[index]
+def rope_order() -> numpy.ndarray:
+    """The columns of q and k in the order `rope` takes them: in each head the
+    first elements of the pairs it rotates, then the second ones. The attention
+    does not depend on the order inside a head if q and k have the same."""
+    at = numpy.arange(DIM).reshape(HEADS, -1, 2)
+    return at.transpose(0, 2, 1).reshape(-1)
 
 
-@_op("ltx_norm", lambda x, eps: x.shape)
-def norm(x: torch.Tensor, eps: float) -> torch.Tensor:
-    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+def rope(x, cos, sin):
+    """x [M, DIM] in rope_order; cos and sin [M, DIM / 2]"""
+    x = x.reshape(len(x), HEADS, 2, -1)
+    a, b = x[:, :, 0], x[:, :, 1]
+    cos, sin = cos.reshape(a.shape), sin.reshape(a.shape)
+    return torch.cat((a * cos - b * sin, b * cos + a * sin), -1).flatten(1)
 
 
-@_op("ltx_norm_scale", lambda x, w, eps: x.shape)
-def norm_scale(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
-    return norm(x, eps) * w[0]
+def _inverse_rms(x, eps):
+    return torch.rsqrt((x * x).mean(-1, keepdim=True) + eps)
 
 
-@_op("ltx_norm_ada", lambda x, scale, shift, cond, eps: x.shape)
-def norm_ada(
-    x: torch.Tensor,
-    scale: torch.Tensor,
-    shift: torch.Tensor,
-    cond: int,
-    eps: float,
-) -> torch.Tensor:
-    """norm(x) (1 + scale) + shift; scale and shift are [1, d], or [2, d]:
-    row 0 for the first `cond` rows of x (the conditioning tokens), row 1
-    for the others."""
-    return norm(x, eps) * (1 + _rows(scale, x, cond)) + _rows(shift, x, cond)
+def norm(x, eps):
+    return x * _inverse_rms(x, eps)
 
 
-@_op("ltx_add", lambda x, h: x.shape)
-def add(x: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
-    return x + h
+def norm_ada(x, scale, shift, cond, eps):
+    """norm(x) (1 + scale) + shift; scale and shift are [2, d]: row 0 for the
+    first `cond` rows of x (the conditioning tokens), row 1 for the others."""
+    r = _inverse_rms(x, eps)
+    return torch.cat(
+        (
+            x[:cond] * r[:cond] * (1 + scale[0]) + shift[0],
+            x[cond:] * r[cond:] * (1 + scale[1]) + shift[1],
+        )
+    )
 
 
-@_op("ltx_mul", lambda x, h: x.shape)
-def mul(x: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
-    return x * h
-
-
-@_op("ltx_near", lambda x, k: (x.shape[0] * x.shape[1], k))
-def near(x: torch.Tensor, k: int) -> torch.Tensor:
+def near(x, k):
     """[H, W, C] -> [H W, k]: the 3 x 3 pixels around each, zero outside of
     the picture and beyond 9 C."""
     h, w, c = x.shape
     x = nn.functional.pad(x, (0, 0, 1, 1, 1, 1))
-    parts = [
-        x[i : i + h, j : j + w].reshape(h * w, c)
-        for i in range(3)
-        for j in range(3)
-    ]
-    return nn.functional.pad(torch.cat(parts, 1), (0, k - 9 * c))
+    parts = [x[i : i + h, j : j + w] for i in range(3) for j in range(3)]
+    # flattened as a whole: a flat slice would be a copy
+    parts.append(torch.zeros(h, w, k - 9 * c))
+    return torch.cat(parts, 2).reshape(h * w, k)
 
 
-@_op("ltx_add_gated", lambda x, h, g, cond: x.shape)
-def add_gated(
-    x: torch.Tensor, h: torch.Tensor, g: torch.Tensor, cond: int
-) -> torch.Tensor:
-    return x + h * _rows(g, x, cond)
+def add_gated(x, h, g, cond):
+    """x + h g, the rows of g as in norm_ada"""
+    return torch.cat((x[:cond] + h[:cond] * g[0], x[cond:] + h[cond:] * g[1]))
 
 
 # ---------------------------------------------------------------------------
@@ -261,7 +240,7 @@ def timestep_features(t, scale) -> torch.Tensor:
 
 
 def rotary_table(frames, height, width, fps):
-    """(cos, signed sin) [tokens, DIM]: positions in seconds and pixels,
+    """(cos, sin) [tokens, DIM / 2]: positions in seconds and pixels,
     relative to 20 s and 2048 pixels."""
     t, y, x = torch.meshgrid(
         torch.arange(frames),
@@ -280,9 +259,7 @@ def rotary_table(frames, height, width, fps):
     )
     pad = DIM % 6
     a = torch.cat((torch.zeros(len(a), pad // 2), a), -1)
-    cos = a.cos().repeat_interleave(2, -1)
-    ssin = torch.stack((-a.sin(), a.sin()), -1).flatten(1)
-    return cos, ssin
+    return a.cos(), a.sin()
 
 
 # ---------------------------------------------------------------------------
@@ -360,18 +337,27 @@ class DitPrepare(nn.Module):
 
 
 class Attention(nn.Module):
-    def __init__(self, sd, name):
+    def __init__(self, sd, name, order=None):
+        """order: the columns of q and k"""
         super().__init__()
-        self.q = Linear(sd, name + ".to_q")
-        self.k = Linear(sd, name + ".to_k")
+        order = numpy.arange(DIM) if order is None else order
+
+        def ordered(part):
+            w = sd[f"{name}.to_{part}.weight"].float().numpy().T
+            b = sd[f"{name}.to_{part}.bias"].float().numpy()
+            scale = sd[f"{name}.{part}_norm.weight"].float().numpy()
+            return Linear(None, matrix=w[:, order], bias=b[order]), _param(
+                scale[order]
+            )
+
+        self.q, self.qn = ordered("q")
+        self.k, self.kn = ordered("k")
         self.v = Linear(sd, name + ".to_v")
         self.o = Linear(sd, name + ".to_out.0")
-        self.qn = _param(sd[name + ".q_norm.weight"][None])
-        self.kn = _param(sd[name + ".k_norm.weight"][None])
 
     def qkv(self, x, ctx):
-        q = norm_scale(self.q(x), self.qn, 1e-5)
-        k = norm_scale(self.k(ctx), self.kn, 1e-5)
+        q = norm(self.q(x), 1e-5) * self.qn
+        k = norm(self.k(ctx), 1e-5) * self.kn
         return q, k, self.v(ctx)
 
 
@@ -381,22 +367,22 @@ class DitBlock(nn.Module):
         p = f"{DIT}transformer_blocks.{index}."
         self.cond = cond
         self.table = _param(sd[p + "scale_shift_table"])
-        self.attn1 = Attention(sd, p + "attn1")
+        self.attn1 = Attention(sd, p + "attn1", rope_order())
         self.attn2 = Attention(sd, p + "attn2")
         self.ff_1 = Linear(sd, p + "ff.net.0.proj")
         self.ff_2 = Linear(sd, p + "ff.net.2")
 
-    def forward(self, ada, x, cos, ssin, ctx, bias):
+    def forward(self, ada, x, cos, sin, ctx, bias):
         n = self.cond
         m = ada.view(2, 6, DIM) + self.table
         shift1, scale1, gate1 = m[:, 0], m[:, 1], m[:, 2]
         shift2, scale2, gate2 = m[:, 3], m[:, 4], m[:, 5]
         h = norm_ada(x, scale1, shift1, n, 1e-6)
         q, k, v = self.attn1.qkv(h, h)
-        h = attn(rope(q, cos, ssin), rope(k, cos, ssin), v, HEADS)
+        h = attn(rope(q, cos, sin), rope(k, cos, sin), v, HEADS)
         x = add_gated(x, self.attn1.o(h), gate1, n)
         q, k, v = self.attn2.qkv(x, ctx)
-        x = add(x, self.attn2.o(attn_bias(q, k, v, bias, HEADS)))
+        x = x + self.attn2.o(attn_bias(q, k, v, bias, HEADS))
         h = norm_ada(x, scale2, shift2, n, 1e-6)
         h = self.ff_2(gelu(self.ff_1(h)))
         return add_gated(x, h, gate2, n)
@@ -434,10 +420,10 @@ class ResBlock(nn.Module):
 
     def forward(self, x, temb):
         m = self.table + temb
-        h = norm_ada(x, m[1:2], m[0:1], 0, 1e-8)
+        h = norm(x, 1e-8) * (1 + m[1]) + m[0]
         h = self.conv1(silu(h))
-        h = norm_ada(h, m[3:4], m[2:3], 0, 1e-8)
-        return add(x, self.conv2(silu(h)))
+        h = norm(h, 1e-8) * (1 + m[3]) + m[2]
+        return x + self.conv2(silu(h))
 
 
 class VaeDecoder(nn.Module):
@@ -474,7 +460,7 @@ class VaeDecoder(nn.Module):
                 x = pixel_shuffle(self.ups[i](x))
                 x = x + torch.cat((s, s, s, s), -1)
         m = self.last_table + self.last_time(features).view(2, VAE_WIDTHS[-1])
-        x = self.conv_out(silu(norm_ada(x, m[1:2], m[0:1], 0, 1e-8)))
+        x = self.conv_out(silu(norm(x, 1e-8) * (1 + m[1]) + m[0]))
         f, h, w, _ = x.shape
         x = x.reshape(f, h, w, 3, PATCH, PATCH).permute(0, 1, 5, 2, 4, 3)
         return x.reshape(f, h * PATCH, w * PATCH, 3)
@@ -514,7 +500,7 @@ class FrameResBlock(nn.Module):
 
     def forward(self, x):
         h = self.conv1(silu(norm(x, 1e-8)))
-        return add(x, self.conv2(silu(norm(h, 1e-8))))
+        return x + self.conv2(silu(norm(h, 1e-8)))
 
 
 def space_to_depth(x, time, space, out):
@@ -563,10 +549,9 @@ class VaeEncoder(nn.Module):
             at += layers
             if down:
                 out = ENCODER[i + 1][0]
-                x = add(
-                    space_to_depth(self.downs[i](x), *down, out),
-                    space_to_depth(x, *down, out),
-                )
+                x = space_to_depth(
+                    self.downs[i](x), *down, out
+                ) + space_to_depth(x, *down, out)
         # not a slice: the runner takes dense results only
         return self.conv_out.product_of(silu(norm(x, 1e-8)))
 
@@ -604,7 +589,7 @@ class T5Block(nn.Module):
             return Linear(None, matrix=w, bias=numpy.zeros(w.shape[1], "f4"))
 
         def scale(name):
-            return _param(sd[p + name + ".weight"][None])
+            return _param(sd[p + name + ".weight"])
 
         # T5 does not divide the scores by sqrt(64), the kernel does.
         self.q = linear_of("0.SelfAttention.q", 8.0)
@@ -619,17 +604,17 @@ class T5Block(nn.Module):
         self.norm2 = scale("1.layer_norm")
 
     def forward(self, x, bias):
-        h = norm_scale(x, self.norm1, 1e-6)
+        h = norm(x, 1e-6) * self.norm1
         h = attn_pair(self.q(h), self.k(h), self.v(h), bias, T5_HEADS)
-        x = add(x, self.o(h))
-        h = norm_scale(x, self.norm2, 1e-6)
-        return add(x, self.down(mul(gelu(self.gate(h)), self.up(h))))
+        x = x + self.o(h)
+        h = norm(x, 1e-6) * self.norm2
+        return x + self.down(gelu(self.gate(h)) * self.up(h))
 
 
 class T5Final(nn.Module):
     def __init__(self, sd):
         super().__init__()
-        self.scale = _param(sd["encoder.final_layer_norm.weight"][None])
+        self.scale = _param(sd["encoder.final_layer_norm.weight"])
 
     def forward(self, x):
-        return norm_scale(x, self.scale, 1e-6)
+        return norm(x, 1e-6) * self.scale
