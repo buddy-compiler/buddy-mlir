@@ -90,12 +90,16 @@ disk, December 2026):
 | --- | --- | --- |
 | Text encoder | 3.1 s | not measured |
 | Picture encoder (`--image`) | 0.9 s | not measured |
-| DiT, 8 steps of 28 blocks | 35 s | 241 s |
+| DiT, 8 steps of 28 blocks | 34 s | 241 s |
 | VAE decoder | 10 s | 101 s |
 | H.264 (X100 cores) | 2 s | not measured |
-| Total: text / text and image | 51 / 52 s | not measured |
+| Total: text / text and image | 50 / 51 s | not measured |
 
 From a disk the first run also reads the 14.6 GB of weights.
+
+The runner moves the inference to the A100 cores by itself. Do not write to
+`/proc/set_ai_thread` in the shell before: the encoder would run on those
+cores too, and take 5 s instead of 2 s.
 
 The `.rax`, the libraries and the `.data` files belong together: with those of
 another build (other weights, video size or cores) the run stops with an error
@@ -109,10 +113,10 @@ frames):
 
 | | text | text and image |
 | --- | --- | --- |
-| T5 embedding | 1.0e-5 | 1.0e-5 |
+| T5 embedding | 1.2e-5 | 1.3e-5 |
 | Latents of the first frame | - | 1.8e-4 |
-| Final latents | 3.7e-4 | 1.1e-2 |
-| Decoded frames | 3.9e-4 | 2.3e-3 |
+| Final latents | 4.2e-4 | 1.2e-2 |
+| Decoded frames | 4.3e-4 | 2.3e-3 |
 
 For the column "text and image" the official pipeline got the picture as the
 packaged `ffmpeg` compressed it. Another build of x264 compresses it a little
