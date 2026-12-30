@@ -48,6 +48,8 @@ print("kernels:", rc, len(names) == 5 and all(n in ir for n in names))
 # Shapes the kernels do not take are errors.
 bad = [("attn", 6, 100, 129, 2), ("attn", 6, 100, 128, 0)]
 bad += [("conv3d", 2, 2, 2, 100, 48), ("linear", 7, 3, 128)]
+bad += [("linear", 7, 0, 128), ("linear", -7, 128, 128)]
+bad += [("attn", 16, 0, 256, 4), ("conv3d", 1, 1, 0, 128, 8)]
 
 
 def rejected(ime, *args):

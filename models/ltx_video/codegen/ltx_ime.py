@@ -226,27 +226,31 @@ def _block_scale(f, x, xs, rows, k, lanes):
 def gemm_two(name) -> str:
     """One tile of x W, x split: out = init + sum over ks (even) K steps of
     x [ks][hi0, hi1, lo0, lo1], w [ks][4]. Software pipelined: the operands
-    of a step are loaded during the previous one (the core is in order), so
-    one step past the end is read."""
+    of a step are loaded during the previous one (the core is in order); the
+    last two steps are after the loop, because nothing follows the last."""
 
     def build(f, x, w, init, out, ks, *finish):
         accs = _load_accs(f, init)
         tys = [VF] * 8 + [VH4, VH4]
         inits = accs + [f.load(x, 0, VH4), f.load(w, 0, VH4)]
-        i, args, res = _loop(f, 0, ks, 2, inits, tys)
-        accs, a, b = args[:8], args[8], args[9]
-        base = f.mul(i, 128)
-        for step in (1, 2):
-            o = f.add(base, step * 128)
-            na = f.load(x, o, VH4)
+
+        def step(accs, a, b, at=None):
+            """One K step; loads the operands of the next one from `at`."""
+            na = None if at is None else f.load(x, at, VH4)
             aa = [_part(f, a, j, VH, VH4) for j in range(4)]
             bb = [_part(f, b, j, VH, VH4) for j in range(4)]
             accs = _madot(f, accs, aa[:2], bb)
-            nb = f.load(w, o, VH4)
-            accs = _madot(f, accs, aa[2:], bb)
-            a, b = na, nb
-        _end_loop(f, accs + [a, b], tys)
-        _finish(f, res[:8], out, *finish)
+            nb = None if at is None else f.load(w, at, VH4)
+            return _madot(f, accs, aa[2:], bb), na, nb
+
+        i, args, res = _loop(f, 0, f.sub(ks, 2), 2, inits, tys)
+        state = args[:8], args[8], args[9]
+        base = f.mul(i, 128)
+        for n in (1, 2):
+            state = step(*state, f.add(base, n * 128))
+        _end_loop(f, state[0] + [state[1], state[2]], tys)
+        state = step(res[:8], res[8], res[9], f.mul(f.sub(ks, 1), 128))
+        _finish(f, step(*state)[0], out, *finish)
 
     args = [(a, PTR) for a in ("x", "w", "init", "out")] + [("ks", "index")]
     return _func(name, args + FINISH, build)
@@ -475,8 +479,7 @@ def linear(name, helper, m, k, n) -> str:
     by_panel = panels >= THREADS
 
     def build(f, x, w, b, out):
-        # + 128: gemm_two reads one step more
-        xb, xp = f.scratch(tiles * ks * 128 + 128)
+        xb, xp = f.scratch(tiles * ks * 128)
         ib, inv = f.scratch(tiles)
         t = f.parallel(tiles)
         tb, tmp = f.scratch(k)
@@ -543,8 +546,7 @@ def linear(name, helper, m, k, n) -> str:
         t, _, _ = f.loop(t0, t1)
         near.used = GROUP * KSTEPS * 128
         xm = f.ptr(xp, f.mul(f.add(f.mul(t, ks), k0), 128))
-        # + 128: gemm_two reads one step more
-        xk = near.buffer(KSTEPS * 128 + 128, xm)
+        xk = near.buffer(KSTEPS * 128, xm)
         near.copy(xm, xk, f.mul(kn, 128))
         scale = f.load(inv, t, "f32")
         scale = f.fbin("mulf", scale, f.const(1 / W_SCALE, "f32"), "f32")
@@ -762,7 +764,7 @@ def attn(name, helper, m, s, d, heads, bias_kind) -> str:
         vb, vm = f.scratch(pairs * vw)
         ib, inv = f.scratch(pairs * (panels + 2))
         mb, bias = f.scratch(line)
-        fb, flags = f.scratch(THREADS)
+        fb, bases = f.scratch(2 * THREADS)
         if bias_kind == "column":
             i, _, _ = f.loop(0, ks)
             b8 = f.load(rest[0], f.mul(i, 8), V8)
@@ -770,12 +772,12 @@ def attn(name, helper, m, s, d, heads, bias_kind) -> str:
             f.store(b8, bias, f.add(f.mul(i, 64), f.mul(r, 8)), V8)
             f.end()
             f.end()
-        # Sharing needs both threads of a pair on it.
+        # The TCM that every thread has now. The regions below use these
+        # addresses and do not ask again: if a thread moved to another core in
+        # between, they could disagree on where k and v are.
         u = f.parallel(THREADS)
         base = f.op(f"llvm.ptrtoint {_tcm_base(f, helper, u)} : {PTR} to i64")
-        some = f.op(f"arith.cmpi ne, {base}, {f.const(0, 'i64')} : i64")
-        some = f.op(f"arith.extui {some} : i1 to i32")
-        f.store(some, flags, u, "i32")
+        f.store(base, bases, f.mul(u, 2), "i64")
         f.end_parallel()
 
         def half(u, total):
@@ -791,15 +793,12 @@ def attn(name, helper, m, s, d, heads, bias_kind) -> str:
         def shared(u, group):
             """Head offset, near buffers and scales of the pair of u."""
             pair = f.bin("divui", u, 2)
-            two = f.mul(pair, 2)
-            a, b = (f.load(flags, f.add(two, j), "i32") for j in (0, 1))
-            both = f.op(f"arith.andi {a}, {b} : i32")
-            both = f.op(f"arith.cmpi ne, {both}, {f.const(0, 'i32')} : i32")
-            null = f.op(f"llvm.mlir.zero : {PTR}")
-            base = f.op(
-                f"arith.select {both}, {_tcm_base(f, helper, u)}, {null} : "
-                f"{PTR}"
-            )
+            two = f.mul(pair, 4)
+            a, b = (f.load(bases, f.add(two, 2 * j), "i64") for j in (0, 1))
+            # Both have the address of the TCM of the pair or null; sharing
+            # needs both threads on it.
+            both = f.op(f"arith.andi {a}, {b} : i64")
+            base = f.op(f"llvm.inttoptr {both} : i64 to {PTR}")
             near = _Near(f, base, 0, 2 * TCM_WORDS)
             kp = near.buffer(kw, f.ptr(km, f.mul(pair, kw)))
             vp = near.buffer(vw, f.ptr(vm, f.mul(pair, vw)))
