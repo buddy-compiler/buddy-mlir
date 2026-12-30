@@ -200,6 +200,75 @@ def _analyze_readonly_inputs(module_op, func_name: str):
     return None
 
 
+def _is_heap_or_arg_return_memref(val, entry_args) -> bool:
+    """Return True if a returned MemRef roots at memref.alloc or an entry arg."""
+    cur = val
+    seen = [cur]
+    while True:
+        if not isinstance(cur.type, ir.MemRefType):
+            return False
+        if ir.MemRefType(cur.type).memory_space is not None:
+            return False
+        down = cur.maybe_downcast()
+        if isinstance(down, ir.BlockArgument):
+            return any(cur == arg for arg in entry_args)
+        if not isinstance(down, ir.OpResult):
+            return False
+        owner = getattr(down.owner, "operation", down.owner)
+        if owner.name in ("memref.alloc", "bufferization.clone"):
+            return True
+        if owner.name in _MEMREF_VIEW_OPS and len(owner.operands) >= 1:
+            nxt = owner.operands[0]
+            if any(nxt == item for item in seen):
+                return False
+            seen.append(nxt)
+            cur = nxt
+            continue
+        return False
+
+
+def _analyze_non_global_outputs(module_op, func_name: str) -> bool:
+    """Return True when every MemRef returned by func_name is heap or input."""
+    for region in module_op.regions:
+        for block in region.blocks:
+            for child in block.operations:
+                op = child.operation
+                if op.name != "func.func" or "sym_name" not in op.attributes:
+                    continue
+                name = ir.StringAttr(op.attributes["sym_name"]).value
+                if name != func_name:
+                    continue
+                if not op.regions or not len(op.regions[0].blocks):
+                    return False
+                entry = op.regions[0].blocks[0]
+                entry_args = list(entry.arguments)
+                found_return = False
+                regions = [op.regions[0]]
+                while regions:
+                    reg = regions.pop()
+                    for blk in reg.blocks:
+                        for inner in blk.operations:
+                            inner_op = inner.operation
+                            if inner_op.name == "func.func":
+                                continue
+                            if inner_op.name == "func.return":
+                                found_return = True
+                                for operand in inner_op.operands:
+                                    if isinstance(
+                                        operand.type, ir.UnrankedMemRefType
+                                    ):
+                                        return False
+                                    if isinstance(
+                                        operand.type, ir.MemRefType
+                                    ) and not _is_heap_or_arg_return_memref(
+                                        operand, entry_args
+                                    ):
+                                        return False
+                            regions.extend(inner_op.regions)
+                return found_return
+    return False
+
+
 class NodeType(Enum):
     FakeNode = auto()
     InputNode = auto()
@@ -281,6 +350,7 @@ class Graph:
         self._output_memref = None
         self._output_descriptor = None
         self._readonly_inputs: tuple[bool, ...] | None = None
+        self._non_global_outputs: bool | None = None
         self.execution_engine = None
         self.op_groups: dict[str, list[Op]] = {}
         self.group_map_device: dict[str, DeviceType] = {}
@@ -875,6 +945,9 @@ class Graph:
             pm.add("func.func(staticize-memref-layout)")
             pm.run(self._imported_module.operation)
             self._readonly_inputs = _analyze_readonly_inputs(
+                self._imported_module.operation, self._func_name
+            )
+            self._non_global_outputs = _analyze_non_global_outputs(
                 self._imported_module.operation, self._func_name
             )
             pm = PassManager("builtin.module")
