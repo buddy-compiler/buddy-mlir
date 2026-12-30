@@ -695,19 +695,23 @@ class KernelSet:
 
     def _gemm(self):
         name = f"{self.prefix}_gemm_block"
-        self.parts.setdefault(name, gemm_block(name))
+        if name not in self.parts:
+            self.parts[name] = gemm_block(name)
         return name
 
     def _helper(self, kind):
         import ltx_ime
 
         name = f"{self.prefix}_{kind}"
-        self.parts.setdefault(name, ltx_ime.HELPERS[kind](name))
+        if name not in self.parts:
+            self.parts[name] = ltx_ime.HELPERS[kind](name)
         return name
 
     def get(self, kind, *args) -> str:
         """The name of the kernel `kind` for the shapes `args`."""
-        tag = "x".join(str(a) for a in args).replace("-", "m")
+        if any(a <= 0 for a in args):
+            raise ValueError(f"{kind} of shape {args}")
+        tag = "x".join(str(a) for a in args)
         name = f"{self.prefix}_{kind}_{tag}"
         if name not in self.parts:
             if self.ime and kind in ("linear", "conv3d", *ATTENTION):
