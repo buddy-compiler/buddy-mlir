@@ -1092,7 +1092,8 @@ class _Rewriter:
                 raise RuntimeError(
                     "k3_w4: cache_attention: needs q [T, Hq * D], k / v "
                     "[T, Hkv * D], caches [1, Hkv, L, D], pos [T], Hq a "
-                    f"multiple of Hkv, D a multiple of {ATTN_DIMS}, T 1 to 4 or "
+                    f"multiple of Hkv, D a multiple of {ATTN_DIMS}, "
+                    "T 1 to 4 or "
                     f"a multiple of {ATTN_ROWS}; got q {[m, hd_all]}, k "
                     f"{self._shape(k)}, v {self._shape(v)}, caches {cshape} "
                     f"/ {self._shape(vc)}, pos {self._shape(pos)}"
@@ -1161,7 +1162,8 @@ class _Rewriter:
             rows = pos[0]
             if pos != [rows] or key != [rows, heads * dim] or value != key:
                 raise RuntimeError(
-                    "k3_w4: cache_update has incompatible row and position shapes"
+                    "k3_w4: cache_update has incompatible "
+                    "row and position shapes"
                 )
             spec = {
                 "name": f"k3_kv_update_m{rows}_h{heads}_c{context}_d{dim}",

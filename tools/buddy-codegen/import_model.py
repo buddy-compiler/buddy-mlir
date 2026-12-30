@@ -1579,7 +1579,7 @@ def align_mtp_parameters(graphs):
 
 
 def apply_mtp_w4(graphs, config, width):
-    """Pack the three MTP graphs into a shared layout and add the LM head kernel."""
+    """Pack the MTP graphs together and add the LM head kernel."""
     from buddy.compiler.graph.transform.k3_w4 import k3_w4_rewrite, kernel_spec
 
     threads = config["compilation"]["num_threads"]
@@ -2096,7 +2096,7 @@ def _mtp_shared_weight_offsets(main_graph, width, vocab):
 
 
 def _export_mtp_weights(graph, output_dir):
-    """Write the draft parameters in the order used by the compiled functions."""
+    """Write draft parameters in compiled argument order."""
     from buddy.compiler.graph.type import TensorDType
 
     weights = {}

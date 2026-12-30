@@ -754,7 +754,8 @@ def derive_prefill_chunk(spec: dict, shape: dict, tiered: bool) -> int:
         )
     if spec.get("mtp", False) and (not chunk or chunk % W4G32_IME_ROWS):
         raise ValueError(
-            f"MTP prefill needs a chunk that is a positive multiple of {W4G32_IME_ROWS}"
+            "MTP prefill needs a chunk that is a positive multiple of "
+            f"{W4G32_IME_ROWS}"
         )
     return chunk
 
