@@ -4,6 +4,7 @@
 # are checked under qemu by models/ltx_video/tests/run_kernel_test.sh.
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
 CODEGEN = os.path.join(ROOT, "models/ltx_video/codegen")
 sys.path.insert(0, CODEGEN)
 import ltx_ime  # noqa: E402
+from import_ltx_video import _with_buffers  # noqa: E402
 from ltx_kernels import KernelSet, pack_matrix  # noqa: E402
 
 
@@ -84,3 +86,93 @@ w = numpy.zeros((16, 32), numpy.float32)
 w[0, 0], w[1, 0] = 1.0, -2.0
 # CHECK: packed fp16: 0xf0006c00
 print("packed fp16:", hex(ltx_ime.pack_matrix(w).view(numpy.uint32)[0, 0, 0]))
+
+# A concatenation is written in place and passed to a kernel. On tensors, one-shot
+# bufferization assumes that the result of a kernel may be any argument, thus
+# that %6 and %arg1 may be one buffer, and copies %6. On buffers
+# (_with_buffers) it does not.
+CONCATENATION = """
+func.func private @ltx_f(tensor<8xf32>, tensor<8xf32>) -> tensor<8xf32> attributes {llvm.emit_c_interface}
+func.func @subgraph(%arg0: tensor<4xf32>, %arg1: tensor<8xf32>) -> tensor<8xf32> {
+  %0 = bufferization.alloc_tensor() : tensor<8xf32>
+  %1 = tensor.extract_slice %0[0] [4] [1] : tensor<8xf32> to tensor<4xf32>
+  %2 = linalg.copy ins(%arg0 : tensor<4xf32>) outs(%1 : tensor<4xf32>) -> tensor<4xf32>
+  %3 = tensor.insert_slice %2 into %0[0] [4] [1] : tensor<4xf32> into tensor<8xf32>
+  %4 = tensor.extract_slice %3[4] [4] [1] : tensor<8xf32> to tensor<4xf32>
+  %5 = linalg.copy ins(%arg0 : tensor<4xf32>) outs(%4 : tensor<4xf32>) -> tensor<4xf32>
+  %6 = tensor.insert_slice %5 into %3[4] [4] [1] : tensor<4xf32> into tensor<8xf32>
+  %7 = call @ltx_f(%6, %arg1) : (tensor<8xf32>, tensor<8xf32>) -> tensor<8xf32>
+  return %7 : tensor<8xf32>
+}
+"""
+
+
+def run_passes(module, *passes):
+    r = subprocess.run(
+        ["buddy-opt", *passes],
+        input=module,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return r.stdout
+
+
+def bufferized(module):
+    options = "bufferize-function-boundaries "
+    options += "function-boundary-type-conversion=identity-layout-map"
+    return run_passes(module, f"-one-shot-bufferize={options}", "-canonicalize")
+
+
+# Two copies are the concatenation.
+# CHECK: copies: 3 2
+tensors, buffers = CONCATENATION, _with_buffers(CONCATENATION)
+print(
+    "copies:", *(bufferized(m).count("memref.copy") for m in (tensors, buffers))
+)
+
+# The kernels take contiguous buffers: rows of a matrix are passed as they are,
+# columns are an error.
+SLICE = """
+func.func private @ltx_f(tensor<2x128xf32>) -> tensor<2x128xf32> attributes {llvm.emit_c_interface}
+func.func @subgraph(%arg0: tensor<SOURCExf32>) -> tensor<2x128xf32> {
+  %0 = tensor.extract_slice %arg0[OFFSET] [2, 128] [1, 1] : tensor<SOURCExf32> to tensor<2x128xf32>
+  %1 = call @ltx_f(%0) : (tensor<2x128xf32>) -> tensor<2x128xf32>
+  return %1 : tensor<2x128xf32>
+}
+"""
+
+
+def slice_of(source, offset):
+    text = SLICE.replace("SOURCE", source).replace("OFFSET", offset)
+    try:
+        text = bufferized(_with_buffers(text))
+    except subprocess.CalledProcessError:
+        return "error"
+    return "passed" if "memref.copy" not in text else "copied"
+
+
+# CHECK: rows: passed columns: error
+print(
+    "rows:", slice_of("8x128", "3, 0"), "columns:", slice_of("2x256", "0, 64")
+)
+
+# The passes of lower_to_obj.sh free the result of a kernel after its last use,
+# not at the end of the function.
+CHAIN = """
+func.func private @ltx_f(tensor<8xf32>) -> tensor<8xf32> attributes {llvm.emit_c_interface}
+func.func @subgraph(%arg0: tensor<8xf32>) -> tensor<8xf32> {
+  %0 = call @ltx_f(%arg0) : (tensor<8xf32>) -> tensor<8xf32>
+  %1 = call @ltx_f(%0) : (tensor<8xf32>) -> tensor<8xf32>
+  %2 = call @ltx_f(%1) : (tensor<8xf32>) -> tensor<8xf32>
+  return %2 : tensor<8xf32>
+}
+"""
+with open(os.path.join(CODEGEN, "lower_to_obj.sh")) as f:
+    passes = re.search(r"DEALLOCATE=\((.*?)\)", f.read(), re.S)[1].split()
+text = run_passes(bufferized(_with_buffers(CHAIN)), *passes)
+steps = re.findall(r"memref\.alloc\(|call @ltx_f|memref\.dealloc|return", text)
+# CHECK: buffers: alloc call alloc call dealloc alloc call dealloc return
+short = {"memref.alloc(": "alloc", "call @ltx_f": "call"}
+short["memref.dealloc"] = "dealloc"
+print("buffers:", *(short.get(s, s) for s in steps))
