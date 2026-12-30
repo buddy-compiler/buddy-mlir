@@ -95,7 +95,6 @@ def _lower_ops(graph, kernels):
             args_index=[0] * len(args),
             tensor_meta={"shape": out, "dtype": node.tensor_meta["dtype"]},
             name=node.name,
-            written_args=[],
         )
         call._parents = list(node._parents)
         call._children = list(node._children)
@@ -104,12 +103,52 @@ def _lower_ops(graph, kernels):
     graph._enable_external_calls = True
 
 
-def _with_layouts(subgraph):
-    """Declares the layouts of the arguments of the subgraph (contiguous, at an
-    offset: the parameters are parts of one buffer) and of the kernels (any).
-    lower_to_obj.sh bufferizes everything else at the boundaries of functions,
-    the results of the kernels, as contiguous. With the default, unknown
-    strides, the ops on these buffers could not be vectorized."""
+def _strided(shape, strides):
+    return f"memref<{shape}, strided<[{', '.join(strides)}], offset: ?>>"
+
+
+def _call_on_buffers(line):
+    """The declaration or the call of a kernel, on buffers instead of tensors.
+    A kernel only reads its arguments (`read_only`) and returns a new buffer
+    (`restrict`). A declaration on tensors cannot say the second: one-shot
+    bufferization assumes that the result may be any of the arguments, thus
+    that the arguments may share a buffer, and copies some of them. The
+    arguments have any strides; the result is contiguous."""
+    head, types = line.split(" -> ")[0], re.findall(r"tensor<([^<>]*)>", line)
+    buffers = [_strided(t, "?" * t.count("x")) for t in types[:-1]]
+    result = f"memref<{types[-1]}>"
+    declared = re.match(r"(.*func\.func private @\w+)\(", head)
+    if declared:
+        attributes = line[line.index(" attributes ") :]
+        return f"{declared[1]}({', '.join(buffers)}) -> {result}{attributes}"
+    indent, name, kernel, operands = re.match(
+        r"(\s*)%(\w+) = (?:func\.)?call (@\w+)\((.*?)\)", head
+    ).groups()
+    lines, args = [], []
+    for i, (operand, tensor, buffer) in enumerate(
+        zip(operands.split(", "), types, buffers, strict=False)
+    ):
+        args.append(f"%k{name}_{i}")
+        lines.append(
+            f"{args[-1]} = bufferization.to_buffer {operand} read_only"
+            f" : tensor<{tensor}> to {buffer}"
+        )
+    lines.append(
+        f"%k{name} = func.call {kernel}({', '.join(args)})"
+        f" : ({', '.join(buffers)}) -> {result}"
+    )
+    lines.append(
+        f"%{name} = bufferization.to_tensor %k{name} restrict writable"
+        f" : {result} to tensor<{types[-1]}>"
+    )
+    return "\n".join(indent + x for x in lines)
+
+
+def _with_buffers(subgraph):
+    """Puts the kernel calls on buffers and declares the layouts of the
+    arguments of the subgraph: contiguous, at an offset (the parameters are
+    parts of one buffer). With the default, unknown strides, the ops on these
+    buffers could not be vectorized."""
 
     def argument(match):
         strides, stride = [], 1
@@ -119,16 +158,10 @@ def _with_layouts(subgraph):
         layout = f"strided<{strides}, offset: ?>"
         return f"{match[0]} {{bufferization.buffer_layout = {layout}}}"
 
-    def kernel_argument(match):
-        strides = ", ".join("?" for _ in match[1].split("x")[:-1])
-        layout = f"strided<[{strides}], offset: ?>"
-        return f"{match[0]}, bufferization.buffer_layout = {layout}"
-
     lines = subgraph.split("\n")
     for i, line in enumerate(lines):
-        if "func.func private @" in line:
-            pattern = r'tensor<([^<>]*)> {bufferization\.access = "read"'
-            lines[i] = re.sub(pattern, kernel_argument, line)
+        if "func.func private @" in line or re.search(r"\bcall @ltx_", line):
+            lines[i] = _call_on_buffers(line)
         elif "func.func @" in line:
             lines[i] = re.sub(r"%arg\d+: tensor<([^<>]*)>", argument, line)
     return "\n".join(lines)
@@ -181,7 +214,7 @@ def export_stage(stage, module, inputs, kernels, output_dir):
     subgraph = str(driver.subgraphs[0]._imported_module).replace(
         "@subgraph0", f"@subgraph_{stage}"
     )
-    subgraph = _with_layouts(subgraph)
+    subgraph = _with_buffers(subgraph)
     forward = (
         str(driver.construct_main_graph(True))
         .replace("@subgraph0", f"@subgraph_{stage}")

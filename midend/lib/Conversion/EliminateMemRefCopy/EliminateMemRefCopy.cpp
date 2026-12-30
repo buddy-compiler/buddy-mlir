@@ -42,7 +42,6 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/SetVector.h"
 
 using namespace mlir;
 
@@ -532,132 +531,12 @@ public:
     registry.insert<memref::MemRefDialect>();
   }
 };
-// The operations that access the memory of `value`, or of a view of it, with
-// the operand they access it through. Fails on operations through which the
-// memory may be reached later under another name: calls, terminators and
-// everything that returns a memref and is not a view.
-static LogicalResult collectAccesses(Value value,
-                                     SmallVectorImpl<OpOperand *> &accesses) {
-  for (OpOperand &use : value.getUses()) {
-    Operation *user = use.getOwner();
-    if (isa<ViewLikeOpInterface, memref::CastOp>(user)) {
-      for (Value result : user->getResults())
-        if (failed(collectAccesses(result, accesses)))
-          return failure();
-      continue;
-    }
-    if (isa<CallOpInterface>(user) || user->hasTrait<OpTrait::IsTerminator>() ||
-        !isa<MemoryEffectOpInterface>(user) ||
-        llvm::any_of(user->getResultTypes(), llvm::IsaPred<BaseMemRefType>))
-      return failure();
-    accesses.push_back(&use);
-  }
-  return success();
-}
-
-// Whether `copy` copies a part of `from` to the same part of `to`.
-static bool copiesSamePart(memref::CopyOp copy, Value from, Value to) {
-  auto source = copy.getSource().getDefiningOp<memref::SubViewOp>();
-  auto target = copy.getTarget().getDefiningOp<memref::SubViewOp>();
-  return source && target && source.getSource() == from &&
-         target.getSource() == to && source.getType() == target.getType() &&
-         source.getMixedOffsets() == target.getMixedOffsets() &&
-         source.getMixedSizes() == target.getMixedSizes() &&
-         source.getMixedStrides() == target.getMixedStrides();
-}
-
-// A copy of a whole allocation into another one, where the first is dead
-// afterwards:
-//   memref.copy %a, %b
-//   memref.copy %a[part], %b[part]    (any number, none included)
-//   ... uses of %b ...
-// %b becomes %a and the copies go. Bufferization writes concatenations this
-// way when they are passed to external functions, whose results it has to
-// assume to alias their arguments. Runs before the deallocations are inserted.
-struct ReuseCopiedAllocPattern : public OpRewritePattern<memref::CopyOp> {
-  using OpRewritePattern<memref::CopyOp>::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(memref::CopyOp copyOp,
-                                PatternRewriter &rewriter) const override {
-    auto from = copyOp.getSource().getDefiningOp<memref::AllocOp>();
-    auto to = copyOp.getTarget().getDefiningOp<memref::AllocOp>();
-    Block *block = copyOp->getBlock();
-    if (!from || !to || from == to || from.getType() != to.getType() ||
-        from.getAlignment() != to.getAlignment() || from->getBlock() != block ||
-        to->getBlock() != block ||
-        !llvm::equal(from->getOperands(), to->getOperands()))
-      return failure();
-
-    SmallVector<OpOperand *> accesses;
-    if (failed(collectAccesses(from, accesses)))
-      return failure();
-    // After the copy `from` is only read, by copies of its parts.
-    SetVector<Operation *> parts;
-    Operation *last = copyOp;
-    for (OpOperand *use : accesses) {
-      Operation *user = use->getOwner();
-      Operation *ancestor = block->findAncestorOpInBlock(*user);
-      if (!ancestor)
-        return failure();
-      if (user == copyOp || ancestor->isBeforeInBlock(copyOp))
-        continue;
-      auto part = dyn_cast<memref::CopyOp>(user);
-      if (!part || user != ancestor || !copiesSamePart(part, from, to))
-        return failure();
-      parts.insert(part);
-      if (last->isBeforeInBlock(part))
-        last = part;
-    }
-    // `to` has the content of `from` until the last of these copies.
-    SmallVector<Value> views = {to.getResult()};
-    while (!views.empty()) {
-      Value view = views.pop_back_val();
-      for (Operation *user : view.getUsers()) {
-        Operation *ancestor = block->findAncestorOpInBlock(*user);
-        if (!ancestor || (user != copyOp && ancestor->isBeforeInBlock(copyOp)))
-          return failure();
-        if (isa<ViewLikeOpInterface, memref::CastOp>(user)) {
-          llvm::append_range(views, user->getResults());
-          continue;
-        }
-        if (user != copyOp && !parts.contains(user) &&
-            !last->isBeforeInBlock(ancestor))
-          return failure();
-      }
-    }
-
-    for (Operation *part : parts)
-      rewriter.eraseOp(part);
-    rewriter.eraseOp(copyOp);
-    rewriter.replaceOp(to, from.getResult());
-    return success();
-  }
-};
-
-class ReuseCopiedAllocPass
-    : public PassWrapper<ReuseCopiedAllocPass, OperationPass<func::FuncOp>> {
-public:
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ReuseCopiedAllocPass)
-  StringRef getArgument() const final { return "reuse-copied-alloc"; }
-  StringRef getDescription() const final {
-    return "Use an allocation that is dead after it was copied to another one "
-           "in place of the copy.";
-  }
-
-  void runOnOperation() override {
-    RewritePatternSet patterns(&getContext());
-    patterns.add<ReuseCopiedAllocPattern>(&getContext());
-    if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))
-      signalPassFailure();
-  }
-};
 } // namespace
 
 namespace mlir {
 namespace buddy {
 void registerEliminateMemRefCopyPass() {
   PassRegistration<EliminateMemRefCopyPass>();
-  PassRegistration<ReuseCopiedAllocPass>();
 }
 } // namespace buddy
 } // namespace mlir

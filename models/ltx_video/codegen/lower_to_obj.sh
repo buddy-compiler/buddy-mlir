@@ -8,7 +8,6 @@
 # - empty tensors are eliminated after the fusion: the parts of a concatenation
 #   are written in place;
 # - exp and tanh are vector polynomials, not calls of libm for each element;
-# - a concatenation passed to a kernel is not copied (-reuse-copied-alloc);
 # - sums may be reordered, as those of PyTorch.
 # The kernels of all stages (ltx_kernels.mlir, next to the input) are linked
 # into the object of the subgraph of LTX_KERNELS_STAGE.
@@ -45,7 +44,7 @@ COPIES="builtin.module(func.func(convert-strided-memref-copy-to-linalg))"
       -eliminate-empty-tensors \
       -empty-tensor-to-alloc-tensor \
       "-one-shot-bufferize=$BUFFERIZE" \
-      -canonicalize -cse -canonicalize -reuse-copied-alloc -canonicalize \
+      -canonicalize -cse -canonicalize \
   | "${PYTHON:-python3}" "$HERE/release_buffers.py" \
   | "$BUDDY_OPT" -pass-pipeline "$COPIES" \
   | "$BUDDY_OPT" \
