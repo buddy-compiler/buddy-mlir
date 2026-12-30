@@ -307,9 +307,38 @@ int main() {
   // Test the Qwen4 tokenizer.
   //===--------------------------------------------------------------------===//
   // A vocabulary of Qwen4's size (248070 ids) with the tokens of the prompt
-  // at their ids (byte-level BPE forms) and a few shorter alternatives the
-  // search must not prefer; the other ids are empty lines.
+  // at their ids (byte-level BPE forms) and the tokens their merges go
+  // through; the other ids are empty lines.
   std::vector<std::string> qwen4Vocab(248070);
+  // The ASCII bytes but "?", at their ids
+  for (char c = '!'; c <= '~'; c++)
+    if (c != '?')
+      qwen4Vocab[c - '!'] = c;
+  // The merges, from left to right. An id is the rank of its merge.
+  size_t qwen4Merge = 256;
+  for (const char *token :
+       {"in", "\xC4\xA0t", "\xC4\xA0i", "\xC4\xA0s", "\xC4\xA0se", "us", "use",
+        "\xC4\xA0o", "\xC4\xA0of", "\xC4\xA0h", "\xC4\xA0hi", "\xC4\xA0hig"})
+    qwen4Vocab[qwen4Merge++] = token;
+  qwen4Merge = 1004;
+  for (const char *token :
+       {"Hel", "Hell",
+        "\xC4\xA0"
+        "effo",
+        "\xC4\xA0"
+        "effor",
+        "sy", "sys", "syst", "syste", "Re", "Rea", "Reas", "Reaso", "as", "ass",
+        "assi", "assis", "assist", "assista", "assistan",
+        // the bytes of 世, then with those of 界
+        "\xC3\xA4\xC2\xB8", "\xC3\xA4\xC2\xB8\xC4\xB8",
+        "\xC3\xA4\xC2\xB8\xC4\xB8\xC3\xA7",
+        "\xC3\xA4\xC2\xB8\xC4\xB8\xC3\xA7\xC4\xB7",
+        // "ISC" is merged before "RIS", which is as long
+        "IS", "ISC", "RI", "RIS"})
+    qwen4Vocab[qwen4Merge++] = token;
+  qwen4Vocab[2000] = "qxz";
+  qwen4Vocab[2001] = "xz";
+  qwen4Vocab[2002] = "-V";
   const std::pair<size_t, const char *> qwen4Tokens[] = {
       {0, "!"},
       {10, "+"},
@@ -335,11 +364,21 @@ int main() {
       {74455, "assistant"},
       // 世界 in the byte-level BPE form
       {96748, "\xC3\xA4\xC2\xB8\xC4\xB8\xC3\xA7\xC4\xB7\xC4\xAE"},
+      // the bytes of 世界
+      {160, "\xC3\xA4"},
+      {116, "\xC2\xB8"},
+      {244, "\xC4\xB8"},
+      {163, "\xC3\xA7"},
+      {243, "\xC4\xB7"},
+      {234, "\xC4\xAE"},
+      {268, "\xC4\xA0"
+            "e"},
+      {269, "\xC4\xA0"
+            "ef"},
       {1000, "He"},
-      {1001, "llo"},
+      {1001, "llo"}, // no pair of tokens gives it
       {1002, "\xC4\xA0"
              "eff"},
-      {1003, "ort"},
       {248044, "<|endoftext|>"},
       {248045, "<|im_start|>"},
       {248046, "<|im_end|>"},
@@ -464,6 +503,30 @@ int main() {
     fprintf(stderr, "qwen4 first call refused: tokens %zu\n",
             qwen4First.getTokenCnt());
   }
+
+  // The merges are applied in the order of their ranks, not for the longest
+  // tokens: R + ISC, not RIS + C. "qxz" is merged from "q" and "xz", a token
+  // with a later id than its own. "llo" has no merge: only a whole word is it.
+  // CHECK-NEXT: qwen4 merges of RISC: R ISC
+  // CHECK-NEXT: qwen4 merges of aqxz: a qxz
+  // CHECK-NEXT: qwen4 merges of llo: llo
+  // CHECK-NEXT: qwen4 merges of allo: a l l o
+  for (const char *text : {"RISC", "aqxz", "llo", "allo"}) {
+    Text<size_t, 2> qwen4Merges(text);
+    qwen4Merges.tokenizeQwen4(qwen4VocabPath, 40, "off");
+    fprintf(stderr, "qwen4 merges of %s:", text);
+    for (size_t i = 16; qwen4Merges.getData()[i] != 248046; i++)
+      fprintf(stderr, " %s", qwen4Vocab[qwen4Merges.getData()[i]].c_str());
+    fprintf(stderr, "\n");
+  }
+
+  Text<size_t, 2> qwen4SystemMerges("Hello");
+  qwen4SystemMerges.tokenizeQwen4(qwen4VocabPath, 48, "off", "RISC-V");
+  // CHECK-NEXT: qwen4 system merges of RISC-V: R ISC -V
+  fprintf(stderr, "qwen4 system merges of RISC-V:");
+  for (size_t i = 16; qwen4SystemMerges.getData()[i] != 248046; i++)
+    fprintf(stderr, " %s", qwen4Vocab[qwen4SystemMerges.getData()[i]].c_str());
+  fprintf(stderr, "\n");
 
   // Text the vocabulary cannot encode ("?" has no token here) is refused,
   // not dropped.

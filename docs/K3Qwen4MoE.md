@@ -54,6 +54,11 @@ is built by the tokenizer, so `--chat-template` is ignored. With
 is the system prompt of every turn. The context is 2048 tokens, prefilled
 in chunks of 512.
 
+Both user text and the optional system prompt use Qwen4's byte-level BPE.
+It follows the checkpoint tokenizer's piece boundaries and ranked
+merges, including for text such as `RISC-V`. This may change prompt IDs
+and generated text compared with the former longest-token encoder.
+
 The `.rax` is ~43.6 GB, most of it the int4 weights (20.4 GB, read into
 memory) and the n-gram table (21.1 GB, mapped: the rows of each token read
 from the disk); `buddy-cli` extracts it on its first run (~44 GB of disk).
