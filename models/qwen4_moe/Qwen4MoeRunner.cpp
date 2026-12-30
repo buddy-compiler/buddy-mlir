@@ -157,6 +157,9 @@ void runInteractive(LLMSession &session, const std::string &vocabPath,
 
 void Qwen4MoeRunner::run(const RunConfig &cfgIn) {
   RunConfig cfg = cfgIn;
+  if (cfg.draftTokens)
+    throw std::runtime_error(
+        "this Qwen4 build does not support --draft-tokens");
   const bool suppress = cfg.suppressStats || cfg.streamJsonl;
   if (!suppress)
     std::cerr << "\033[33;1mQwen4-MoE Inference (buddy-cli / "

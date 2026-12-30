@@ -16,11 +16,11 @@
 
 #include "buddy/runtime/models/Qwen4MoeRunner.h"
 
-extern "C" buddy::runtime::InferenceRunner *buddy_create_inference_runner_v1() {
+extern "C" buddy::runtime::InferenceRunner *buddy_create_inference_runner_v2() {
   return new buddy::runtime::Qwen4MoeRunner();
 }
 
 extern "C" void
-buddy_destroy_inference_runner_v1(buddy::runtime::InferenceRunner *runner) {
+buddy_destroy_inference_runner_v2(buddy::runtime::InferenceRunner *runner) {
   delete runner;
 }

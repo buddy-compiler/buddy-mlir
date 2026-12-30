@@ -70,6 +70,13 @@ A runner whose result is a file (`output = "file"` in the manifest) exports
 `buddy_create_file_output_runner_v1` and `buddy_destroy_file_output_runner_v1`
 instead, with the same signatures.
 
+An inference runner that reads `RunConfig::draftTokens` exports
+`buddy_create_inference_runner_v2` and `buddy_destroy_inference_runner_v2`.
+`buddy-cli` probes the inference runner symbols in order v2, v1. A nonzero
+`--draft-tokens` requires a v2 plugin and is incompatible with perplexity
+evaluation. Built-in runners and file output packages require ordinary
+inference with this option set to zero.
+
 To add a model, implement an `InferenceRunner` subclass under
 `models/<new_model>/`, build a runner plugin that exports this ABI, and emit
 `runner_library = "file:<new_model>_runner.so"` in the RHAL manifest.

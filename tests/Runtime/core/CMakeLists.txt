@@ -19,7 +19,7 @@ add_dependencies(buddy-rax-dependencies-test
 )
 
 # Next to buddy-cli, where tests/Python/test_buddy_cli_output.py finds them.
-foreach(kind text file)
+foreach(kind text file draft)
   set(runner buddy-cli-test-runner-${kind})
   add_library(${runner} MODULE BuddyCliTestRunner.cpp)
   target_include_directories(${runner} PRIVATE
@@ -32,3 +32,4 @@ foreach(kind text file)
   )
 endforeach()
 target_compile_definitions(buddy-cli-test-runner-file PRIVATE FILE_OUTPUT)
+target_compile_definitions(buddy-cli-test-runner-draft PRIVATE DRAFT_TOKENS)

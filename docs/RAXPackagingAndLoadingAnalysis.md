@@ -102,6 +102,11 @@ package) and reaches the runner as `RunConfig::outputPath`; `--audio`,
 package exports `buddy_create_file_output_runner_v1` and
 `buddy_destroy_file_output_runner_v1` (`InferenceRunner.h`).
 
+An inference plugin consuming `RunConfig::draftTokens` exports the v2
+inference runner pair. A CLI selecting an inference plugin probes v2
+before v1. File output packages support a separate v1 pair and reject a
+nonzero draft token count.
+
 All files, including those with an appended payload, begin with this
 FlatBuffer. The payload is not represented by a table in `rax.fbs`.
 
@@ -332,8 +337,7 @@ buddy-cli --model model.rax
   -> ModelManifest::loadFromRax(model.rax)
   -> select runnerLibraryPath
   -> dlopen(path, RTLD_NOW | RTLD_LOCAL)
-  -> resolve buddy_create_inference_runner_v1
-  -> resolve buddy_destroy_inference_runner_v1
+  -> resolve buddy_{create,destroy}_inference_runner_v2, then _v1
      (output = "file": buddy_{create,destroy}_file_output_runner_v1)
   -> create InferenceRunner
   -> runner->run(RunConfig{raxPath = original model.rax, ...})

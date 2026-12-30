@@ -111,6 +111,10 @@ struct RunConfig {
   /// only passes it to packages whose manifest says `output = "file"`.
   /// Only for file output runners (see CreateInferenceRunnerFn).
   std::string outputPath;
+
+  /// Number of tokens to draft per verification round. Zero disables drafting.
+  /// Only for inference runners using the v2 interface.
+  int draftTokens = 0;
 };
 
 /// Abstract base class for model inference runners.
@@ -129,6 +133,7 @@ public:
 
 /// Functions a runner plugin exports, by the kind of its package:
 ///   buddy_{create,destroy}_inference_runner_v1
+///   buddy_{create,destroy}_inference_runner_v2    (supports draftTokens)
 ///   buddy_{create,destroy}_file_output_runner_v1   (output = "file")
 ///
 /// Plugins and buddy-cli are built separately. A buddy-cli that is older than
