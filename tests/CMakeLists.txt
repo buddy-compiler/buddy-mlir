@@ -33,6 +33,7 @@ set(BUDDY_TEST_DEPENDS
   buddy-serving-generation-test
   buddy-cli
   rax-pack
+  buddy-speculative-session-test
   mlir-runner
   )
 

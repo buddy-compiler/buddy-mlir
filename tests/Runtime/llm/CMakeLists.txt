@@ -42,6 +42,12 @@ _add_test_executable(buddy-serving-generation-test
     buddy_runtime_llm
 )
 
+_add_test_executable(buddy-speculative-session-test
+  SpeculativeSessionTest.cpp
+  LINK_LIBS
+    buddy_runtime_llm
+)
+
 target_include_directories(buddy-serving-generation-test PRIVATE
   ${BUDDY_SOURCE_DIR}/runtime/llm
 )

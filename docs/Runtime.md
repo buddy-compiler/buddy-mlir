@@ -96,6 +96,15 @@ buddy-cli --model deepseek_r1.rax
 
 The `buddy-cli` binary carries no model symbols (`nm buddy-cli | grep ciface` is empty).
 
+### Draft verification
+
+`SpeculativeSession` combines a `SpecTarget` with a `Drafter` and implements
+the ordinary one-token `LLMSession` interface. The target evaluates the
+confirmed token and a batch of candidates. The generation loop continues
+sampling the target's logits and the session commits only the matching
+prefix. A new request resets both sessions and the verification counters,
+including when generation stopped during an unfinished verification batch.
+
 ### KV cache shape
 
 Each KV buffer has shape `tensor<1 × 2 × 1024 × 128 × f32>` (typical fp32 variant):
