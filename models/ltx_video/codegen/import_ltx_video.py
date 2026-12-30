@@ -103,40 +103,52 @@ def _lower_ops(graph, kernels):
     graph._enable_external_calls = True
 
 
-def _strided(shape, strides):
-    return f"memref<{shape}, strided<[{', '.join(strides)}], offset: ?>>"
+def _contiguous(tensor):
+    """ "2x3xf32" -> the layout of a contiguous buffer at any offset"""
+    strides, stride = [], 1
+    for size in reversed(tensor.split("x")[:-1]):
+        strides.insert(0, stride)
+        stride *= int(size)
+    return f"strided<{strides}, offset: ?>"
 
 
 def _call_on_buffers(line):
     """The declaration or the call of a kernel, on buffers instead of tensors.
-    A kernel only reads its arguments (`read_only`) and returns a new buffer
-    (`restrict`). A declaration on tensors cannot say the second: one-shot
-    bufferization assumes that the result may be any of the arguments, thus
-    that the arguments may share a buffer, and copies some of them. The
-    arguments have any strides; the result is contiguous."""
+    A kernel only reads its arguments (`read_only`) and writes its result to
+    a buffer that is allocated here (`restrict`: nothing else is in it).
+
+    A declaration on tensors cannot say this: one-shot bufferization assumes
+    that the result may be any of the arguments, thus that the arguments may
+    share a buffer, and copies some of them. And with the allocation here, the
+    passes of upstream MLIR free the buffer after its last use.
+
+    The kernels take contiguous arguments (ltx_kernels.mem). With one that is
+    not, such as some columns of a matrix, bufferization fails."""
     head, types = line.split(" -> ")[0], re.findall(r"tensor<([^<>]*)>", line)
-    buffers = [_strided(t, "?" * t.count("x")) for t in types[:-1]]
+    buffers = [f"memref<{t}, {_contiguous(t)}>" for t in types]
     result = f"memref<{types[-1]}>"
     declared = re.match(r"(.*func\.func private @\w+)\(", head)
     if declared:
         attributes = line[line.index(" attributes ") :]
-        return f"{declared[1]}({', '.join(buffers)}) -> {result}{attributes}"
+        return f"{declared[1]}({', '.join(buffers)}){attributes}"
     indent, name, kernel, operands = re.match(
         r"(\s*)%(\w+) = (?:func\.)?call (@\w+)\((.*?)\)", head
     ).groups()
     lines, args = [], []
     for i, (operand, tensor, buffer) in enumerate(
-        zip(operands.split(", "), types, buffers, strict=False)
+        zip(operands.split(", "), types[:-1], buffers[:-1], strict=True)
     ):
         args.append(f"%k{name}_{i}")
         lines.append(
             f"{args[-1]} = bufferization.to_buffer {operand} read_only"
             f" : tensor<{tensor}> to {buffer}"
         )
-    lines.append(
-        f"%k{name} = func.call {kernel}({', '.join(args)})"
-        f" : ({', '.join(buffers)}) -> {result}"
-    )
+    lines += [
+        f"%k{name} = memref.alloc() alignment = 64 : {result}",
+        f"%k{name}_out = memref.cast %k{name} : {result} to {buffers[-1]}",
+        f"func.call {kernel}({', '.join([*args, f'%k{name}_out'])})"
+        f" : ({', '.join(buffers)}) -> ()",
+    ]
     lines.append(
         f"%{name} = bufferization.to_tensor %k{name} restrict writable"
         f" : {result} to tensor<{types[-1]}>"
@@ -151,11 +163,7 @@ def _with_buffers(subgraph):
     buffers could not be vectorized."""
 
     def argument(match):
-        strides, stride = [], 1
-        for size in reversed(match[1].split("x")[:-1]):
-            strides.insert(0, stride)
-            stride *= int(size)
-        layout = f"strided<{strides}, offset: ?>"
+        layout = _contiguous(match[1])
         return f"{match[0]} {{bufferization.buffer_layout = {layout}}}"
 
     lines = subgraph.split("\n")

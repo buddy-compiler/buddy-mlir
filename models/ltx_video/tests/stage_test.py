@@ -16,6 +16,7 @@
 
 import argparse
 import os
+import re
 import sys
 
 import numpy
@@ -124,6 +125,9 @@ def make(args):
         "t5_final": lambda: ltx_model.T5Final(sd),
     }[args.stage]()
     os.makedirs(args.dir, exist_ok=True)
+    for name in os.listdir(args.dir):  # of an earlier run
+        if re.fullmatch(r"(in|ref|out)\d+\.bin", name):
+            os.remove(os.path.join(args.dir, name))
     kernels = KernelSet("ltx", args.ime)
     zeros = importer.stage_inputs(args.stage, f, h, w, TEXT)
     order = importer.export_stage(args.stage, module, zeros, kernels, args.dir)
