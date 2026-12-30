@@ -84,7 +84,7 @@ runs:
         sudo apt-get install -y --no-install-recommends \
           build-essential cmake ninja-build ccache zstd \
           flatbuffers-compiler libflatbuffers-dev libnuma-dev \
-          libpng-dev libjpeg-dev zlib1g-dev libzstd-dev libssl-dev pkg-config
+          libpng-dev libjpeg-dev libsndfile1-dev zlib1g-dev libzstd-dev libssl-dev pkg-config
 
     - name: Prepare ccache
       if: ${{ inputs.build == 'true' }}
