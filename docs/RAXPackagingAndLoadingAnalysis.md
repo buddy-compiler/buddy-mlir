@@ -98,7 +98,8 @@ identifier `RAX0`. The module contains:
 The optional attribute `output = "file"` says that the result of the model is
 a file (a video): `--output` is required (it is an error with every other
 package) and reaches the runner as `RunConfig::outputPath`; `--audio`,
-`--interactive` and `--perplexity` are errors.
+`--interactive` and `--perplexity` are errors. The runner plugin of such a
+package exports the v2 functions (`InferenceRunner.h`).
 
 All files, including those with an appended payload, begin with this
 FlatBuffer. The payload is not represented by a table in `rax.fbs`.
@@ -330,8 +331,8 @@ buddy-cli --model model.rax
   -> ModelManifest::loadFromRax(model.rax)
   -> select runnerLibraryPath
   -> dlopen(path, RTLD_NOW | RTLD_LOCAL)
-  -> resolve buddy_create_inference_runner_v1
-  -> resolve buddy_destroy_inference_runner_v1
+  -> resolve buddy_create_inference_runner_v2, else _v1
+  -> resolve buddy_destroy_inference_runner of the same version
   -> create InferenceRunner
   -> runner->run(RunConfig{raxPath = original model.rax, ...})
   -> destroy InferenceRunner and close the library

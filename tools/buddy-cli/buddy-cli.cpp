@@ -197,7 +197,9 @@ makeBuiltinRunner(const std::string &modelName) {
 
 class RunnerHandle {
 public:
-  RunnerHandle(const std::string &runnerPath, const std::string &modelName) {
+  /// needsOutputPath: the runner has to know RunConfig::outputPath (v2).
+  RunnerHandle(const std::string &runnerPath, const std::string &modelName,
+               bool needsOutputPath) {
     if (runnerPath.empty())
       throw std::runtime_error(
           "buddy-cli: runner plugin not specified. Use a .rax with "
@@ -208,26 +210,19 @@ public:
       throw std::runtime_error(
           "buddy-cli: dlopen runner failed: " + runnerPath + ": " + dlerror());
 
-    dlerror();
-    auto *createSym = dlsym(handle, "buddy_create_inference_runner_v1");
-    const char *createErr = dlerror();
-    if (createErr)
-      throw std::runtime_error("buddy-cli: runner plugin missing "
-                               "buddy_create_inference_runner_v1: " +
-                               std::string(createErr));
-
-    dlerror();
-    auto *destroySym = dlsym(handle, "buddy_destroy_inference_runner_v1");
-    const char *destroyErr = dlerror();
-    if (destroyErr)
-      throw std::runtime_error("buddy-cli: runner plugin missing "
-                               "buddy_destroy_inference_runner_v1: " +
-                               std::string(destroyErr));
-
-    create =
-        reinterpret_cast<buddy::runtime::CreateInferenceRunnerFn>(createSym);
-    destroy =
-        reinterpret_cast<buddy::runtime::DestroyInferenceRunnerFn>(destroySym);
+    // v2 has the signatures of v1. A runner that reads the RunConfig fields
+    // added with v2 exports only v2, so a buddy-cli without them rejects it.
+    version = dlsym(handle, "buddy_create_inference_runner_v2") ? 2 : 1;
+    const std::string suffix = "_inference_runner_v" + std::to_string(version);
+    create = reinterpret_cast<buddy::runtime::CreateInferenceRunnerFn>(
+        lookup("buddy_create" + suffix));
+    destroy = reinterpret_cast<buddy::runtime::DestroyInferenceRunnerFn>(
+        lookup("buddy_destroy" + suffix));
+    if (needsOutputPath && version < 2)
+      throw std::runtime_error(
+          "buddy-cli: the model writes a file, but its runner plugin does not "
+          "export buddy_create_inference_runner_v2: " +
+          runnerPath);
     runner = create();
     if (!runner)
       throw std::runtime_error("buddy-cli: runner plugin returned null for " +
@@ -247,7 +242,17 @@ public:
   buddy::runtime::InferenceRunner &get() { return *runner; }
 
 private:
+  void *lookup(const std::string &symbol) {
+    dlerror();
+    void *address = dlsym(handle, symbol.c_str());
+    if (const char *error = dlerror())
+      throw std::runtime_error("buddy-cli: runner plugin missing " + symbol +
+                               ": " + error);
+    return address;
+  }
+
   void *handle = nullptr;
+  int version = 1;
   buddy::runtime::CreateInferenceRunnerFn create = nullptr;
   buddy::runtime::DestroyInferenceRunnerFn destroy = nullptr;
   buddy::runtime::InferenceRunner *runner = nullptr;
@@ -477,13 +482,20 @@ int main(int argc, char **argv) {
     }
   }
 
+  buddy::runtime::ModelManifest manifest;
   // A package can declare that it generates a file (output = "file").
+  bool writesFile = false;
   if (!raxPath.empty()) {
     try {
-      const auto attrs =
-          buddy::runtime::ModelManifest::loadFromRax(raxPath).moduleAttrs;
-      const auto it = attrs.find("output");
-      const bool writesFile = it != attrs.end() && it->second == "file";
+      manifest = buddy::runtime::ModelManifest::loadFromRax(raxPath);
+    } catch (const std::exception &e) {
+      std::cerr << "\033[31;1m[Error]\033[0m reading manifest: " << e.what()
+                << "\n";
+      return 1;
+    }
+    const auto it = manifest.moduleAttrs.find("output");
+    writesFile = it != manifest.moduleAttrs.end() && it->second == "file";
+    try {
       if (writesFile && outputPath.empty())
         throw std::runtime_error("this model needs --output <file>");
       if (!writesFile && !outputPath.empty())
@@ -512,19 +524,8 @@ int main(int argc, char **argv) {
 
   // ── Determine model type ─────────────────────────────────────────────────
   std::string modelName;
-  std::string manifestRunnerSoPath;
-  std::vector<std::string> manifestDependencyPaths;
   if (!raxPath.empty()) {
-    try {
-      auto manifest = buddy::runtime::ModelManifest::loadFromRax(raxPath);
-      modelName = manifest.modelName;
-      manifestRunnerSoPath = manifest.runnerLibraryPath;
-      manifestDependencyPaths = manifest.dependentSoPaths;
-    } catch (const std::exception &e) {
-      std::cerr << "\033[31;1m[Error]\033[0m reading manifest: " << e.what()
-                << "\n";
-      return 1;
-    }
+    modelName = manifest.modelName;
     if (modelName.empty()) {
       std::cerr
           << "\033[33;1m[Warn]\033[0m "
@@ -535,7 +536,7 @@ int main(int argc, char **argv) {
     modelName = "legacy";
   }
   if (runnerSoPath.empty())
-    runnerSoPath = manifestRunnerSoPath;
+    runnerSoPath = manifest.runnerLibraryPath;
   runnerSoPath = resolvePathRelativeToRax(runnerSoPath, raxPath);
 
   // ── Run ──────────────────────────────────────────────────────────────────
@@ -571,12 +572,12 @@ int main(int argc, char **argv) {
 
   try {
     std::unique_ptr<buddy::runtime::RaxDependenciesHandle> raxDependencies;
-    if (!manifestDependencyPaths.empty())
+    if (!manifest.dependentSoPaths.empty())
       raxDependencies = std::make_unique<buddy::runtime::RaxDependenciesHandle>(
-          manifestDependencyPaths, "buddy-cli");
+          manifest.dependentSoPaths, "buddy-cli");
 
     if (!runnerSoPath.empty()) {
-      RunnerHandle runner(runnerSoPath, modelName);
+      RunnerHandle runner(runnerSoPath, modelName, writesFile);
       runner.get().run(cfg);
     } else {
       auto runner = makeBuiltinRunner(modelName);

@@ -66,6 +66,10 @@ extern "C" void
 buddy_destroy_inference_runner_v1(buddy::runtime::InferenceRunner *);
 ```
 
+The suffix is the version of `RunConfig` the runner needs: `_v2` functions,
+with the same signatures, are for runners that read `RunConfig::outputPath`.
+`buddy-cli` loads both; one that predates v2 refuses a v2 plugin.
+
 To add a model, implement an `InferenceRunner` subclass under
 `models/<new_model>/`, build a runner plugin that exports this ABI, and emit
 `runner_library = "file:<new_model>_runner.so"` in the RHAL manifest.
