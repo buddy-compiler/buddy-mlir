@@ -103,6 +103,17 @@ static bool hasStaticallyUnitStrideInVectorizedDim(Value base) {
   return strides.back() == 1;
 }
 
+// A view that repeats one element along the vectorized dimension (stride 0):
+// a value per row, in a vir.set_vl over the columns.
+static bool hasZeroStrideInVectorizedDim(Value base) {
+  auto memrefTy = dyn_cast<MemRefType>(base.getType());
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  return memrefTy && memrefTy.getRank() != 0 &&
+         succeeded(memrefTy.getStridesAndOffset(strides, offset)) &&
+         strides.back() == 0;
+}
+
 // The byte address of one element, including a view's offset and strides.
 static Value elementPointer(OpBuilder &b, Location loc, Value base,
                             ArrayRef<Value> indices) {
@@ -1030,6 +1041,27 @@ private:
     };
 
     for (Operation &innerOp : block->without_terminator()) {
+      // A float op whose operands are all broadcasts gives one value for all
+      // lanes: compute it once, on the scalars (the cases below take scalars,
+      // as in the tail loop), and broadcast it.
+      SmallVector<std::pair<Value, Value>> broadcasts;
+      if (!isTailLoop &&
+          isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
+              math::SqrtOp, math::RsqrtOp, math::ExpOp>(innerOp)) {
+        for (Value operand : innerOp.getOperands()) {
+          Value vector = findValue(operand);
+          auto broadcast = vector ? vector.getDefiningOp<vector::BroadcastOp>()
+                                  : vector::BroadcastOp();
+          if (!broadcast || isa<VectorType>(broadcast.getSourceType())) {
+            broadcasts.clear();
+            break;
+          }
+          broadcasts.emplace_back(operand, vector);
+        }
+        for (auto [operand, vector] : broadcasts)
+          virSymbolTable[operand] =
+              vector.getDefiningOp<vector::BroadcastOp>().getSource();
+      }
       llvm::TypeSwitch<Operation *>(&innerOp)
           .Case<memref::ExpandShapeOp, memref::SubViewOp, memref::TransposeOp>(
               [&](Operation *op) { cloneMappedOp(op); })
@@ -1046,6 +1078,12 @@ private:
               auto vecTyOr = deriveVectorTypeFor(op.getResult().getType());
               if (failed(vecTyOr)) {
                 op.emitError("failed to derive vector type for vir.load");
+                return;
+              }
+              if (hasZeroStrideInVectorizedDim(base)) {
+                virSymbolTable[op.getResult()] = broadcastTo(
+                    builder, loc, *vecTyOr,
+                    memref::LoadOp::create(builder, loc, base, destIndices));
                 return;
               }
               if (activeLength) {
@@ -1935,6 +1973,13 @@ private:
             lowered->setAttr(loweredFastMath.getFastMathAttrName(),
                              fastMath.getFastMathFlagsAttr());
         }
+      for (auto [operand, vector] : broadcasts)
+        virSymbolTable[operand] = vector;
+      if (!broadcasts.empty()) {
+        Value &result = virSymbolTable[innerOp.getResult(0)];
+        auto vecTy = cast<VectorType>(broadcasts.front().second.getType());
+        result = broadcastTo(builder, loc, vecTy, result);
+      }
     }
   }
 
@@ -3101,8 +3146,9 @@ static Value underlyingBuffer(Value v) {
 /// Whether two memrefs cannot overlap: by the alias analysis, or as views of
 /// different buffers that are both allocated, or one allocated and the other
 /// memory that existed before the allocation (an argument of the function, a
-/// global). A buffer of another origin, e.g. the result of a call, may be an
-/// allocated one.
+/// global, the result of an op before the allocation in its block). A buffer
+/// of another origin, e.g. the result of a later call, may be the allocated
+/// one.
 static bool areDisjoint(Value a, Value b, AliasAnalysis &aa) {
   if (aa.alias(a, b).isNo())
     return true;
@@ -3113,15 +3159,18 @@ static bool areDisjoint(Value a, Value b, AliasAnalysis &aa) {
     auto iface = v.getDefiningOp<MemoryEffectOpInterface>();
     return iface && iface.getEffectOnValue<MemoryEffects::Allocate>(v);
   };
-  auto existing = [](Value v) {
-    if (v.getDefiningOp<memref::GetGlobalOp>())
+  auto existedBefore = [](Value v, Value allocation) {
+    Operation *def = v.getDefiningOp(), *alloc = allocation.getDefiningOp();
+    if (def &&
+        (isa<memref::GetGlobalOp>(def) ||
+         (def->getBlock() == alloc->getBlock() && def->isBeforeInBlock(alloc))))
       return true;
     auto arg = dyn_cast<BlockArgument>(v);
     return arg && arg.getOwner()->isEntryBlock() &&
            isa<FunctionOpInterface>(arg.getOwner()->getParentOp());
   };
-  return (allocated(ra) && (allocated(rb) || existing(rb))) ||
-         (allocated(rb) && existing(ra));
+  return (allocated(ra) && (allocated(rb) || existedBefore(rb, ra))) ||
+         (allocated(rb) && existedBefore(ra, rb));
 }
 
 /// The memory accesses of the ops in `body`. Fails on another memory effect,
