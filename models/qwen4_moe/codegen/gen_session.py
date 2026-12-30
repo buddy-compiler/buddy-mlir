@@ -31,6 +31,10 @@
 # session keeps the states; a kernel may update one in place (its result is
 # then the argument's buffer), the others are copied back.
 #
+# A verification graph returns several rows at once. The session commits
+# only the accepted rows, including their recurrent state. With MTP it also
+# generates the draft, prompt prefill and K/V repair calls.
+#
 # Usage:
 #   python gen_session.py --config config.json --abi qwen4_abi.json \
 #       --ngram qwen4_ngram.json --output-dir generated/
@@ -41,18 +45,30 @@ import argparse
 import json
 import os
 import re
-from collections import Counter
 
-_SLOT = re.compile(r"@([A-Z][A-Z0-9_]*)@")
+_SLOT = re.compile(
+    r"^@(?P<line>[A-Z][A-Z0-9_]*)@\n|@(?P<inline>[A-Z][A-Z0-9_]*)@",
+    re.MULTILINE,
+)
 
 
 def _fill(template, **values):
-    slots = Counter(_SLOT.findall(template))
-    if slots != Counter(values.keys()):
+    """Fill named slots, allowing reuse and omitting empty block lines."""
+    slots = {
+        match["line"] or match["inline"] for match in _SLOT.finditer(template)
+    }
+    if slots != values.keys():
         raise ValueError(
-            f"Qwen4 template slots differ: {dict(slots)} vs {list(values)}"
+            f"Qwen4 template slots differ: {sorted(slots)} vs {sorted(values)}"
         )
-    result = _SLOT.sub(lambda match: values[match[1]], template)
+
+    def substitute(match):
+        value = values[match["line"] or match["inline"]]
+        if match["line"] and value and not value.endswith("\n"):
+            value += "\n"
+        return value
+
+    result = _SLOT.sub(substitute, template)
     if _SLOT.search(result):
         raise ValueError("Qwen4 template contains an unexpanded slot")
     return result
@@ -99,7 +115,9 @@ _HEADER = """
 #define BUDDY_QWEN4_MOE_NUM_STATES {num_states}
 #define BUDDY_QWEN4_MOE_PARAMS_SIZE_F32_PARAMS {f32_elements}LL
 #define BUDDY_QWEN4_MOE_PARAMS_SIZE_I8_PARAMS {i8_elements}LL
-@VERIFY_DEFINE@@MTP_DEFINE@
+@VERIFY_DEFINE@
+@MTP_DEFINE@
+
 namespace buddy {{
 namespace runtime {{
 
@@ -138,9 +156,12 @@ public:
   const float *logitsData(int tokenOffset = 0) const override;
   int vocabSize() const override {{ return BUDDY_QWEN4_MOE_VOCAB_SIZE; }}
   std::string loadedSoPath() const {{ return cfg_.modelSoPath; }}
-@VERIFY_API@@MTP_API@
+@VERIFY_API@
+@MTP_API@
+
 private:
-@MTP_FRIEND@  explicit ModelSession(const Config &cfg);
+@MTP_FRIEND@
+  explicit ModelSession(const Config &cfg);
   /// One forward call over `count` tokens of history_ from position_
   /// (1 <= count <= the chunk, or count == 1 with the decode function).
   void forward(int count, bool chunk, bool needLogits@MTP_FORWARD_DEFAULT@);
@@ -152,6 +173,7 @@ private:
   std::unique_ptr<Impl> impl_;
 }};
 @MTP_DRAFTER@
+
 }} // namespace runtime
 }} // namespace buddy
 
@@ -180,6 +202,7 @@ namespace runtime {
 
 namespace {
 @CONSTANTS@
+
 // The descriptor of a ranked memref, as the C interface of the compiled
 // functions passes it (llvm.emit_c_interface).
 template <typename T, int N> struct Desc {
@@ -265,8 +288,12 @@ struct Timing {
   bool on = std::getenv("BUDDY_QWEN4_TIMING") != nullptr;
   long long prefillNgramNs = 0, prefillCallNs = 0;
   long long decodeNgramNs = 0, decodeCallNs = 0;
-@VERIFY_TIMING_STATE@@MTP_TIMING_STATE@  ~Timing() {
-@MTP_TIMING_PRINT@@VERIFY_TIMING_PRINT@    if (on)
+@VERIFY_TIMING_STATE@
+@MTP_TIMING_STATE@
+  ~Timing() {
+@MTP_TIMING_PRINT@
+@VERIFY_TIMING_PRINT@
+    if (on)
       std::fprintf(stderr,
                    "[Qwen4] n-gram lookups %.1f ms (prefill) %.1f ms (decode);"
                    " calls %.1f ms (prefill) %.1f ms (decode)\n",
@@ -421,7 +448,7 @@ _VERIFY_API = """
   /// The number of draft tokens after the confirmed token in a verify call.
   int maxDrafts() const override;
   int contextLength() const override { return BUDDY_QWEN4_MOE_MAX_TOKEN_LEN; }
-  /// Verify a full batch at position(), retaining the results until the next forward.
+  /// Verify a batch at position(), retaining results until the next forward.
   void verify(const std::vector<int> &tokens) override;
   const float *verifyLogits(int row) const override;
   const float *verifyHidden(int row) const;
@@ -490,8 +517,8 @@ void ModelSession::verify(const std::vector<int> &tokens) {
       const int t = position_ + i;
       in.ids.aligned[i] = history_[t];
       in.pos.aligned[i] = t;
-      impl_->ngramTable.lookup(history_, t,
-                              in.ngram.aligned + (size_t)i * kNGramHeads * kNGramDim);
+      impl_->ngramTable.lookup(
+          history_, t, in.ngram.aligned + (size_t)i * kNGramHeads * kNGramDim);
     }
     impl_->verifyResultValid = false;
     impl_->arenaReset();
@@ -534,9 +561,10 @@ void ModelSession::commit(int rows) {
   position_ += rows;
   history_.resize(position_);
   impl_->verifyPending = false;
-  const auto &logits = res.@ROW_LOGITS@;
-  impl_->takeResult(-1, logits.aligned + logits.offset + (rows - 1) * logits.strides[1],
-                    true);
+  const auto &logits = res.@LOGITS@;
+  impl_->takeResult(
+      -1, logits.aligned + logits.offset + (rows - 1) * logits.strides[1],
+      true);
   timer.lap(impl_->timing.commitNs);
 }
 
@@ -550,6 +578,7 @@ const float *ModelSession::stateData(int i) const {
 
 
 def _verify_impl(abi):
+    """Bind verification inputs and commit calls in compiled ABI order."""
     verify = abi["forward_verify"]
     fields = {r: f"r{i}" for i, r in enumerate(verify["results"])}
     args = ["&impl_->f32Desc", "&impl_->i8Desc"] + [
@@ -560,34 +589,37 @@ def _verify_impl(abi):
         if isinstance(role, int) and role >= 0:
             base = f"impl_->verifyResult.{field}"
             take_kv.append(
-                f"    impl_->takeResult({role}, {base}.aligned + {base}.offset, false);"
+                f"    impl_->takeResult({role},\n"
+                f"                      {base}.aligned + {base}.offset,\n"
+                "                      false);"
             )
     commit = []
     for i, gdr in abi["commit"]["gdr"].items():
         mixed, g, beta = (fields[f"{r}:{i}"] for r in ("conv_out", "g", "beta"))
         qk, values = gdr["hk"] * gdr["dk"], gdr["hv"] * gdr["dv"]
         commit.append(
-            f"  commitGdr(impl_->gdrCommit[{i}], impl_->states[{i}], res.{mixed},\n"
-            f"            res.{g}, res.{beta}, {qk}, {values}, rows);"
+            f"  commitGdr(impl_->gdrCommit[{i}], impl_->states[{i}],\n"
+            f"            res.{mixed},"
+            f" res.{g}, res.{beta}, {qk}, {values}, rows);"
         )
     for i, conv in abi["commit"]["conv"].items():
         field = fields[f"conv_x:{i}"]
         commit.append(
-            f"  commitConv(impl_->states[{i}], res.{field}, {conv['span']}, rows);"
+            f"  commitConv(impl_->states[{i}], res.{field}, "
+            f"{conv['span']}, rows);"
         )
     return _fill(
         _VERIFY_IMPL,
-        VERIFY_ARGS=", ".join(args),
+        VERIFY_ARGS=",\n                    ".join(args),
         TAKE_KV="\n".join(take_kv),
         COMMIT="\n".join(commit),
         LOGITS=fields[-1],
-        ROW_LOGITS=fields[-1],
         HIDDEN=fields["hidden"],
     )
 
 
 _MTP_API = """
-  /// Load the separate float32 and packed int4 draft parameters, in that order.
+  /// Load float32 draft parameters followed by packed int4 weights.
   void loadDraftWeights(const std::vector<std::string> &paths);
   const float *draftCacheData(bool values) const;
   const float *draftTargetHidden() const;
@@ -609,7 +641,8 @@ private:
 """
 
 _MTP_TYPES = r"""
-using MtpHeadFn = void (*)(Desc<float, 2> *, Desc<float, 2> *, Desc<int8_t, 1> *);
+using MtpHeadFn = void (*)(Desc<float, 2> *, Desc<float, 2> *,
+                           Desc<int8_t, 1> *);
 enum class MtpPhase { Draft, Repair, Prefill };
 
 struct MtpState {
@@ -648,9 +681,11 @@ struct MtpState {
     targetHiddenValid = true;
   }
 
-  void row(int index, int position, const float *hidden, const float *embedding) {
+  void row(int index, int position, const float *hidden,
+           const float *embedding) {
     positions.data[index] = position;
-    std::copy_n(hidden, kMtpStreams, streams.data + size_t(index) * kMtpStreams);
+    std::copy_n(hidden, kMtpStreams,
+                streams.data + size_t(index) * kMtpStreams);
     std::copy_n(embedding, kMtpWidth, embeds.data + size_t(index) * kMtpWidth);
   }
 
@@ -684,7 +719,8 @@ void ModelSession::loadDraftWeights(const std::vector<std::string> &paths) {
 
 const float *ModelSession::draftCacheData(bool values) const {
   if (!impl_->mtp)
-    throw std::logic_error("[Qwen4] load MTP weights before inspecting its cache");
+    throw std::logic_error(
+        "[Qwen4] load MTP weights before inspecting its cache");
   return values ? impl_->mtp->v.data : impl_->mtp->k.data;
 }
 
@@ -765,7 +801,8 @@ _MTP_MEMBER_METHODS = r"""
       MtpDraftResult result;
       mtpDraftFn(&result, @DRAFT_ARGS@);
       const auto &hidden = result.@DRAFT_STREAMS@;
-      std::copy_n(hidden.aligned + hidden.offset, kMtpStreams, draft.draftHidden.data);
+      std::copy_n(hidden.aligned + hidden.offset, kMtpStreams,
+                  draft.draftHidden.data);
       timer.lap(timing.mtpLayerNs);
       Desc<int8_t, 1> weight;
       setShape(weight, i8.data + kMtpHeadOffset, {kMtpHeadBytes});
@@ -790,10 +827,13 @@ _MTP_MEMBER_METHODS = r"""
   }
 
   void observeMtp(const Desc<float, 2> &hidden, int start, int count,
-                  const std::vector<long long> &history, bool prompt, bool chunk) {
+                  const std::vector<long long> &history, bool prompt,
+                  bool chunk) {
     if (!mtp)
       return;
-    auto row = [&](int i) { return hidden.aligned + hidden.offset + i * hidden.strides[0]; };
+    auto row = [&](int i) {
+      return hidden.aligned + hidden.offset + i * hidden.strides[0];
+    };
     mtp->rememberTarget(row(count - 1));
     if (!prompt)
       return;
@@ -814,6 +854,7 @@ _MTP_MEMBER_METHODS = r"""
 
 
 def _mtp_member_methods(abi):
+    """Bind MTP function operands and draft results in compiled ABI order."""
     args = {
         "embeds": "&embeds",
         "streams": "&streams",
@@ -850,8 +891,8 @@ def gen(config: dict, abi: dict, ngram: dict) -> tuple[str, str]:
         raise ValueError("qwen4: every state must be rank 4")
     state_metadata = ""
     if verify:
-        state_shapes = ", ".join(
-            "{" + ", ".join(map(str, s["shape"])) + "}" for s in states
+        state_shapes = ",\n".join(
+            "      {" + ", ".join(map(str, s["shape"])) + "}" for s in states
         )
         kv_states = ", ".join(
             "true" if s["name"].startswith(("k", "v")) else "false"
@@ -859,8 +900,10 @@ def gen(config: dict, abi: dict, ngram: dict) -> tuple[str, str]:
         )
         state_metadata = (
             "  // Layout of the buffers returned by stateData().\n"
-            f"  static constexpr intptr_t stateShapes[{len(states)}][4] = {{{state_shapes}}};\n"
-            f"  static constexpr bool stateIsKV[{len(states)}] = {{{kv_states}}};\n"
+            f"  static constexpr intptr_t stateShapes[{len(states)}][4] = {{\n"
+            f"{state_shapes}}};\n"
+            f"  static constexpr bool stateIsKV[{len(states)}] = {{\n"
+            f"      {kv_states}}};\n"
         )
     header = _PROLOGUE.format(name="ModelSession.h") + _fill(
         _HEADER.format(
@@ -915,16 +958,21 @@ def gen(config: dict, abi: dict, ngram: dict) -> tuple[str, str]:
     if mtp:
         hidden = mtp["hidden_size"]
         stream_width = mtp["streams_size"]
+        kv_shape = ", ".join(map(str, mtp["kv_shape"]))
         consts += [
             f"constexpr int kMtpWidth = {hidden};",
             f"constexpr int kMtpStreams = {stream_width};",
             f"constexpr int kMtpVocab = {config['mtp_vocab']};",
-            f"constexpr intptr_t kMtpKvShape[4] = {{{', '.join(map(str, mtp['kv_shape']))}}};",
-            f"constexpr size_t kMtpEmbeddingOffset = {mtp['embedding_f32_offset']}ULL;",
+            f"constexpr intptr_t kMtpKvShape[4] = {{{kv_shape}}};",
+            "constexpr size_t kMtpEmbeddingOffset = "
+            f"{mtp['embedding_f32_offset']}ULL;",
             f"constexpr size_t kMtpHeadOffset = {mtp['lm_head_i8_offset']}ULL;",
-            f"constexpr size_t kMtpHeadBytes = {mtp['lm_head_prefix_bytes']}ULL;",
-            f"constexpr size_t kMtpF32Elements = {mtp['weights']['f32']['num_elements']}ULL;",
-            f"constexpr size_t kMtpI8Elements = {mtp['weights']['q4']['num_elements']}ULL;",
+            "constexpr size_t kMtpHeadBytes = "
+            f"{mtp['lm_head_prefix_bytes']}ULL;",
+            "constexpr size_t kMtpF32Elements = "
+            f"{mtp['weights']['f32']['num_elements']}ULL;",
+            "constexpr size_t kMtpI8Elements = "
+            f"{mtp['weights']['q4']['num_elements']}ULL;",
         ]
     out.append(
         _fill(
@@ -935,23 +983,31 @@ def gen(config: dict, abi: dict, ngram: dict) -> tuple[str, str]:
             else "",
             VERIFY_TIMING_PRINT=(
                 "    if (on)\n"
-                '      std::fprintf(stderr, "[Qwen4] verify %.1f ms; commit %.1f ms\\n",\n'
-                "                   verifyNs / 1e6, commitNs / 1e6);\n"
+                "      std::fprintf(\n"
+                '          stderr, "[Qwen4] verify %.1f ms; '
+                'commit %.1f ms\\n",\n'
+                "          verifyNs / 1e6, commitNs / 1e6);\n"
             )
             if verify
             else "",
             MTP_TIMING_STATE=(
-                "  long long mtpLayerNs = 0, mtpHeadNs = 0, mtpRepairNs = 0, mtpPrefillNs = 0;\n"
+                "  long long mtpLayerNs = 0, mtpHeadNs = 0, mtpRepairNs = 0,\n"
+                "            mtpPrefillNs = 0;\n"
                 "  size_t mtpDrafts = 0;\n"
             )
             if mtp
             else "",
             MTP_TIMING_PRINT=(
                 "    if (on && (mtpDrafts || mtpPrefillNs || mtpRepairNs))\n"
-                '      std::fprintf(stderr, "[Qwen4] MTP %zu drafts; layer %.3f ms/draft; "'
-                '"head %.3f ms/draft; repair %.1f ms; prefill %.1f ms\\n",\n'
-                "                   mtpDrafts, mtpDrafts ? mtpLayerNs / 1e6 / mtpDrafts : 0.0,\n"
-                "                   mtpDrafts ? mtpHeadNs / 1e6 / mtpDrafts : 0.0,\n"
+                "      std::fprintf(stderr,\n"
+                '                   "[Qwen4] MTP %zu drafts; layer '
+                '%.3f ms/draft; "\n'
+                '                   "head %.3f ms/draft; repair %.1f ms; '
+                'prefill %.1f ms\\n",\n'
+                "                   mtpDrafts, "
+                "mtpDrafts ? mtpLayerNs / 1e6 / mtpDrafts : 0.0,\n"
+                "                   mtpDrafts ? "
+                "mtpHeadNs / 1e6 / mtpDrafts : 0.0,\n"
                 "                   mtpRepairNs / 1e6, mtpPrefillNs / 1e6);\n"
             )
             if mtp
@@ -988,7 +1044,8 @@ def gen(config: dict, abi: dict, ngram: dict) -> tuple[str, str]:
         out.append(
             "using GdrCommitFn = void (*)(Desc<float, 2> *, Desc<float, 2> *,\n"
             "                            Desc<float, 2> *, Desc<float, 2> *,\n"
-            "                            Desc<float, 4> *, Desc<long long, 1> *);\n"
+            "                            Desc<float, 4> *,\n"
+            "                            Desc<long long, 1> *);\n"
         )
     if mtp:
         out.append(_MTP_TYPES)
@@ -1038,7 +1095,8 @@ struct ModelSession::Impl {
   Buffer<float> stateBufs[kNumStates];
   Desc<float, 4> states[kNumStates];
   Inputs prefill, decode@VERIFY_INPUT@;
-@VERIFY_FIELDS@  std::vector<float> logits = std::vector<float>(kVocabSize);
+@VERIFY_FIELDS@
+  std::vector<float> logits = std::vector<float>(kVocabSize);
   void *soHandle = nullptr;
   std::vector<void *> depSoHandles;
   PrefillFn prefillFn = nullptr;
@@ -1046,7 +1104,8 @@ struct ModelSession::Impl {
   void (*arenaReset)() = nullptr;
   void (*setPrefillLogits)(int32_t) = nullptr;
 
-@MTP_FIELDS@  ~Impl() {
+@MTP_FIELDS@
+  ~Impl() {
     if (soHandle)
       dlclose(soHandle);
     for (auto it = depSoHandles.rbegin(); it != depSoHandles.rend(); ++it)
@@ -1072,7 +1131,9 @@ struct ModelSession::Impl {
                                  name);
       return p;
     };
-@VERIFY_SYMBOLS@@MTP_SYMBOLS@    prefillFn = reinterpret_cast<PrefillFn>(
+@VERIFY_SYMBOLS@
+@MTP_SYMBOLS@
+    prefillFn = reinterpret_cast<PrefillFn>(
         sym("_mlir_ciface_forward_prefill", true));
     decodeFn =
         reinterpret_cast<DecodeFn>(sym("_mlir_ciface_forward_decode", true));
@@ -1120,7 +1181,8 @@ ModelSession::ModelSession(const Config &cfg)
   }
   impl_->prefill.allocate(kChunk);
   impl_->decode.allocate(1);
-@VERIFY_ALLOCATE@  impl_->loadSo(cfg_.modelSoPath, cfg_.dependentSoPaths);
+@VERIFY_ALLOCATE@
+  impl_->loadSo(cfg_.modelSoPath, cfg_.dependentSoPaths);
 }
 
 ModelSession::~ModelSession() = default;
@@ -1161,9 +1223,11 @@ void ModelSession::loadWeights(const std::vector<std::string> &paths) {
 }
 
 void ModelSession::resetPosition() {
-@VERIFY_RESET@  position_ = 0;
+@VERIFY_RESET@
+  position_ = 0;
   history_.clear();
-@MTP_CLEAR@  for (int i = 0; i < kNumStates; ++i)
+@MTP_CLEAR@
+  for (int i = 0; i < kNumStates; ++i)
     std::memset(impl_->states[i].aligned, 0,
                 sizeof(float) * numElements(impl_->states[i]));
 }
@@ -1178,8 +1242,9 @@ const float *ModelSession::logitsData(int) const {
   return impl_->logits.data();
 }
 
-void ModelSession::forward(int count, bool chunk, bool needLogits@MTP_FORWARD_PARAM@) {
-@MTP_FORWARD_HIDDEN@  Inputs &in = chunk ? impl_->prefill : impl_->decode;
+@FORWARD_SIGNATURE@
+@MTP_FORWARD_HIDDEN@
+  Inputs &in = chunk ? impl_->prefill : impl_->decode;
   const int rows = chunk ? kChunk : 1;
   Timer timer(impl_->timing);
   if (!chunk) // a prefill asked for its rows up front
@@ -1196,7 +1261,8 @@ void ModelSession::forward(int count, bool chunk, bool needLogits@MTP_FORWARD_PA
   }
   in.nValid.aligned[0] = count;
   timer.lap(chunk ? impl_->timing.prefillNgramNs : impl_->timing.decodeNgramNs);
-@VERIFY_INVALIDATE@  impl_->arenaReset();
+@VERIFY_INVALIDATE@
+  impl_->arenaReset();
 """
     gdr_symbols = ""
     if verify:
@@ -1207,19 +1273,20 @@ void ModelSession::forward(int count, bool chunk, bool needLogits@MTP_FORWARD_PA
         )
     fields = symbols = ""
     if mtp:
-        symbols = ""
-        fields = ""
         for kind in ("draft", "kv", "prefill"):
             cap = kind.capitalize()
             fields += f"  Mtp{cap}Fn mtp{cap}Fn = nullptr;\n"
             symbols += (
-                f"    mtp{cap}Fn = reinterpret_cast<Mtp{cap}Fn>("
-                f'sym("_mlir_ciface_forward_mtp_{kind}", true));\n'
+                f"    mtp{cap}Fn = reinterpret_cast<Mtp{cap}Fn>(\n"
+                f'        sym("_mlir_ciface_forward_mtp_{kind}", true));\n'
             )
         symbols += (
-            "    mtpHeadFn = reinterpret_cast<MtpHeadFn>("
-            f'sym("_mlir_ciface_{mtp["lm_head_kernel"]}", true));\n'
+            "    mtpHeadFn = reinterpret_cast<MtpHeadFn>(\n"
+            f'        sym("_mlir_ciface_{mtp["lm_head_kernel"]}", true));\n'
         )
+    forward_params = "int count, bool chunk, bool needLogits"
+    if mtp:
+        forward_params += ",\n                           bool mtpPrompt"
     out.append(
         _fill(
             impl,
@@ -1233,7 +1300,8 @@ void ModelSession::forward(int count, bool chunk, bool needLogits@MTP_FORWARD_PA
             if verify
             else "",
             VERIFY_SYMBOLS=(
-                '    verifyFn = reinterpret_cast<VerifyFn>(sym("_mlir_ciface_forward_verify", true));\n'
+                "    verifyFn = reinterpret_cast<VerifyFn>(\n"
+                '        sym("_mlir_ciface_forward_verify", true));\n'
                 + gdr_symbols
             )
             if verify
@@ -1241,7 +1309,9 @@ void ModelSession::forward(int count, bool chunk, bool needLogits@MTP_FORWARD_PA
             VERIFY_ALLOCATE="  impl_->verifyInputs.allocate(kVerifyRows);\n"
             if verify
             else "",
-            VERIFY_RESET="  impl_->verifyPending = impl_->verifyResultValid = false;\n"
+            VERIFY_RESET=(
+                "  impl_->verifyPending = impl_->verifyResultValid = false;\n"
+            )
             if verify
             else "",
             VERIFY_INVALIDATE="  impl_->verifyResultValid = false;\n"
@@ -1260,7 +1330,9 @@ void ModelSession::forward(int count, bool chunk, bool needLogits@MTP_FORWARD_PA
             MTP_CLEAR="  if (impl_->mtp)\n    impl_->mtp->clear();\n"
             if mtp
             else "",
-            MTP_FORWARD_PARAM=", bool mtpPrompt" if mtp else "",
+            FORWARD_SIGNATURE=(
+                f"void ModelSession::forward({forward_params}) {{"
+            ),
             MTP_FORWARD_HIDDEN="  Desc<float, 2> targetHidden;\n"
             if mtp
             else "",
@@ -1285,12 +1357,17 @@ void ModelSession::forward(int count, bool chunk, bool needLogits@MTP_FORWARD_PA
                 lines.append(f"    targetHidden = res.r{i};")
             else:
                 lines.append(
-                    f"    impl_->takeResult({r}, res.r{i}.aligned + res.r{i}.offset, needLogits);"
+                    f"    impl_->takeResult({r}, "
+                    f"res.r{i}.aligned + res.r{i}.offset, needLogits);"
                 )
         lines.append("  }")
         out.append("\n".join(lines) + "\n")
-    tail = r"""  timer.lap(chunk ? impl_->timing.prefillCallNs : impl_->timing.decodeCallNs);
-@MTP_OBSERVE@  position_ += count;
+    tail = (
+        "  timer.lap(chunk ? impl_->timing.prefillCallNs : "
+        "impl_->timing.decodeCallNs);"
+        r"""
+@MTP_OBSERVE@
+  position_ += count;
 }
 
 void ModelSession::prefill(Text<size_t, 2> &tokens) {
@@ -1315,9 +1392,11 @@ void ModelSession::prefill(Text<size_t, 2> &tokens) {
   while (position_ < n) {
     const int count = std::min(kChunk, n - position_);
     if (position_ + kChunk <= kMaxTokenLen) {
-      forward(count, /*chunk=*/true, /*needLogits=*/position_ + count == n@MTP_PROMPT_CHUNK@);
+      forward(count, /*chunk=*/true, /*needLogits=*/position_ + count == n"""
+        r"""@MTP_PROMPT@);
     } else {
-      forward(1, /*chunk=*/false, /*needLogits=*/position_ + 1 == n@MTP_PROMPT_TAIL@);
+      forward(1, /*chunk=*/false, /*needLogits=*/position_ + 1 == n"""
+        r"""@MTP_PROMPT@);
     }
   }
   if (impl_->setPrefillLogits)
@@ -1325,31 +1404,39 @@ void ModelSession::prefill(Text<size_t, 2> &tokens) {
 }
 
 void ModelSession::decode(int tokenId) {
-@VERIFY_DECODE_GUARD@  if (position_ >= kMaxTokenLen)
+@VERIFY_DECODE_GUARD@
+  if (position_ >= kMaxTokenLen)
     handleKVCacheOverflow(0);
   history_.push_back(tokenId);
   forward(1, /*chunk=*/false, /*needLogits=*/true);
 }
 
-@VERIFY_METHODS@@MTP_METHODS@} // namespace runtime
+@VERIFY_METHODS@
+@MTP_METHODS@
+} // namespace runtime
 } // namespace buddy
 """
+    )
     out.append(
         _fill(
             tail,
             VERIFY_DECODE_GUARD=(
                 "  if (impl_->verifyPending)\n"
-                '    throw std::logic_error("[Qwen4] commit the pending verification first");\n'
+                "    throw std::logic_error(\n"
+                '        "[Qwen4] commit the pending verification first");\n'
             )
             if verify
             else "",
             VERIFY_METHODS=_verify_impl(abi) if verify else "",
             MTP_METHODS=_MTP_IMPL if mtp else "",
-            MTP_OBSERVE="  impl_->observeMtp(targetHidden, position_, count, history_, mtpPrompt, chunk);\n"
+            MTP_OBSERVE=(
+                "  impl_->observeMtp(targetHidden, position_, count, "
+                "history_,\n"
+                "                    mtpPrompt, chunk);\n"
+            )
             if mtp
             else "",
-            MTP_PROMPT_CHUNK=", /*mtpPrompt=*/true" if mtp else "",
-            MTP_PROMPT_TAIL=", /*mtpPrompt=*/true" if mtp else "",
+            MTP_PROMPT=",\n              /*mtpPrompt=*/true" if mtp else "",
         )
     )
     return header, "".join(out)
