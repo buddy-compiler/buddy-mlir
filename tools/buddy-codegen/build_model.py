@@ -202,11 +202,13 @@ def main() -> int:
         "proteinglm",
         "paddleocr",
         "yolov8",
+        "ltx_video",
     }:
         print(
             "error: unsupported model_family in spec: "
             f"{model_family!r} (supported: deepseek_r1, qwen3, whisper, qwen3_vl, "
-            "qwen3_vl_moe, qwen4_moe, bge_m3, proteinglm, paddleocr, yolov8)",
+            "qwen3_vl_moe, qwen4_moe, bge_m3, proteinglm, paddleocr, yolov8, "
+            "ltx_video)",
             file=sys.stderr,
         )
         return 1
@@ -465,6 +467,21 @@ def main() -> int:
             print(
                 "error: model_family=yolov8 takes the checkpoint through "
                 "--cmake-args=-DBUDDY_YOLOV8_CHECKPOINT=/path/to/yolov8n.pt",
+                file=sys.stderr,
+            )
+            return 1
+
+    elif model_family == "ltx_video":
+        cmake_args.extend(
+            [
+                f"-DBUDDY_LTX_VIDEO_SPEC={spec}",
+                "-DBUDDY_BUILD_LTX_VIDEO_MODEL=ON",
+            ]
+        )
+        if args.local_model is not None:
+            print(
+                "error: model_family=ltx_video takes its inputs through "
+                "--cmake-args (see models/ltx_video/README.md)",
                 file=sys.stderr,
             )
             return 1

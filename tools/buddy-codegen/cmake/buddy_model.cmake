@@ -215,6 +215,7 @@ endfunction()
 #                                           environment) instead of the
 #                                           default pipeline
 #   [MANIFEST_SCRIPT <path>]                custom RHAL manifest generator
+#   [IMPORT_ENV <NAME=value>...]            more environment of a single-forward importer
 #   [LOCAL_MODEL_ENV <name>]                env var used for LOCAL_MODEL in importer
 #   [MODEL_SO_NAME <name>]                  output model shared library basename
 #   [TIERED_KV_CACHE ON|OFF]                build multiple cache-sized entrypoints
@@ -414,7 +415,7 @@ function(buddy_add_model)
     MDL                                      # prefix
     ""                                       # flags
     "NAME;SPEC;RUNNER_SRC;RUNNER_PLUGIN_SRC;RUNNER_HDR;MODEL_PLUGIN_SRC;MODEL_PLUGIN_LIBRARY;HF_CONFIG;LOCAL_MODEL;BUILD_DIR;MLIR_DIR;NUM_THREADS;LLC_ATTRS;COMPILE_JOBS;TIERED_KV_CACHE;MODEL_KIND;IMPORT_SCRIPT;LOWER_SCRIPT;MANIFEST_SCRIPT;LOCAL_MODEL_ENV;MODEL_SO_NAME;TEMPLATE_PARTITION_CAPABLE;IMPORT_ABI;SESSION_SCRIPT"
-    "EXTRA_SRCS;TIERED_CACHE_SIZES;ASSET_FILES;RUNTIME_LINK_LIBS;RISCV_RUNTIME_LINK_LIBS;SINGLE_FORWARD_STAGES;LOWER_ENV;IMPORT_PAYLOADS;IMPORT_DEPS;SESSION_ARGS" # multi-value
+    "EXTRA_SRCS;TIERED_CACHE_SIZES;ASSET_FILES;RUNTIME_LINK_LIBS;RISCV_RUNTIME_LINK_LIBS;SINGLE_FORWARD_STAGES;LOWER_ENV;IMPORT_PAYLOADS;IMPORT_DEPS;IMPORT_ENV;SESSION_ARGS" # multi-value
     ${ARGN}
   )
 
@@ -1196,6 +1197,8 @@ function(buddy_add_model)
       set(_IMPORT_ENV ${CMAKE_COMMAND} -E env "PYTHONPATH=${BUDDY_PY_PKG_ROOT}")
     endif()
 
+    list(APPEND _IMPORT_ENV ${MDL_IMPORT_ENV})
+
     set(_SINGLE_FORWARD_IMPORT_ARGS)
     if(MDL_SINGLE_FORWARD_STAGES)
       set(_SINGLE_FORWARD_BYPRODUCTS "${BIN}/arg0.data")
@@ -1271,7 +1274,7 @@ function(buddy_add_model)
                     "${MDL_NUM_THREADS}" ${MDL_LLC_ATTRS_LIST}
             DEPENDS "${IMPORT_STAMP}" "${MDL_LOWER_SCRIPT}"
                     "${BUDDY_CODEGEN_DIR}/compile_pipeline.py"
-                    buddy-opt ${LLVM_TOOLS_BINARY_DIR}/llc
+                    buddy-opt buddy-translate ${LLVM_TOOLS_BINARY_DIR}/llc
             COMMENT "[${MDL_NAME}] Compiling ${_name}"
             VERBATIM)
         endforeach()

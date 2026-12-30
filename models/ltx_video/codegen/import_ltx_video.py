@@ -273,6 +273,34 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def sample_sha256(path):
+    """SHA-256 of 1024 pages spread evenly over a file (LtxVideoRunner.cpp has
+    the same function): tells other weights or another layout of them without
+    reading all the 15 GB. It does not find single damaged bytes."""
+    digest = hashlib.sha256()
+    pages = -(-os.path.getsize(path) // PAGE)
+    with open(path, "rb") as f:
+        for i in range(1024):
+            f.seek(pages * i // 1024 * PAGE)
+            digest.update(f.read(PAGE))
+    return digest.hexdigest()
+
+
+# The interface between the runner and the compiled model, kModelAbi of
+# LtxPackage.h: increase both when the arguments of a stage change.
+MODEL_ABI = 1
+
+
+def model_abi_marker(abi):
+    """The name of an empty function of the model library, by which the runner
+    knows the library of a manifest. It depends on everything in ltx_abi.json:
+    the samples of the weights, their sections, the sizes the stages are
+    compiled for, the kind of kernels."""
+    text = json.dumps(abi, sort_keys=True)
+    digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+    return f"ltx_model_abi{MODEL_ABI}_{digest}"
+
+
 class TextEncoderWeights:
     """The tensors of a sharded safetensors directory, read on use."""
 
@@ -440,9 +468,13 @@ def import_ltx_video(spec, checkpoint, text_encoder, output_dir):
         os.path.join(output_dir, "tokenizer.json"),
     )
 
-    with open(os.path.join(output_dir, KERNELS_MLIR), "w") as out:
-        out.write(kernels.module())
+    samples = [
+        sample_sha256(os.path.join(output_dir, name))
+        for name in (spec["weight_file"], TEXT_WEIGHTS)
+    ]
     abi = {
+        "params_sample_sha256": samples[0],
+        "text_params_sample_sha256": samples[1],
         "latent_frames": f,
         "latent_height": h,
         "latent_width": w,
@@ -464,6 +496,16 @@ def import_ltx_video(spec, checkpoint, text_encoder, output_dir):
         "timestep_frequencies": ltx_model.timestep_frequencies().tolist(),
         "rotary_frequencies": ltx_model.rotary_frequencies().tolist(),
     }
+    marker = model_abi_marker(abi)
+    abi["model_abi_marker"] = marker
+    with open(os.path.join(output_dir, KERNELS_MLIR), "w") as out:
+        out.write(
+            kernels.module().replace(
+                "module {\n",
+                f"module {{\nfunc.func @{marker}() {{\nreturn\n}}\n",
+                1,
+            )
+        )
     with open(os.path.join(output_dir, "ltx_abi.json"), "w") as out:
         json.dump(abi, out, indent=2)
     print(

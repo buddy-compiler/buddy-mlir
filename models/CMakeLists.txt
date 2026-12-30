@@ -38,6 +38,10 @@ if(BUDDY_BUILD_PADDLEOCR_MODEL)
   add_subdirectory(paddleocr)
 endif()
 
+if(BUDDY_BUILD_LTX_VIDEO_MODEL)
+  add_subdirectory(ltx_video)
+endif()
+
 if(BUDDY_BUILD_YOLOV8_MODEL)
   add_subdirectory(yolov8)
 endif()
