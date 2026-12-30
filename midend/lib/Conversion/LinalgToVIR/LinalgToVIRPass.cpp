@@ -331,9 +331,18 @@ static bool isReducibleElementType(Type type) {
   return isa<IntegerType>(type) || type.isF16() || type.isF32() || type.isF64();
 }
 
+/// Whether `op` (arith.truncf, arith.addf, ...) asks for a rounding mode. VIR
+/// ops have none: such an op stays a scalar op, which keeps it.
+static bool hasRoundingMode(Operation *op) {
+  auto rounding = dyn_cast<arith::ArithRoundingModeInterface>(op);
+  return rounding && rounding.getRoundingModeAttr();
+}
+
 /// The vir.reduce kind (a vector::CombiningKind) of a binary arith op, which
 /// is commutative.
 static FailureOr<StringRef> getCombinerKind(Operation *combiner) {
+  if (hasRoundingMode(combiner))
+    return failure();
   return llvm::TypeSwitch<Operation *, FailureOr<StringRef>>(combiner)
       .Case<arith::AddFOp, arith::AddIOp>(
           [](auto) -> FailureOr<StringRef> { return StringRef("add"); })
@@ -979,7 +988,7 @@ static bool isScalarCastOp(Operation &op) {
 }
 
 static bool isVectorizableFloatCastOp(Operation &op) {
-  return isa<arith::ExtFOp, arith::TruncFOp>(op);
+  return isa<arith::ExtFOp, arith::TruncFOp>(op) && !hasRoundingMode(&op);
 }
 
 static LogicalResult
@@ -1071,6 +1080,8 @@ lowerSimpleCastGenericToScalarLoop(linalg::LinalgOp linalgOp,
 }
 
 static bool isSupportedGenericBodyOp(Operation &inner) {
+  if (hasRoundingMode(&inner))
+    return false;
   return isa<arith::ConstantOp, arith::AddFOp, arith::AddIOp, arith::SubFOp,
              arith::SubIOp, arith::MulFOp, arith::MulIOp, arith::DivFOp,
              arith::DivSIOp, arith::DivUIOp, arith::RemSIOp, arith::RemUIOp,
@@ -2873,6 +2884,8 @@ matchMatmulBody(linalg::LinalgOp op, Type accTy) {
   Value product = add->getOperand(add->getOperand(0) == acc ? 1 : 0);
   Operation *mul = product.getDefiningOp();
   if (!mul || (isFloat ? !isa<arith::MulFOp>(mul) : !isa<arith::MulIOp>(mul)))
+    return failure();
+  if (hasRoundingMode(add) || hasRoundingMode(mul))
     return failure();
   if (!isFloat && (cast<arith::AddIOp>(add).getOverflowFlags() !=
                        arith::IntegerOverflowFlags::none ||
