@@ -1,8 +1,22 @@
-// RUN: buddy-opt %s --lower-linalg-to-ame='target=gem5' --lower-ame --convert-linalg-to-loops --lower-affine --convert-scf-to-cf --expand-strided-metadata --lower-affine --convert-cf-to-llvm --convert-arith-to-llvm --convert-func-to-llvm --finalize-memref-to-llvm --reconcile-unrealized-casts | buddy-translate --buddy-to-llvmir -o %t.ll
-// RUN: buddy-llc %t.ll -mtriple=riscv64 -mattr=+m,+xame,+xame-gem5 -target-abi=lp64 -verify-machineinstrs -filetype=obj -o %t.o
-// RUN: buddy-llc %t.ll -mtriple=riscv64 -mattr=+m,+xame,+xame-gem5 -target-abi=lp64 -verify-machineinstrs -o - | FileCheck %s
-// RUN: buddy-opt %s --lower-linalg-to-ame --lower-ame --convert-linalg-to-loops --lower-affine --convert-scf-to-cf --expand-strided-metadata --lower-affine --convert-cf-to-llvm --convert-arith-to-llvm --convert-func-to-llvm --finalize-memref-to-llvm --reconcile-unrealized-casts | buddy-translate --buddy-to-llvmir -o %t.generic.ll
-// RUN: buddy-llc %t.generic.ll -mtriple=riscv64 -mattr=+m,+xame -target-abi=lp64 -verify-machineinstrs -filetype=obj -o %t.generic.o
+// RUN: buddy-opt %s --lower-linalg-to-ame='target=gem5' --lower-ame \
+// RUN:   --convert-linalg-to-loops --lower-affine --convert-scf-to-cf \
+// RUN:   --expand-strided-metadata --lower-affine --convert-cf-to-llvm \
+// RUN:   --convert-arith-to-llvm --convert-func-to-llvm \
+// RUN:   --finalize-memref-to-llvm --reconcile-unrealized-casts | \
+// RUN:   buddy-translate --buddy-to-llvmir -o %t.ll
+// RUN: buddy-llc %t.ll -mtriple=riscv64 -mattr=+m,+xame,+xame-gem5 \
+// RUN:   -target-abi=lp64 -verify-machineinstrs -filetype=obj -o %t.o
+// RUN: buddy-llc %t.ll -mtriple=riscv64 -mattr=+m,+xame,+xame-gem5 \
+// RUN:   -target-abi=lp64 -verify-machineinstrs -o - | \
+// RUN:   FileCheck %s
+// RUN: buddy-opt %s --lower-linalg-to-ame --lower-ame \
+// RUN:   --convert-linalg-to-loops --lower-affine --convert-scf-to-cf \
+// RUN:   --expand-strided-metadata --lower-affine --convert-cf-to-llvm \
+// RUN:   --convert-arith-to-llvm --convert-func-to-llvm \
+// RUN:   --finalize-memref-to-llvm --reconcile-unrealized-casts | \
+// RUN:   buddy-translate --buddy-to-llvmir -o %t.generic.ll
+// RUN: buddy-llc %t.generic.ll -mtriple=riscv64 -mattr=+m,+xame \
+// RUN:   -target-abi=lp64 -verify-machineinstrs -filetype=obj -o %t.generic.o
 
 // This standalone main also runs with the AME gem5 Linux-SE startup. It checks
 // tails in all three dimensions, dynamic shapes, nonzero offsets, non-unit

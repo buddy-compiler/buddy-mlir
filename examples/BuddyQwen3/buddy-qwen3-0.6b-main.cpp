@@ -14,6 +14,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <CLI11.hpp>
+#include <algorithm>
 #include <array>
 #include <buddy/Core/Container.h>
 #include <buddy/LLM/TextContainer.h>
@@ -413,7 +415,12 @@ int findMaxIndex(const float *start, const float *end) {
 // Qwen3-0.6B Inference Main Entry
 // -----------------------------------------------------------------------------
 
-int main() {
+int main(int argc, char **argv) {
+  CLI::App app{"Qwen3-0.6B inference"};
+  int maxNewTokens = static_cast<int>(MaxTokenLength);
+  app.add_option("--max-tokens", maxNewTokens, "Maximum generated tokens");
+  CLI11_PARSE(app, argc, argv);
+
   const std::string title = "Qwen3-0.6B Inference Powered by Buddy Compiler";
   std::cout << "\033[33;1m" << title << "\033[0m" << std::endl;
 
@@ -718,7 +725,8 @@ int main() {
   copyOne(decodeRet.kv55, prefillRet.kv55);
 
   cachePosition.getData()[0] = inputContainerPrefill.getTokenCnt() + 1;
-  int generateLen = MaxTokenLength - inputContainerPrefill.getTokenCnt();
+  int generateLen = std::min(
+      int(MaxTokenLength - inputContainerPrefill.getTokenCnt()), maxNewTokens);
   double decodeTimeAccumMs = 0.0;
   size_t decodeTokens = 0;
 

@@ -744,11 +744,11 @@ def attn(name, helper, m, s, d, heads, bias_kind) -> str:
 
     The two threads of a core pair work on one head: each packs a half of k
     and v to the TCM they share, then computes a half of the rows."""
-    hd, pairs = d // heads, THREADS // 2
+    hd, pairs = 64, THREADS // 2
     if bias_kind == "pair" and m % ROWS:
         raise ValueError(f"a bias per pair for {m} rows")
-    if hd != 64 or s % 16 or heads % pairs:
-        raise ValueError(f"attention over {s}, {heads} heads of {hd}")
+    if d != heads * hd or s % 16 or heads % pairs:
+        raise ValueError(f"attention over {s}, {heads} heads of {d}")
     pack_q, pack_k = helper("pack_rows_head"), helper("pack_cols_head")
     gemm, store = helper("gemm_pair"), helper("store_tile")
     tiles, panels, ks = -(-m // ROWS), pad(s, COLS) // COLS, s // 8

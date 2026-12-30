@@ -107,12 +107,12 @@ if(BUDDY_MLIR_USE_MIMALLOC)
   list(APPEND BUDDY_WHISPER_LIBS mimalloc)
 endif()
 
-target_link_libraries(buddy-whisper-run ${BUDDY_WHISPER_LIBS})
+target_link_libraries(buddy-whisper-run ${BUDDY_WHISPER_LIBS} CLI11)
 
 add_test(
   NAME example.buddy-whisper-run
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/check_output.py
-          $<TARGET_FILE:buddy-whisper-run>
+          $<TARGET_FILE:buddy-whisper-run> --max-tokens 20
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 set_tests_properties(

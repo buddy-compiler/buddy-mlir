@@ -40,6 +40,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import sys
 
 import numpy
@@ -86,16 +87,8 @@ def _lower_ops(graph, kernels):
             fn = kernels.get("linear", x[0], x[1], out[1])
         elif kind == "conv3d":
             fn = kernels.get("conv3d", *x, out[-1])
-        elif kind in ("attn", "attn_bias", "attn_pair"):
-            fn = kernels.get(kind, x[0], shape(args[1])[0], x[1], node.args[-1])
-        elif kind in ("norm_ada", "add_gated"):
-            # the classes of rows, then the numbers: cond (, eps)
-            numbers = [a for a in node.args if not isinstance(a, str)]
-            fn = kernels.get(kind, *x, shape(args[-1])[0], *numbers)
-        elif kind in ("norm", "norm_scale", "near"):
-            fn = kernels.get(kind, *x, node.args[-1])
         else:
-            fn = kernels.get(kind, *x)
+            fn = kernels.get(kind, x[0], shape(args[1])[0], x[1], node.args[-1])
         call = CallExternalOp(
             call_func_name=fn,
             args=args,
@@ -109,6 +102,36 @@ def _lower_ops(graph, kernels):
         graph.body[index] = call
         graph.node_table[node.name] = call
     graph._enable_external_calls = True
+
+
+def _with_layouts(subgraph):
+    """Declares the layouts of the arguments of the subgraph (contiguous, at an
+    offset: the parameters are parts of one buffer) and of the kernels (any).
+    lower_to_obj.sh bufferizes everything else at the boundaries of functions,
+    the results of the kernels, as contiguous. With the default, unknown
+    strides, the ops on these buffers could not be vectorized."""
+
+    def argument(match):
+        strides, stride = [], 1
+        for size in reversed(match[1].split("x")[:-1]):
+            strides.insert(0, stride)
+            stride *= int(size)
+        layout = f"strided<{strides}, offset: ?>"
+        return f"{match[0]} {{bufferization.buffer_layout = {layout}}}"
+
+    def kernel_argument(match):
+        strides = ", ".join("?" for _ in match[1].split("x")[:-1])
+        layout = f"strided<[{strides}], offset: ?>"
+        return f"{match[0]}, bufferization.buffer_layout = {layout}"
+
+    lines = subgraph.split("\n")
+    for i, line in enumerate(lines):
+        if "func.func private @" in line:
+            pattern = r'tensor<([^<>]*)> {bufferization\.access = "read"'
+            lines[i] = re.sub(pattern, kernel_argument, line)
+        elif "func.func @" in line:
+            lines[i] = re.sub(r"%arg\d+: tensor<([^<>]*)>", argument, line)
+    return "\n".join(lines)
 
 
 def export_stage(stage, module, inputs, kernels, output_dir):
@@ -135,23 +158,7 @@ def export_stage(stage, module, inputs, kernels, output_dir):
 
         return LtxOp
 
-    for kind in (
-        "linear",
-        "conv3d",
-        "attn",
-        "attn_bias",
-        "attn_pair",
-        "rope",
-        "silu",
-        "gelu",
-        "norm",
-        "norm_scale",
-        "norm_ada",
-        "add",
-        "mul",
-        "near",
-        "add_gated",
-    ):
+    for kind in ("linear", "conv3d", "attn", "attn_bias", "attn_pair"):
         compiler._ops_map[f"ltx_{kind}.default"] = op_class(kind)
 
     with torch.no_grad():
@@ -174,6 +181,7 @@ def export_stage(stage, module, inputs, kernels, output_dir):
     subgraph = str(driver.subgraphs[0]._imported_module).replace(
         "@subgraph0", f"@subgraph_{stage}"
     )
+    subgraph = _with_layouts(subgraph)
     forward = (
         str(driver.construct_main_graph(True))
         .replace("@subgraph0", f"@subgraph_{stage}")
@@ -199,8 +207,8 @@ def stage_inputs(stage, f, h, w, text_tokens):
         "dit_block": [
             [2, 6 * d],
             [m, d],
-            [m, d],
-            [m, d],
+            [m, d // 2],
+            [m, d // 2],
             [text_tokens, d],
             [text_tokens],
         ],

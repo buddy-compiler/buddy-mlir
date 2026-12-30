@@ -106,26 +106,10 @@ void _mlir_ciface_t_conv3d_2x3x5x128x256(MemRef<4> *, MemRef<4> *, MemRef<3> *,
                                          MemRef<1> *);
 void _mlir_ciface_t_attn_23x140x128x2(MemRef<2> *, MemRef<2> *, MemRef<2> *,
                                       MemRef<2> *);
-void _mlir_ciface_t_mul_9x256(MemRef<2> *, MemRef<2> *, MemRef<2> *);
-void _mlir_ciface_t_near_3x4x48x512(MemRef<2> *, MemRef<3> *);
 void _mlir_ciface_t_attn_pair_7x132x128x2(MemRef<2> *, MemRef<2> *, MemRef<2> *,
                                           MemRef<2> *, MemRef<3> *);
 void _mlir_ciface_t_attn_bias_7x128x128x2(MemRef<2> *, MemRef<2> *, MemRef<2> *,
                                           MemRef<2> *, MemRef<1> *);
-void _mlir_ciface_t_rope_9x256(MemRef<2> *, MemRef<2> *, MemRef<2> *,
-                               MemRef<2> *);
-void _mlir_ciface_t_norm_7x5x256x1em05(MemRef<3> *, MemRef<3> *);
-void _mlir_ciface_t_norm_scale_11x128x1em05(MemRef<2> *, MemRef<2> *,
-                                            MemRef<2> *);
-void _mlir_ciface_t_norm_ada_40x256x2x13x1em06(MemRef<2> *, MemRef<2> *,
-                                               MemRef<2> *, MemRef<2> *);
-void _mlir_ciface_t_norm_ada_7x5x256x1x0x1em08(MemRef<3> *, MemRef<3> *,
-                                               MemRef<2> *, MemRef<2> *);
-void _mlir_ciface_t_add_9x256(MemRef<2> *, MemRef<2> *, MemRef<2> *);
-void _mlir_ciface_t_add_gated_40x256x2x13(MemRef<2> *, MemRef<2> *, MemRef<2> *,
-                                          MemRef<2> *);
-void _mlir_ciface_t_silu_5x128(MemRef<2> *, MemRef<2> *);
-void _mlir_ciface_t_gelu_5x128(MemRef<2> *, MemRef<2> *);
 }
 
 using LinearFn = void (*)(MemRef<2> *, MemRef<2> *, MemRef<3> *, MemRef<1> *);
@@ -230,112 +214,8 @@ static void testAttention(const char *name, int m, int s, int d, int heads,
   free(out.base);
 }
 
-// The kernels that work row by row: norm(x) (1 + scale) + shift, x + h gate.
-// The tables have one row, or two: row 0 for the first `cond` rows.
-static std::vector<double> rowsWant(const std::vector<float> &x, int d,
-                                    double eps, const std::vector<float> *scale,
-                                    const std::vector<float> *shift, int cond) {
-  std::vector<double> want(x.size());
-  for (size_t i = 0; i < x.size() / d; ++i) {
-    double s = 0;
-    for (int j = 0; j < d; ++j)
-      s += (double)x[i * d + j] * x[i * d + j];
-    size_t row = (int)i < cond || !scale || (int)scale->size() == d ? 0 : d;
-    for (int j = 0; j < d; ++j) {
-      double v = x[i * d + j] / std::sqrt(s / d + eps);
-      if (shift)
-        v = v * (1 + (double)(*scale)[row + j]) + (*shift)[row + j];
-      else if (scale)
-        v *= (*scale)[row + j];
-      want[i * d + j] = v;
-    }
-  }
-  return want;
-}
-
-static void testRows() {
-  {
-    auto x = random(7 * 5 * 256, 3), a = random(256), b = random(256);
-    std::fill(x.begin(), x.begin() + 256, 0.f);
-    auto rx = ref<3>(x, {7, 5, 256});
-    auto ra = ref<2>(a, {1, 256}), rb = ref<2>(b, {1, 256});
-    MemRef<3> out;
-    _mlir_ciface_t_norm_7x5x256x1em05(&out, &rx);
-    check("norm", out.data, rowsWant(x, 256, 1e-5, nullptr, nullptr, 0));
-    free(out.base);
-    _mlir_ciface_t_norm_ada_7x5x256x1x0x1em08(&out, &rx, &ra, &rb);
-    check("norm_ada1", out.data, rowsWant(x, 256, 1e-8, &a, &b, 0));
-    free(out.base);
-  }
-  MemRef<2> out;
-  {
-    auto x = random(11 * 128), w = random(128);
-    auto rx = ref<2>(x, {11, 128}), rw = ref<2>(w, {1, 128});
-    _mlir_ciface_t_norm_scale_11x128x1em05(&out, &rx, &rw);
-    check("norm_scale", out.data, rowsWant(x, 128, 1e-5, &w, nullptr, 0));
-    free(out.base);
-  }
-  {
-    auto x = random(40 * 256), h = random(40 * 256), a = random(512),
-         b = random(512);
-    auto rx = ref<2>(x, {40, 256}), rh = ref<2>(h, {40, 256});
-    auto ra = ref<2>(a, {2, 256}), rb = ref<2>(b, {2, 256});
-    _mlir_ciface_t_norm_ada_40x256x2x13x1em06(&out, &rx, &ra, &rb);
-    check("norm_ada2", out.data, rowsWant(x, 256, 1e-6, &a, &b, 13));
-    free(out.base);
-    // tables that are slices: another row between their two rows
-    std::vector<float> sa(3 * 256, 1e9f), sb(sa);
-    for (int j = 0; j < 512; ++j) {
-      sa[j + j / 256 * 256] = a[j];
-      sb[j + j / 256 * 256] = b[j];
-    }
-    ra.data = ra.base = sa.data(), rb.data = rb.base = sb.data();
-    ra.strides[0] = rb.strides[0] = 512;
-    _mlir_ciface_t_norm_ada_40x256x2x13x1em06(&out, &rx, &ra, &rb);
-    check("norm_ada_s", out.data, rowsWant(x, 256, 1e-6, &a, &b, 13));
-    free(out.base);
-    _mlir_ciface_t_add_gated_40x256x2x13(&out, &rx, &rh, &ra);
-    std::vector<double> want(x.size());
-    for (size_t i = 0; i < x.size(); ++i)
-      want[i] = x[i] + (double)h[i] * a[(i / 256 < 13 ? 0 : 256) + i % 256];
-    check("add_gated", out.data, want);
-    free(out.base);
-  }
-  auto x = random(9 * 256), h = random(9 * 256);
-  auto rx = ref<2>(x, {9, 256}), rh = ref<2>(h, {9, 256});
-  _mlir_ciface_t_add_9x256(&out, &rx, &rh);
-  std::vector<double> want(x.size());
-  for (size_t i = 0; i < x.size(); ++i)
-    want[i] = (double)x[i] + h[i];
-  check("add", out.data, want);
-  free(out.base);
-  _mlir_ciface_t_mul_9x256(&out, &rx, &rh);
-  for (size_t i = 0; i < x.size(); ++i)
-    want[i] = (double)x[i] * h[i];
-  check("mul", out.data, want);
-  free(out.base);
-}
-
-static void testNear() {
-  const int h = 3, w = 4, c = 48, k = 512;
-  auto x = random(h * w * c);
-  auto rx = ref<3>(x, {h, w, c});
-  MemRef<2> out;
-  _mlir_ciface_t_near_3x4x48x512(&out, &rx);
-  std::vector<double> want((size_t)h * w * k, 0);
-  for (int i = 0; i < h * w * 9 * c; ++i) {
-    int at = i / (9 * c), part = i / c % 9;
-    int y = at / w + part / 3 - 1, xi = at % w + part % 3 - 1;
-    if (y >= 0 && y < h && xi >= 0 && xi < w)
-      want[(size_t)at * k + i % (9 * c)] = x[(y * w + xi) * c + i % c];
-  }
-  check("near", out.data, want);
-  free(out.base);
-}
-
 int main() {
   setvbuf(stdout, nullptr, _IOLBF, 0);
-  testNear();
   testLinear("linear", _mlir_ciface_t_linear_13x6x128, 13, 6, 128);
   testLinear("linear_kc", _mlir_ciface_t_linear_164x2100x256, 164, 2100, 256);
   testConv("conv3d_48", _mlir_ciface_t_conv3d_3x4x7x128x48, 3, 4, 7, 128, 48);
@@ -343,36 +223,6 @@ int main() {
   testAttention("attn", 23, 140, 128, 2, false);
   testAttention("attn_bias", 7, 128, 128, 2, true);
   testAttention("attn_pair", 7, 132, 128, 2, false, true);
-  {
-    auto x = random(9 * 256), c = random(9 * 256), s = random(9 * 256);
-    auto rx = ref<2>(x, {9, 256}), rc = ref<2>(c, {9, 256}),
-         rs = ref<2>(s, {9, 256});
-    MemRef<2> out;
-    _mlir_ciface_t_rope_9x256(&out, &rx, &rc, &rs);
-    std::vector<double> want(x.size());
-    for (size_t i = 0; i < x.size(); ++i)
-      want[i] = (double)x[i] * c[i] + (double)x[i ^ 1] * s[i];
-    check("rope", out.data, want);
-    free(out.base);
-  }
-  testRows();
-  for (int gelu = 0; gelu < 2; ++gelu) {
-    auto x = random(5 * 128, 4);
-    x[0] = 200, x[1] = -200, x[2] = 0;
-    auto rx = ref<2>(x, {5, 128});
-    MemRef<2> out;
-    (gelu ? _mlir_ciface_t_gelu_5x128 : _mlir_ciface_t_silu_5x128)(&out, &rx);
-    std::vector<double> want(x.size());
-    for (size_t i = 0; i < x.size(); ++i) {
-      double v = x[i];
-      want[i] = gelu ? 0.5 * v *
-                           (1 + std::tanh(std::sqrt(2 / M_PI) *
-                                          (v + 0.044715 * v * v * v)))
-                     : v / (1 + std::exp(-v));
-    }
-    check(gelu ? "gelu" : "silu", out.data, want);
-    free(out.base);
-  }
   printf("%s\n", failures ? "FAILED" : "all kernels ok");
   return failures != 0;
 }

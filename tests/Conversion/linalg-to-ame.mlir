@@ -1,4 +1,5 @@
-// RUN: buddy-opt %s --lower-linalg-to-ame='target=gem5' | FileCheck %s --check-prefix=AME4
+// RUN: buddy-opt %s --lower-linalg-to-ame='target=gem5' | \
+// RUN:   FileCheck %s --check-prefix=AME4
 // RUN: buddy-opt %s --lower-linalg-to-ame | FileCheck %s --check-prefix=AME8
 
 // The initial C is part of the computation, including a partial final tile.
@@ -41,16 +42,16 @@ func.func @static_tail(%a: memref<5x7xi32>, %b: memref<7x6xi32>,
 // AME8: !llvm.target<"riscv.ztt.acc", i32, 8, 8>
 // AME8: ame.mmulacc.2d
 
-// Floating point, packed narrow integers and tensor-form operations remain
-// available for the caller's other lowering passes.
-func.func @unsupported_f32(%a: memref<4x4xf32>, %b: memref<4x4xf32>,
-                           %c: memref<4x4xf32>) {
-  linalg.matmul ins(%a, %b : memref<4x4xf32>, memref<4x4xf32>)
-                outs(%c : memref<4x4xf32>)
+// FP64, packed narrow integers and tensor-form operations remain available
+// for the caller's other lowering passes.
+func.func @unsupported_f64(%a: memref<4x4xf64>, %b: memref<4x4xf64>,
+                           %c: memref<4x4xf64>) {
+  linalg.matmul ins(%a, %b : memref<4x4xf64>, memref<4x4xf64>)
+                outs(%c : memref<4x4xf64>)
   return
 }
 
-// AME4-LABEL: func.func @unsupported_f32(
+// AME4-LABEL: func.func @unsupported_f64(
 // AME4-NOT: ame.
 // AME4: linalg.matmul
 // AME4-NOT: ame.
