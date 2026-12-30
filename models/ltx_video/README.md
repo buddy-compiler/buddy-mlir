@@ -88,12 +88,12 @@ disk, December 2026):
 
 | | K3 build, A100 cores | RVV build, X100 cores |
 | --- | --- | --- |
-| Text encoder | 3.6 s | not measured |
-| Picture encoder (`--image`) | 1.0 s | not measured |
+| Text encoder | 3.1 s | not measured |
+| Picture encoder (`--image`) | 0.9 s | not measured |
 | DiT, 8 steps of 28 blocks | 35 s | 241 s |
-| VAE decoder | 13 s | 101 s |
+| VAE decoder | 10 s | 101 s |
 | H.264 (X100 cores) | 2 s | not measured |
-| Total: text / text and image | 54 / 55 s | not measured |
+| Total: text / text and image | 51 / 52 s | not measured |
 
 From a disk the first run also reads the 14.6 GB of weights.
 
@@ -104,10 +104,10 @@ frames):
 
 | | text | text and image |
 | --- | --- | --- |
-| T5 embedding | 1.0e-5 | 1.3e-5 |
+| T5 embedding | 1.0e-5 | 1.0e-5 |
 | Latents of the first frame | - | 1.8e-4 |
-| Final latents | 5.6e-4 | 1.2e-2 |
-| Decoded frames | 5.4e-4 | 2.3e-3 |
+| Final latents | 3.7e-4 | 1.1e-2 |
+| Decoded frames | 3.9e-4 | 2.3e-3 |
 
 For the column "text and image" the official pipeline got the picture as the
 packaged `ffmpeg` compressed it. Another build of x264 compresses it a little
