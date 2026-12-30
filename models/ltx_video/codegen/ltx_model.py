@@ -469,7 +469,12 @@ class VaeDecoder(nn.Module):
 class FrameConv(nn.Module):
     """A causal 3 x 3 x 3 convolution on a video of one frame [H, W, C]. All
     the frames it sees are that frame, so the kernel is summed over the time,
-    and the 3 x 3 convolution is a matrix product with the neighbourhoods."""
+    and the 3 x 3 convolution is a matrix product with the neighbourhoods.
+
+    A sum of three bf16 weights is not a bf16 value in general. It is rounded
+    to the type of the packed weights: with the weights of the checkpoint and
+    a smooth test picture the result of the encoder changes by 4.9e-4 (relative L2) for the RVV kernels
+    (bf16) and by 2.6e-5 for the matrix engine (fp16)."""
 
     def __init__(self, sd, name):
         super().__init__()

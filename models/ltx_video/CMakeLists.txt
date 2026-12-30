@@ -74,7 +74,6 @@ buddy_add_model(
     "${CMAKE_CURRENT_SOURCE_DIR}/codegen/ltx_kernels.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/codegen/ltx_ime.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/codegen/lower_kernels.sh"
-    "${CMAKE_CURRENT_SOURCE_DIR}/codegen/release_buffers.py"
   ASSET_FILES
     "${BUDDY_LTX_VIDEO_FFMPEG}"
 )

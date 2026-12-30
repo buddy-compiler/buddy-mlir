@@ -4,6 +4,7 @@
 # are checked under qemu by models/ltx_video/tests/run_kernel_test.sh.
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -106,19 +107,72 @@ func.func @subgraph(%arg0: tensor<4xf32>, %arg1: tensor<8xf32>) -> tensor<8xf32>
 """
 
 
-def allocations(module):
-    options = "bufferize-function-boundaries "
-    options += "function-boundary-type-conversion=identity-layout-map"
+def run_passes(module, *passes):
     r = subprocess.run(
-        ["buddy-opt", f"-one-shot-bufferize={options}"],
+        ["buddy-opt", *passes],
         input=module,
         capture_output=True,
         text=True,
         check=True,
     )
-    return r.stdout.count("memref.alloc()")
+    return r.stdout
 
 
-# CHECK: allocations: 2 1
+def bufferized(module):
+    options = "bufferize-function-boundaries "
+    options += "function-boundary-type-conversion=identity-layout-map"
+    return run_passes(module, f"-one-shot-bufferize={options}", "-canonicalize")
+
+
+# Two copies are the concatenation.
+# CHECK: copies: 3 2
 tensors, buffers = CONCATENATION, _with_buffers(CONCATENATION)
-print("allocations:", allocations(tensors), allocations(buffers))
+print(
+    "copies:", *(bufferized(m).count("memref.copy") for m in (tensors, buffers))
+)
+
+# The kernels take contiguous buffers: rows of a matrix are passed as they are,
+# columns are an error.
+SLICE = """
+func.func private @ltx_f(tensor<2x128xf32>) -> tensor<2x128xf32> attributes {llvm.emit_c_interface}
+func.func @subgraph(%arg0: tensor<SOURCExf32>) -> tensor<2x128xf32> {
+  %0 = tensor.extract_slice %arg0[OFFSET] [2, 128] [1, 1] : tensor<SOURCExf32> to tensor<2x128xf32>
+  %1 = call @ltx_f(%0) : (tensor<2x128xf32>) -> tensor<2x128xf32>
+  return %1 : tensor<2x128xf32>
+}
+"""
+
+
+def slice_of(source, offset):
+    text = SLICE.replace("SOURCE", source).replace("OFFSET", offset)
+    try:
+        text = bufferized(_with_buffers(text))
+    except subprocess.CalledProcessError:
+        return "error"
+    return "passed" if "memref.copy" not in text else "copied"
+
+
+# CHECK: rows: passed columns: error
+print(
+    "rows:", slice_of("8x128", "3, 0"), "columns:", slice_of("2x256", "0, 64")
+)
+
+# The passes of lower_to_obj.sh free the result of a kernel after its last use,
+# not at the end of the function.
+CHAIN = """
+func.func private @ltx_f(tensor<8xf32>) -> tensor<8xf32> attributes {llvm.emit_c_interface}
+func.func @subgraph(%arg0: tensor<8xf32>) -> tensor<8xf32> {
+  %0 = call @ltx_f(%arg0) : (tensor<8xf32>) -> tensor<8xf32>
+  %1 = call @ltx_f(%0) : (tensor<8xf32>) -> tensor<8xf32>
+  %2 = call @ltx_f(%1) : (tensor<8xf32>) -> tensor<8xf32>
+  return %2 : tensor<8xf32>
+}
+"""
+with open(os.path.join(CODEGEN, "lower_to_obj.sh")) as f:
+    passes = re.search(r"DEALLOCATE=\((.*?)\)", f.read(), re.S)[1].split()
+text = run_passes(bufferized(_with_buffers(CHAIN)), *passes)
+steps = re.findall(r"memref\.alloc\(|call @ltx_f|memref\.dealloc|return", text)
+# CHECK: buffers: alloc call alloc call dealloc alloc call dealloc return
+short = {"memref.alloc(": "alloc", "call @ltx_f": "call"}
+short["memref.dealloc"] = "dealloc"
+print("buffers:", *(short.get(s, s) for s in steps))
