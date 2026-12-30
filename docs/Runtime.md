@@ -66,9 +66,9 @@ extern "C" void
 buddy_destroy_inference_runner_v1(buddy::runtime::InferenceRunner *);
 ```
 
-The suffix is the version of `RunConfig` the runner needs: `_v2` functions,
-with the same signatures, are for runners that read `RunConfig::outputPath`.
-`buddy-cli` loads both; one that predates v2 refuses a v2 plugin.
+A runner whose result is a file (`output = "file"` in the manifest) exports
+`buddy_create_file_output_runner_v1` and `buddy_destroy_file_output_runner_v1`
+instead, with the same signatures.
 
 To add a model, implement an `InferenceRunner` subclass under
 `models/<new_model>/`, build a runner plugin that exports this ABI, and emit

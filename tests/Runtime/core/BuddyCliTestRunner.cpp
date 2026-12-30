@@ -1,7 +1,8 @@
 //===- BuddyCliTestRunner.cpp - Runner plugins for buddy-cli tests --------===//
 //
-// Prints what it gets from buddy-cli. Built once for each version of the plugin
-// interface (RUNNER_VERSION); used by tests/Python/test_buddy_cli_output.py.
+// Prints what it gets from buddy-cli. Built once as an ordinary runner and once
+// as a file output runner (FILE_OUTPUT); used by
+// tests/Python/test_buddy_cli_output.py.
 //
 //===----------------------------------------------------------------------===//
 
@@ -15,10 +16,10 @@ namespace {
 class TestRunner : public buddy::runtime::InferenceRunner {
 public:
   void run(const buddy::runtime::RunConfig &cfg) override {
-#if RUNNER_VERSION == 1
-    std::cout << "v1 prompt=" << cfg.prompt << "\n";
+#ifndef FILE_OUTPUT
+    std::cout << "text prompt=" << cfg.prompt << "\n";
 #else
-    std::cout << "v2 prompt=" << cfg.prompt << " output=" << cfg.outputPath
+    std::cout << "file prompt=" << cfg.prompt << " output=" << cfg.outputPath
               << "\n";
     // A relative path is relative to the working directory of the caller.
     const std::filesystem::path path = cfg.outputPath;
@@ -31,12 +32,12 @@ public:
 };
 } // namespace
 
-#if RUNNER_VERSION == 1
+#ifndef FILE_OUTPUT
 #define CREATE buddy_create_inference_runner_v1
 #define DESTROY buddy_destroy_inference_runner_v1
 #else
-#define CREATE buddy_create_inference_runner_v2
-#define DESTROY buddy_destroy_inference_runner_v2
+#define CREATE buddy_create_file_output_runner_v1
+#define DESTROY buddy_destroy_file_output_runner_v1
 #endif
 
 extern "C" buddy::runtime::InferenceRunner *CREATE() {
