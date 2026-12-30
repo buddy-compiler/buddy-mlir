@@ -23,6 +23,7 @@ set(BUDDY_TEST_DEPENDS
   buddy-audio-container-test
   buddy-text-container-test
   buddy-rax-dependencies-test
+  buddy-ltx-package-test
   buddy-cli-test-runner-text
   buddy-cli-test-runner-file
   buddy-sampler-test
