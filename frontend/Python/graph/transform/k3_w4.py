@@ -32,6 +32,8 @@
 #    one func.func per shape in one module (scf / vector / memref,
 #    scf.parallel for the threads); LLVM lowers the inner loop to vle8 / vsll /
 #    vsra / vwmacc.vx.
+#    Verification uses few-row kernels and _keep variants that omit unused
+#    state writes. Commit kernels apply the accepted rows to recurrent state.
 #
 # Weight layout. W[K, N] is int4 with one f16 scale per (32-row group,
 # column), rounded like llama.cpp Q4_0 (d = signed max / -8, q in [-8, 7]).
@@ -261,12 +263,12 @@ def kernel_spec(
     direct = False
     if ime:
         name += "_ime"
+        assert m % IME_ROWS == 0, m
         # "ime_direct": a chunk of several IME calls of a small K (<= 512:
         # little work per tile): all its rows quantized at once and its
         # (row block, tile) items in one parallel loop, the activations read
         # where they are (a few KiB per row block), not copied into the TCM
         # per row block
-        assert m % IME_ROWS == 0, m
         direct = m > IME_ROWS and k // G <= 16
         if direct:
             name += "_d"
@@ -347,7 +349,7 @@ class _Rewriter:
 
     def kernel_spec(self, kind, m, k, ns, bias, ime=False):
         if self.few and kind not in ("plain", "multi"):
-            raise ValueError(f"k3_w4: {kind} has no few-row kernel")
+            raise RuntimeError(f"k3_w4: {kind} has no few-row kernel")
         few = self.few and (not self.mtp or m == self.m)
         return kernel_spec(kind, m, k, ns, bias, self.threads, ime, few)
 
@@ -860,8 +862,8 @@ class _Rewriter:
         for node in list(self.g.body):
             if not isinstance(node, MatmulOp):
                 continue
-            weight_name = str(node.args[1])
-            packed = shared.get(weight_name)
+            w = str(node.args[1])
+            packed = shared.get(w)
             if packed is None and not self.is_linear(node):
                 continue
             if node.name in self.keep_f32:
@@ -871,17 +873,15 @@ class _Rewriter:
             self.unlink(node)
             node._parents = []
             if packed is None:
-                weight = self.weight(weight_name)
-                kdim, n = weight.shape
-                w, ime = self.set_weights(
-                    weight_name, self.pack_q4(weight), rows
-                )
+                W = self.weight(w)
+                kdim, n = W.shape
+                packed_w, ime = self.set_weights(w, self.pack_q4(W), rows)
                 if self.mtp:
-                    shared[weight_name] = (rows, kdim, n, w, ime)
+                    shared[w] = (rows, kdim, n, packed_w, ime)
             else:
-                packed_rows, kdim, n, w, ime = packed
+                packed_rows, kdim, n, packed_w, ime = packed
                 if rows != packed_rows:
-                    raise ValueError(
+                    raise RuntimeError(
                         "k3_w4: shared MTP projection has different row counts"
                     )
             spec = self.kernel_spec("plain", rows, kdim, [n], False, ime)
@@ -892,7 +892,7 @@ class _Rewriter:
                 spec["prefill_logits"] = True
             call = CallExternalOp(
                 call_func_name=spec["name"],
-                args=[lhs, w],
+                args=[lhs, packed_w],
                 args_index=[0, 0],
                 tensor_meta={
                     "shape": [rows, n],
@@ -903,7 +903,7 @@ class _Rewriter:
             )
             self.kernels[spec["name"]] = spec
             self.replace(node, call)
-            self.link(call, [lhs, w])
+            self.link(call, [lhs, packed_w])
 
     def _rope_input(self, name):
         """x of rope(x) = x * cos + rotate_half(x) * sin (HF Qwen2)."""
@@ -1092,7 +1092,7 @@ class _Rewriter:
                 raise RuntimeError(
                     "k3_w4: cache_attention: needs q [T, Hq * D], k / v "
                     "[T, Hkv * D], caches [1, Hkv, L, D], pos [T], Hq a "
-                    f"multiple of Hkv, D a multiple of {ATTN_DIMS}, T 1–4 or "
+                    f"multiple of Hkv, D a multiple of {ATTN_DIMS}, T 1 to 4 or "
                     f"a multiple of {ATTN_ROWS}; got q {[m, hd_all]}, k "
                     f"{self._shape(k)}, v {self._shape(v)}, caches {cshape} "
                     f"/ {self._shape(vc)}, pos {self._shape(pos)}"
@@ -1147,19 +1147,20 @@ class _Rewriter:
                     gi._arguments = [gi.args[0], gi.args[1] + 1]
 
     def rewrite_cache_update(self):
+        """Write MTP keys and values to the cache at the supplied positions."""
         for node in list(self.g.body):
             if not isinstance(node, CacheUpdateOp):
                 continue
             args = [str(arg) for arg in node.args]
             key, value, kc, vc, pos = map(self._shape, args)
             if len(kc) != 4 or kc[0] != 1 or kc != vc:
-                raise ValueError(
+                raise RuntimeError(
                     "k3_w4: cache_update needs matching [1, Hkv, L, D] caches"
                 )
             _, heads, context, dim = kc
             rows = pos[0]
             if pos != [rows] or key != [rows, heads * dim] or value != key:
-                raise ValueError(
+                raise RuntimeError(
                     "k3_w4: cache_update has incompatible row and position shapes"
                 )
             spec = {
@@ -1319,7 +1320,7 @@ class _Rewriter:
                 self._call_for(node, spec, args, written=[1])
 
     def _keep_state(self, node):
-        """A state result that is neither read nor returned need not be written."""
+        """Delete unused state outputs so the kernel can omit their writes."""
         items = [self.g.node_table[name] for name in node._children]
         if any(not isinstance(item, GetItemOp) for item in items):
             return False
@@ -1747,6 +1748,8 @@ def k3_w4_rewrite(
     MoE routers stored as bf16 (exact for a bf16 checkpoint), read as f32.
     `moe_ime`: with `use_ime`, the MoE blocks on the matrix engine too
     (_moe_ime), in both graphs: the first rewritten decides.
+    `few`: use the few-row kernels for verification.
+    `mtp`: share packed weights between repeated projections within a graph.
 
     `rewriter`: the _Rewriter subclass of another kernel collection.
 
@@ -2321,7 +2324,6 @@ def _matmul_fn(ty, spec):
     assert k % G == 0 and all(n % NB == 0 for n in ns), spec
     groups, threads = k // G, spec["threads"]
     norm = spec.get("norm_eps") is not None
-    prefill_ime = spec.get("ime")
     names = (
         ["x", "w"]
         + (["bias"] if spec["bias"] else [])
@@ -2457,7 +2459,7 @@ def _matmul_fn(ty, spec):
                             _mulf(xv, rinv), _read(vg, a["nw"], [kk], f0)
                         )
                     xi, scale = _q8_group(fn, ty, xv)
-                    if prefill_ime:
+                    if spec.get("ime"):
                         if spec.get("ime_direct"):
                             # row r of the chunk: block r / IME_ROWS
                             g = _addi(
@@ -2535,7 +2537,7 @@ def _matmul_fn(ty, spec):
         rows = spec["m"]
         if spec.get("ime_direct"):
             run_direct(a, ys, rows)
-        elif prefill_ime and rows > IME_ROWS:
+        elif spec.get("ime") and rows > IME_ROWS:
             # IME tiles of IME_ROWS rows: the chunk in blocks of IME_ROWS
             # rows, each quantized and run as one IME call
             bl = scf.ForOp(fn.idx(0), fn.idx(rows // IME_ROWS), fn.idx(1))
@@ -2640,7 +2642,7 @@ def moe_spec(
     inter,
     experts,
     topk,
-    threads=DECODE_BW_THREADS,
+    threads,
     shared=False,
     ime=False,
     few=False,
@@ -2651,7 +2653,7 @@ def moe_spec(
     expert of the same intermediate size: expert number `experts` of the
     packed weights, in one more slot of every row (_moe_slots). With `ime`,
     on the matrix engine (_moe_ime, pack_moe_ime weights). The opt-in `few`
-    path uses one activation block shared by all experts for 2--8 rows."""
+    path uses one activation block shared by all experts for 2 to 8 rows."""
     if few:
         assert 2 <= m <= 8, m
     spec = {
@@ -4032,7 +4034,11 @@ def _moe_ime_few(
     down_step,
     sums,
 ):
-    """Run the union of the active experts over one shared block of x."""
+    """Collect the active experts and share one block of input across them.
+
+    Record each expert's slot in every row, then merge its results in the
+    original slot order for that row.
+    """
     m, k, inter, kk = spec["m"], spec["k"], spec["inter"], _moe_slots(spec)
     idx, wts, xq, xs, _, _, _ = bufs
     experts = _moe_packed_experts(spec)
@@ -5889,6 +5895,7 @@ def _gdr_fn(ty, spec):
 
 
 def _gdr_commit_fn(ty, spec):
+    """Apply accepted verification rows to the gated delta recurrent state."""
     _gdr_recurrence(ty, spec, commit=True)
 
 
