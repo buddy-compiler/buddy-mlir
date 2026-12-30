@@ -16,12 +16,13 @@
 
 #include "buddy/runtime/models/LtxVideoRunner.h"
 
-// v2: the runner reads RunConfig::outputPath.
-extern "C" buddy::runtime::InferenceRunner *buddy_create_inference_runner_v2() {
+// The runner of a package with output = "file".
+extern "C" buddy::runtime::InferenceRunner *
+buddy_create_file_output_runner_v1() {
   return new buddy::runtime::LtxVideoRunner();
 }
 
 extern "C" void
-buddy_destroy_inference_runner_v2(buddy::runtime::InferenceRunner *runner) {
+buddy_destroy_file_output_runner_v1(buddy::runtime::InferenceRunner *runner) {
   delete runner;
 }
