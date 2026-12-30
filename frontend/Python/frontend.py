@@ -34,6 +34,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import buddy_mlir.ir as ir
 import numpy as np
 import torch
 import torch._dynamo as dynamo
@@ -179,6 +180,36 @@ def _host_riscv_extensions() -> frozenset[str]:
 def _host_has_riscv_v() -> bool:
     """Return whether the active execution host supports RISC-V Vector 1.0."""
     return "v" in _host_riscv_extensions()
+
+
+@functools.lru_cache(maxsize=1)
+def _probe_host_riscv_vscale() -> int | None:
+    with contextlib.suppress(Exception), ir.Context():
+        module = ir.Module.parse(
+            "module {\n"
+            "  llvm.func @_mlir_ciface_buddy_vscale(%out: !llvm.ptr) {\n"
+            '    %v = "llvm.intr.vscale"() : () -> i64\n'
+            "    llvm.store %v, %out : i64, !llvm.ptr\n"
+            "    llvm.return\n"
+            "  }\n"
+            "}\n"
+        )
+        ee = ExecutionEngine(module, opt_level=0, enable_pic=True)
+        probe = ee.lookup("buddy_vscale")
+        out = ctypes.c_int64(0)
+        out_ptr = ctypes.c_void_p(ctypes.addressof(out))
+        packed = (ctypes.c_void_p * 1)(ctypes.addressof(out_ptr))
+        probe(packed)
+        if out.value > 0:
+            return int(out.value)
+    return None
+
+
+def _host_riscv_vscale() -> int | None:
+    """Return live host RISC-V vscale (VLEN // 64) when RVV 1.0 is available."""
+    if not _host_has_riscv_v():
+        return None
+    return _probe_host_riscv_vscale()
 
 
 def _is_unsupported_get_attr(gm_node) -> bool:
@@ -1511,6 +1542,26 @@ class DynamoCompiler:
             matmul_vector_size = self._matmul_vector_size
         if matmul_vector_type is None:
             matmul_vector_type = self._matmul_vector_type
+        rvv_exts = _host_riscv_extensions()
+        has_rvv = "v" in rvv_exts
+        matmul_rvv_extensions = (
+            rvv_exts
+            if (
+                has_rvv
+                and matmul_vector_size is None
+                and matmul_vector_type is None
+            )
+            else None
+        )
+        matmul_vscale = (
+            _host_riscv_vscale()
+            if has_rvv
+            and (
+                matmul_vector_type == "scalable"
+                or matmul_rvv_extensions is not None
+            )
+            else None
+        )
 
         def get_lib_extension():
             if platform.system() == "Linux":
@@ -1574,6 +1625,8 @@ class DynamoCompiler:
         graph.compile(
             matmul_vector_size=matmul_vector_size,
             matmul_vector_type=matmul_vector_type,
+            matmul_vscale=matmul_vscale,
+            matmul_rvv_extensions=matmul_rvv_extensions,
         )
 
         # Collect dependency libraries.
