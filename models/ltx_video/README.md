@@ -107,9 +107,8 @@ before it computes anything. The check reads 1024 pages of each weight file;
 `sha256sum -c SHA256SUMS` in the package finds damaged files.
 
 Relative L2 error against the official pipeline in f32, K3 build, on the same
-inputs, as `tests/reference_run.py compare` prints it (limits: 1e-4 for the
-embedding, 1e-3 for the first frame, 2e-2 for the final latents, 5e-2 for the
-frames):
+inputs. `tests/reference_run.py compare` prints it for every tensor of every
+step, each with a limit:
 
 | | text | text and image |
 | --- | --- | --- |
@@ -119,9 +118,11 @@ frames):
 | Decoded frames | 4.3e-4 | 2.3e-3 |
 
 For the column "text and image" the official pipeline got the picture as the
-packaged `ffmpeg` compressed it. Another build of x264 compresses it a little
-differently (by 1.3 of 255 on average), and the model is sensitive to that:
-such a video shows the same scene and motion, but not the same pixels.
+packaged `ffmpeg` compressed it: this measures the compiled model. From the
+same JPEG file, each side with its own preparation, the compressed pictures
+differ by 1.3 of 255 on average, as the builds of x264 differ. The model is
+sensitive to that: the final latents differ by 0.39 and the frames by 0.15.
+Such a video shows the same scene and motion, but not the same pixels.
 
 The matrix kernels use the TCM of the A100 cores when they get it. Without it
 (another process holds it, or fewer than 8 threads) the results are the same
@@ -158,7 +159,11 @@ and a DiT block takes 3 to 4 times as long.
    The RVV build takes its spec instead, without the two `BUDDY_RISCV`
    options. A default build of Buddy-MLIR does not build this model nor download
    anything.
-4. The package: `package/make_package.sh` (usage in the script).
+4. The package: `package/make_package.sh` (usage in the script). It refuses
+   files that contain paths of your home directory. The libraries of the
+   cross-compiled LLVM have them in their assertion messages, unless LLVM is
+   configured with `-ffile-prefix-map=<buddy-mlir directory>=/build` in
+   `CMAKE_C_FLAGS` and `CMAKE_CXX_FLAGS`.
 
 `specs/bf16_256x256_debug.json` (17 frames) is a small size for development.
 

@@ -19,17 +19,18 @@
 # reference_inputs.py, in f32, with every random number from one PyTorch CPU
 # generator, and writes the tensors LtxVideoRunner writes with
 # BUDDY_LTX_DUMP_DIR: text_embedding, first_frame (with a picture), noise,
-# velocity_<s>, latents_<s>, vae_input, pixels (.f32), and the video.
+# velocity_<s>, latents_<s>, vae_input, pixels (.f32), the number of steps
+# (reference.json) and the video.
 #
 # compare: reference_run.py compare REF_DIR RUN_DIR prints relative L2 and
-# maximum absolute error of each tensor; a missing one is an error.
-# Tolerances (relative L2), fixed beforehand: noise 1e-5, first velocity 1e-3,
-# last velocity and final latents 2e-2, pixels 5e-2. The official model runs
-# its f32 matrix products and its rotary angles in another order; the later
-# steps accumulate the differences of the earlier ones. The limits of the
-# encoders were set later, 5 to 10 times what the K3 build measured:
-# text_embedding 1e-4, first_frame 1e-3 (for the picture the runner encoded:
-# reference_inputs.py --picture).
+# maximum absolute error of each tensor. Every tensor has a limit (limits()); a
+# missing one, another number of steps, NaN or infinity are errors. The
+# official model runs its f32 matrix products and its rotary angles in another
+# order, and each step accumulates the differences of the earlier ones: hence
+# one limit for the first step and one for the later ones. Those of noise,
+# velocity_0, the last step and pixels were fixed beforehand; those of the
+# encoders are 5 to 10 times what the K3 build measured (first_frame: for the
+# picture the runner encoded, reference_inputs.py --picture).
 #
 # ===----------------------------------------------------------------------===//
 
@@ -41,50 +42,64 @@ import time
 
 import numpy
 
-LIMITS = {
-    "text_embedding": 1e-4,
-    "first_frame": 1e-3,
-    "noise": 1e-5,
-    "velocity_0": 1e-3,
-    "velocity_7": 2e-2,
-    "latents_7": 2e-2,
-    "pixels": 5e-2,
-}
+REFERENCE = "reference.json"
+
+
+def limits(steps, pictured):
+    """{tensor: the largest relative L2 error}, in the order of the run"""
+    first, later = 1e-3, 2e-2
+    table = {"text_embedding": 1e-4}
+    if pictured:
+        table["first_frame"] = 1e-3
+    table["noise"] = 1e-5
+    for s in range(steps):
+        table[f"velocity_{s}"] = table[f"latents_{s}"] = later if s else first
+    table["vae_input"] = later
+    table["pixels"] = 5e-2
+    return table
+
+
+def relative_l2(d, a):
+    size, error = numpy.linalg.norm(a), numpy.linalg.norm(d)
+    if size == 0:
+        return 0.0 if error == 0 else float("inf")
+    return float(error / size)
 
 
 def compare(ref_dir, run_dir):
-    names = ["text_embedding"]
-    if any(
+    with open(os.path.join(ref_dir, REFERENCE)) as f:
+        steps = json.load(f)["steps"]
+    if steps < 1:
+        raise RuntimeError(f"{ref_dir}: {steps} steps")
+    for d in (ref_dir, run_dir):
+        found = {n for n in os.listdir(d) if n.startswith("velocity_")}
+        if found != {f"velocity_{s}.f32" for s in range(steps)}:
+            raise RuntimeError(f"{d}: not {steps} steps: {sorted(found)}")
+    pictured = any(
         os.path.exists(os.path.join(d, "first_frame.f32"))
         for d in (ref_dir, run_dir)
-    ):
-        names.append("first_frame")
-    names.append("noise")
-    names += [f"{k}_{s}" for s in range(8) for k in ("velocity", "latents")]
+    )
     ok = True
-    for name in names + ["vae_input", "pixels"]:
+    for name, limit in limits(steps, pictured).items():
         a, b = (
-            numpy.fromfile(os.path.join(d, name + ".f32"), "<f4")
+            numpy.fromfile(os.path.join(d, name + ".f32"), "<f4").astype(float)
             for d in (ref_dir, run_dir)
         )
-        if a.shape != b.shape:
+        if a.shape != b.shape or not a.size:
             raise RuntimeError(f"{name}: {a.shape} against {b.shape}")
+        # Before anything else: clip() makes a number of infinity.
+        if not (numpy.isfinite(a).all() and numpy.isfinite(b).all()):
+            print(f"{name:14s} NaN or infinity  FAILED")
+            ok = False
+            continue
         if name == "pixels":  # the official pipeline returns them clamped
             b = b.clip(-1, 1)
-        d = b.astype(float) - a
-        rel = float(numpy.linalg.norm(d) / numpy.linalg.norm(a.astype(float)))
-        finite = bool(numpy.isfinite(b).all())
-        limit = LIMITS.get(name)
-        good = finite and (limit is None or rel <= limit)
+        rel = relative_l2(b - a, a)
+        good = rel <= limit
         ok &= good
         print(
-            f"{name:14s} rel_l2 {rel:.3e}  max_abs {abs(d).max():.3e}  "
-            f"finite {finite}"
-            + (
-                f"  limit {limit:.0e} {'ok' if good else 'FAILED'}"
-                if limit
-                else ""
-            )
+            f"{name:14s} rel_l2 {rel:.3e}  max_abs {abs(b - a).max():.3e}  "
+            f"limit {limit:.0e} {'ok' if good else 'FAILED'}"
         )
     return 0 if ok else 1
 
@@ -231,6 +246,8 @@ def run(args):
             enhance_prompt=False,
         ).images
     print(f"{time.time() - t0:.1f} s, {count[0]} steps, {tuple(video.shape)}")
+    with open(os.path.join(args.dir, REFERENCE), "w") as out:
+        json.dump({"steps": count[0], "seed": args.seed}, out)
     pixels = video[0].permute(1, 2, 3, 0).float().cpu()  # [0, 1], clamped
     save("pixels", pixels * 2 - 1)
     frames = (pixels.numpy() * 255 + 0.5).astype(numpy.uint8)

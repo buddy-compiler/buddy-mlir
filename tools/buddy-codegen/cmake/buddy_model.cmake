@@ -112,7 +112,12 @@ function(_buddy_rvv_cross_plugins)
     "-I${RISCV_LLVM_BUILD_DIR}/include"
     "-I${_fb_dir}"
     "-I$<JOIN:$<FILTER:$<TARGET_PROPERTY:${LIB_TARGET},INCLUDE_DIRECTORIES>,EXCLUDE,^/usr(/local)?/include/?$>,$<SEMICOLON>-I>")
-  set(_cxxflags -std=c++17 -O2 -DNDEBUG -fPIC "-march=${_march}")
+  # The plugins go into packages: no paths of the build machine in the
+  # assertion messages of the headers.
+  set(_cxxflags -std=c++17 -O2 -DNDEBUG -fPIC "-march=${_march}"
+    "-ffile-prefix-map=${BUDDY_SOURCE_DIR}=/build/buddy-mlir"
+    "-ffile-prefix-map=${LLVM_BUILD_MAIN_SRC_DIR}=/build/llvm"
+    "-ffile-prefix-map=${RISCV_GNU_TOOLCHAIN}=/build/toolchain")
 
   set(_srcs)
   foreach(_src ${MDL_RUNTIME_SOURCES})

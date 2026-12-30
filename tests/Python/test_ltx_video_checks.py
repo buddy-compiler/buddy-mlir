@@ -56,27 +56,54 @@ with tempfile.TemporaryDirectory() as d:
     print("stage: made again", failed, left)
 
 with tempfile.TemporaryDirectory() as d:
+    steps = 3
     names = ["text_embedding", "noise", "vae_input", "pixels"]
-    names += [f"{k}_{s}" for s in range(8) for k in ("velocity", "latents")]
-    dirs = [f"{d}/ref", f"{d}/run"]
+    names += [f"{k}_{s}" for s in range(steps) for k in ("velocity", "latents")]
+    dirs = ref, run = f"{d}/ref", f"{d}/run"
     compare = ["compare", *dirs]
     for x in dirs:
         write(x, [f"{n}.f32" for n in names])
+    # CHECK: compare: steps unknown True
+    print("compare: steps unknown", fails("reference_run.py", *compare))
+    with open(f"{ref}/reference.json", "w") as f:
+        f.write(f'{{"steps": {steps}}}')
     # CHECK: compare: text only False
     print("compare: text only", fails("reference_run.py", *compare))
-    # CHECK: compare: wrong embedding True
-    write(dirs[1], ["text_embedding.f32"], 1.01)
-    print("compare: wrong embedding", fails("reference_run.py", *compare))
-    write(dirs[1], ["text_embedding.f32"])
     # CHECK: compare: one picture True
-    write(dirs[0], ["first_frame.f32"])
+    write(ref, ["first_frame.f32"])
     print("compare: one picture", fails("reference_run.py", *compare))
     # CHECK: compare: picture False
-    write(dirs[1], ["first_frame.f32"])
+    write(run, ["first_frame.f32"])
     print("compare: picture", fails("reference_run.py", *compare))
-    # CHECK: compare: wrong picture True
-    write(dirs[1], ["first_frame.f32"], 1.01)
-    print("compare: wrong picture", fails("reference_run.py", *compare))
+
+    # Each tensor alone: one that is off, and values that are no numbers.
+    # 1.0 is also what clip() makes of infinity.
+    passed = []
+    for name in [*names, "first_frame"]:
+        for value in (1.06, numpy.nan, numpy.inf, -numpy.inf):
+            # The limit of pixels holds for values within [-1, 1].
+            wrong = 0.9 if (name, value) == ("pixels", 1.06) else value
+            write(run, [f"{name}.f32"], wrong)
+            if not fails("reference_run.py", *compare):
+                passed.append((name, value))
+        write(run, [f"{name}.f32"])
+    # CHECK: compare: wrong but passed []
+    print("compare: wrong but passed", passed)
+    write(run, ["pixels.f32"], -1.0)
+    write(ref, ["pixels.f32"], -numpy.inf)
+    # CHECK: compare: infinite reference True
+    print("compare: infinite reference", fails("reference_run.py", *compare))
+    # CHECK: compare: zeros False
+    for x in dirs:
+        write(x, ["pixels.f32"], 0.0)
+    print("compare: zeros", fails("reference_run.py", *compare))
+    # CHECK: compare: zero reference True
+    write(run, ["pixels.f32"], 1e-3)
+    print("compare: zero reference", fails("reference_run.py", *compare))
+    write(run, ["pixels.f32"], 0.0)
+    # CHECK: compare: a step more True
+    write(run, [f"velocity_{steps}.f32", f"latents_{steps}.f32"])
+    print("compare: a step more", fails("reference_run.py", *compare))
 
 sys.path.insert(0, os.path.join(ROOT, "models/ltx_video/codegen"))
 import ltx_model  # noqa: E402

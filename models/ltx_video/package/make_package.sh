@@ -26,25 +26,13 @@ install -m 755 "$M/ffmpeg" "$M"/*.so "$M"/libmlir_*.so.* "$D/"
 "$PATCHELF" --set-rpath '$ORIGIN/../lib' "$OUT/bin/buddy-cli"
 for f in "$D"/*.so*; do "$PATCHELF" --set-rpath '$ORIGIN:$ORIGIN/../../lib' "$f"; done
 "$PATCHELF" --set-rpath '$ORIGIN' "$OUT/lib/libstdc++.so.6"
-# Source paths in assertion messages: overwrite the home directory of the
-# build machine, keeping the length of the strings.
-python3 - "$HOME" "$OUT"/bin/* "$OUT"/lib/* "$D"/*.so* "$D/ffmpeg" <<'PY'
-import sys
-
-home = sys.argv[1].encode()
-for path in sys.argv[2:]:
-    with open(path, "r+b") as f:
-        data = f.read()
-        f.seek(0)
-        f.write(data.replace(home, b"/build".ljust(len(home), b"_")[: len(home)]))
-PY
-
 cp -r "$ASSETS"/. "$OUT/"
 sed 's#(\.\./\.\./docs/#(https://github.com/buddy-compiler/buddy-mlir/blob/main/docs/#' \
   "$HERE/../README.md" > "$OUT/README.md"
 ( cd "$OUT" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -P 8 -n 1 sha256sum | sort -k2 > SHA256SUMS )
 if grep -rl --exclude={arg0,text_encoder}.data -e "$HOME" "$OUT" 2>/dev/null | grep .; then
-  echo "error: a developer path is in the files above" >&2; exit 1
+  echo "error: the files above contain paths of $HOME: build them with" \
+    "-ffile-prefix-map (models/ltx_video/README.md)" >&2; exit 1
 fi
 for f in "$OUT/bin/buddy-cli" "$D"/*.so* "$D/ffmpeg"; do
   if readelf -d "$f" 2>/dev/null | grep -E "RPATH|RUNPATH" | grep -v ORIGIN; then
