@@ -454,7 +454,6 @@ _VERIFY_API = """
   const float *verifyHidden(int row) const;
   /// Update the recurrent states and advance by the accepted prefix.
   void commit(int rows) override;
-  const float *stateData(int i) const;
 """
 
 _VERIFY_IMPL = r"""
@@ -568,12 +567,6 @@ void ModelSession::commit(int rows) {
   timer.lap(impl_->timing.commitNs);
 }
 
-const float *ModelSession::stateData(int i) const {
-  if (i < 0 || i >= kNumStates)
-    throw std::out_of_range("[Qwen4] invalid state index");
-  return impl_->states[i].aligned + impl_->states[i].offset;
-}
-
 """
 
 
@@ -621,7 +614,6 @@ def _verify_impl(abi):
 _MTP_API = """
   /// Load float32 draft parameters followed by packed int4 weights.
   void loadDraftWeights(const std::vector<std::string> &paths);
-  const float *draftCacheData(bool values) const;
   const float *draftTargetHidden() const;
 """
 
@@ -715,13 +707,6 @@ void ModelSession::loadDraftWeights(const std::vector<std::string> &paths) {
   setShape(mtp->i8Desc, mtp->i8.data, {kMtpI8Elements});
   mtp->allocate();
   impl_->mtp = std::move(mtp);
-}
-
-const float *ModelSession::draftCacheData(bool values) const {
-  if (!impl_->mtp)
-    throw std::logic_error(
-        "[Qwen4] load MTP weights before inspecting its cache");
-  return values ? impl_->mtp->v.data : impl_->mtp->k.data;
 }
 
 const float *ModelSession::draftTargetHidden() const {
@@ -889,22 +874,6 @@ def gen(config: dict, abi: dict, ngram: dict) -> tuple[str, str]:
     verify_rows = int(config["verify_rows"]) if verify else None
     if any(len(s["shape"]) != 4 for s in states):
         raise ValueError("qwen4: every state must be rank 4")
-    state_metadata = ""
-    if verify:
-        state_shapes = ",\n".join(
-            "      {" + ", ".join(map(str, s["shape"])) + "}" for s in states
-        )
-        kv_states = ", ".join(
-            "true" if s["name"].startswith(("k", "v")) else "false"
-            for s in states
-        )
-        state_metadata = (
-            "  // Layout of the buffers returned by stateData().\n"
-            f"  static constexpr intptr_t stateShapes[{len(states)}][4] = {{\n"
-            f"{state_shapes}}};\n"
-            f"  static constexpr bool stateIsKV[{len(states)}] = {{\n"
-            f"      {kv_states}}};\n"
-        )
     header = _PROLOGUE.format(name="ModelSession.h") + _fill(
         _HEADER.format(
             max_token_len=shape["max_token_len"],
@@ -919,7 +888,7 @@ def gen(config: dict, abi: dict, ngram: dict) -> tuple[str, str]:
         VERIFY_DEFINE=f"#define BUDDY_QWEN4_MOE_VERIFY_ROWS {verify_rows}\n"
         if verify
         else "",
-        VERIFY_API=_VERIFY_API + state_metadata if verify else "",
+        VERIFY_API=_VERIFY_API if verify else "",
         MTP_DEFINE="#define BUDDY_QWEN4_MOE_MTP 1\n" if mtp else "",
         MTP_API=_MTP_API if mtp else "",
         MTP_FRIEND="  friend class MtpDrafter;\n" if mtp else "",

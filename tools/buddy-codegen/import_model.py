@@ -367,15 +367,10 @@ def compile_qwen4_graphs(model, config: dict):
         f"{len(params)} parameters",
         file=sys.stderr,
     )
-    graph_verify = (
-        graphs["forward_verify"][0] if verify_rows is not None else None
-    )
-    return (
-        graphs["forward_prefill"],
-        graphs["forward_decode"],
-        params,
-        graph_verify,
-    )
+    result = (graphs["forward_prefill"], graphs["forward_decode"], params)
+    if verify_rows is not None:
+        result += (graphs["forward_verify"][0],)
+    return result
 
 
 @contextlib.contextmanager
@@ -1273,19 +1268,15 @@ def apply_fusion(
         graph_verify.group_map_device["subgraph0_verify"] = DeviceType.CPU
 
 
-def create_drivers(graph_prefill, graph_decode, graph_verify=None):
+def _create_driver(graph):
+    driver = GraphDriver(graph)
+    driver.subgraphs[0].lower_to_top_level_ir()
+    return driver
+
+
+def create_drivers(graph_prefill, graph_decode):
     """Create GraphDrivers and lower to top-level IR."""
-    driver_prefill = GraphDriver(graph_prefill)
-    driver_prefill.subgraphs[0].lower_to_top_level_ir()
-
-    driver_decode = GraphDriver(graph_decode)
-    driver_decode.subgraphs[0].lower_to_top_level_ir()
-
-    driver_verify = None
-    if graph_verify is not None:
-        driver_verify = GraphDriver(graph_verify)
-        driver_verify.subgraphs[0].lower_to_top_level_ir()
-    return driver_prefill, driver_decode, driver_verify
+    return _create_driver(graph_prefill), _create_driver(graph_decode)
 
 
 def layer_split_strategy(config: dict, kind: str):
@@ -1630,7 +1621,6 @@ def apply_k3_w4(
     output_dir: str,
     *,
     graph_verify=None,
-    emulate_ime=False,
     mtp_kernels=None,
 ):
     """w4g32: every Linear layer and the attention of both graphs become calls
@@ -1722,11 +1712,11 @@ def apply_k3_w4(
                 )
             specs[name] = spec
     for part, name in (("main", "k3_kernels"), ("ime", "k3_kernels_ime")):
-        if part == "ime" and (not (use_ime or mtp_kernels) or emulate_ime):
+        if part == "ime" and not (use_ime or mtp_kernels):
             continue
         path = os.path.join(output_dir, f"{name}-w4g32.mlir")
         with open(path, "w") as f:
-            f.write(gen_kernels(specs.values(), part, emulate_ime=emulate_ime))
+            f.write(gen_kernels(specs.values(), part))
         print(f"[import] Written: {os.path.basename(path)}", file=sys.stderr)
 
 
@@ -2414,7 +2404,6 @@ def import_model(
     direct_plain_weight_export: bool = True,
     reuse_existing_weights: bool = False,
     skip_weights: bool = False,
-    emulate_ime: bool = False,
 ):
     """Full import pipeline: load → compile → transform → export."""
     if export_layer_partitioned and export_template_partitioned:
@@ -2491,9 +2480,11 @@ def import_model(
         release_qwen4_ngram(model)
     with timed_import_step("compile_graphs"):
         if qwen4:
-            graphs_prefill, graphs_decode, original_params, graph_verify = (
+            graphs_prefill, graphs_decode, original_params, *verify = (
                 compile_qwen4_graphs(model, config)
             )
+            if verify:
+                graph_verify = verify[0]
         elif chunked_prefill:
             graphs_prefill, graphs_decode, original_params = (
                 compile_chunk_graphs(model, config)
@@ -2538,7 +2529,6 @@ def import_model(
                 config,
                 output_dir,
                 graph_verify=graph_verify,
-                emulate_ime=emulate_ime,
                 mtp_kernels=mtp_kernels,
             )
     elif is_quantized:
@@ -2610,8 +2600,13 @@ def import_model(
     # consume layer_partitioned/forward_*.mlir instead, so this is optional.
     if export_full_mlir:
         with timed_import_step("export_full_mlir"):
-            driver_prefill, driver_decode, driver_verify = create_drivers(
-                graphs_prefill[0], graphs_decode[0], graph_verify
+            driver_prefill, driver_decode = create_drivers(
+                graphs_prefill[0], graphs_decode[0]
+            )
+            driver_verify = (
+                _create_driver(graph_verify)
+                if graph_verify is not None
+                else None
             )
             export_mlir(
                 driver_prefill,

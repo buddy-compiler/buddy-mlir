@@ -25,7 +25,6 @@ set(BUDDY_TEST_DEPENDS
   buddy-rax-dependencies-test
   buddy-cli-test-runner-text
   buddy-cli-test-runner-file
-  buddy-cli-test-runner-draft
   buddy-sampler-test
   buddy-perplexity-test
   buddy-text-generation-test
@@ -34,7 +33,6 @@ set(BUDDY_TEST_DEPENDS
   buddy-serving-generation-test
   buddy-cli
   rax-pack
-  buddy-speculative-session-test
   mlir-runner
   )
 

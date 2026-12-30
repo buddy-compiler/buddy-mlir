@@ -60,9 +60,9 @@ with tempfile.TemporaryDirectory() as d:
     cli("unchanged", *plain, *prompt)
 
     bin_dir = os.path.dirname(os.path.realpath(shutil.which("buddy-cli")))
-    text_runner, file_runner, draft_runner = (
+    text_runner, file_runner = (
         ("--runner-so", f"{bin_dir}/buddy-cli-test-runner-{kind}.so")
-        for kind in ("text", "file", "draft")
+        for kind in ("text", "file")
     )
     # The runner gets the path as given and runs in the caller's directory.
     os.mkdir(f"{d}/caller")
@@ -88,24 +88,3 @@ with tempfile.TemporaryDirectory() as d:
     cli("not a file runner", *video, *text_runner, *out, *prompt)
     # CHECK: not a text runner: rc=1 {{.*}}buddy_create_inference_runner_v1
     cli("not a text runner", *plain, *file_runner, *prompt)
-
-    drafts = ("--draft-tokens", "2")
-    # CHECK: v2 default: rc=0 draft prompt=x tokens=0
-    cli("v2 default", *plain, *draft_runner, *prompt)
-    # CHECK: v2 drafts: rc=0 draft prompt=x tokens=2
-    cli("v2 drafts", *plain, *draft_runner, *prompt, *drafts)
-    # CHECK: v1 rejects drafts: rc=1 {{.*}}--draft-tokens requires a v2 inference runner
-    cli("v1 rejects drafts", *plain, *text_runner, *prompt, *drafts)
-    # CHECK: file rejects drafts: rc=1 {{.*}}this model does not support --draft-tokens
-    cli("file rejects drafts", *video, *file_runner, *out, *prompt, *drafts)
-    # CHECK: builtin rejects drafts: rc=1 {{.*}}--draft-tokens requires a v2 inference runner
-    cli("builtin rejects drafts", "--model-so", "m.so", *prompt, *drafts)
-    # CHECK: perplexity rejects drafts: rc=1 {{.*}}--draft-tokens cannot be combined with --perplexity
-    cli(
-        "perplexity rejects drafts",
-        *plain,
-        *draft_runner,
-        *drafts,
-        "--perplexity",
-        "ids.txt",
-    )
