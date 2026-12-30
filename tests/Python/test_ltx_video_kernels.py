@@ -37,13 +37,27 @@ kernels.get("linear", 7, 4, 128)
 kernels.get("conv3d", 2, 2, 2, 128, 48)
 kernels.get("attn_bias", 6, 100, 128, 2)
 kernels.get("attn_pair", 6, 100, 128, 2)
-kernels.get("near", 2, 3, 48, 512)
-kernels.get("gelu", 1, 128)
 rc, ir = lower(kernels)
 # Each has a C interface; gemm_block, which two of them call, has too.
 # CHECK: kernels: 0 True
 names = [f"@_mlir_ciface_{name}(" for name in kernels.parts]
-print("kernels:", rc, len(names) == 7 and all(n in ir for n in names))
+print("kernels:", rc, len(names) == 5 and all(n in ir for n in names))
+
+# Shapes the kernels do not take are errors.
+bad = [("attn", 6, 100, 129, 2), ("attn", 6, 100, 128, 0)]
+bad += [("conv3d", 2, 2, 2, 100, 48), ("linear", 7, 3, 128)]
+
+
+def rejected(*args):
+    try:
+        KernelSet("b").get(*args)
+    except ValueError:
+        return True
+    return False
+
+
+# CHECK: bad shapes: True
+print("bad shapes:", all(rejected(*b) for b in bad))
 
 # Two rows of bf16 weights share a word: 1.0 = 0x3F80, -2.0 = 0xC000.
 w = numpy.zeros((2, 128), numpy.float32)

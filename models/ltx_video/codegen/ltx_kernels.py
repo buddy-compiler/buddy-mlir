@@ -14,15 +14,27 @@
 #
 # ===----------------------------------------------------------------------===//
 #
-# The heavy operations of the LTX-Video graphs as MLIR functions:
+# Operations of the LTX-Video graphs as MLIR functions:
 #
 #   linear  x [M, K] f32, weights bf16, bias f32       -> [M, N] f32
 #   conv3d  x [F, H, W, C] f32, 3 x 3 x 3 filter bf16  -> [F, H, W, N] f32
 #   attn    q [M, D], k [S, D], v [S, D] (, bias [S])  -> [M, D] f32
-#   rope    x [M, D], cos, signed sin                  -> [M, D] f32
-#   norm    x / rms(x) over the last dimension, scaled and shifted per row
-#   add     x + h, h scaled per row
-#   act     SiLU or tanh-GELU, elementwise
+#
+# Everything else in the graphs (norms, activations, residuals, rotary
+# embedding, ...) is compiled from PyTorch by Linalg -> VIR and needs no
+# kernel. These three stay for what the compiler lacks. On the K3 (A100 cores,
+# 8 threads), the compiled op against the kernel for the matrix engine
+# (ltx_ime.py), and the memory that each one needs. The compiled products are
+# the tiled matmul of LinalgToVIR (target-vector-bits=1024), with its rows
+# distributed over the threads, which LinalgToVIR does not do by itself:
+#
+#   linear 1008 x 2048 -> 2048   418 ms / 84 ms
+#   linear 1008 x 2048 -> 8192  5775 ms / 324 ms
+#       no packing of the weights, no blocking of K, no bf16 weights: they
+#       take twice the memory as f32
+#   attn 1008 x 1008, 32 heads   311 ms, 296 MB / 174 ms, 36 MB
+#       the ops are lowered one by one: all scores are kept, not one tile
+#   conv3d                       the frontend cannot import Conv3d
 #
 # The code is VLEN-agnostic: scalable vectors, valid for a VLEN of 128 to
 # 1024 bits, so that one library runs on the X100 (256) and on the A100
@@ -89,7 +101,6 @@ class Body:
         self.lines, self.const_lines, self.consts = [], [], {}
         self.n = 0
         self.depth = 1
-        self.strides = {}  # address -> outer stride of its memref
 
     def emit(self, text):
         self.lines.append("  " * self.depth + text)
@@ -180,9 +191,8 @@ class Body:
         return self.mul(self.op("vector.vscale"), per_vscale)
 
     def address(self, mem, mtype):
-        """The address of a memref's first element. The kernels take
-        contiguous memrefs, but for the outer stride of the tables of
-        _class_row, which are slices."""
+        """The address of a memref's first element; the kernels take
+        contiguous memrefs."""
         rank = mtype.split("xf32")[0].count("x") + 1
         base = self.op(
             f"memref.extract_aligned_pointer_as_index {mem} : {mtype} -> index"
@@ -197,7 +207,6 @@ class Body:
         a = self.add(base, self.mul(f"{t}o", 4))
         a = self.op(f"arith.index_cast {a} : index to i64")
         p = self.op(f"llvm.inttoptr {a} : i64 to {PTR}")
-        self.strides[p] = f"{t}t#0"
         return p
 
     def scratch(self, elements):
@@ -497,7 +506,7 @@ def conv3d(name, gemm, fr, h, w, c, n) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Elementwise
+# Attention
 # ---------------------------------------------------------------------------
 
 
@@ -525,196 +534,12 @@ def _exp(f, x, ty=V8F):
     return f.op(f"arith.bitcast {q} : {ity} to {ty}")
 
 
-def activation(name, kind, shape) -> str:
-    """silu: x / (1 + exp(-x)); gelu: x (1 + tanh(z)) / 2 =
-    x / (1 + exp(-2 z)), z = sqrt(2 / pi) (x + 0.044715 x^3)."""
-    size = int(numpy.prod(shape))
-    if size % PANEL:
-        raise ValueError(f"activation of {shape}")
-    chunk = 128 * PANEL
-    units = -(-size // chunk)
-
-    def build(f, x, out):
-        u = f.parallel(units)
-        lo = f.mul(u, chunk)
-        i, _, _ = f.loop(lo, f.min(f.add(lo, chunk), size), f.lanes(8))
-        v = f.load(x, i, V8F)
-        if kind == "silu":
-            z = f.op(f"arith.negf {v} : {V8F}")
-        else:
-            s = -2 * (2 / numpy.pi) ** 0.5
-            sq = f.fbin("mulf", v, v, V8F)
-            z = f.fma(sq, f.const(0.044715 * s, V8F), f.const(s, V8F), V8F)
-            z = f.fbin("mulf", z, v, V8F)
-        d = f.fbin("addf", _exp(f, z), f.const(1.0, V8F), V8F)
-        f.store(f.fbin("divf", v, d, V8F), out, i, V8F)
-        f.end()
-        f.end_parallel()
-
-    return _kernel(name, [shape], shape, build)
-
-
-def _row_units(shape):
-    """(rows, d, rows per parallel unit, units): about 16 Ki elements."""
-    rows, d = int(numpy.prod(shape[:-1])), shape[-1]
-    if d % PANEL:
-        raise ValueError(f"rows of {shape}")
-    chunk = max(1, min(-(-rows // 32), 16384 // d))
-    return rows, d, chunk, -(-rows // chunk)
-
-
-def _class_row(f, table, i, cond, classes):
-    """The row of table [classes, d] for row i: 0 below cond, else 1."""
-    if classes == 1:
-        return table
-    below = f.cmp("ult", i, cond)
-    row = f.op(f"arith.select {below}, {f.x(0)}, {f.strides[table]} : index")
-    return f.ptr(table, row)
-
-
-def rms_norm(name, shape, eps, mul, add, classes, cond) -> str:
-    """out = x / sqrt(mean(x^2) + eps) over the last dimension. With `mul`
-    and `add`, x' (1 + scale) + shift of that; with `mul` alone, x' scale.
-    scale and shift are [classes, d]: row 0 for the first `cond` rows, row 1
-    for the others."""
-    rows, d, chunk, units = _row_units(shape)
-
-    def build(f, x, *rest):
-        out = rest[-1]
-        u = f.parallel(units)
-        lo = f.mul(u, chunk)
-        i, _, _ = f.loop(lo, f.min(f.add(lo, chunk), rows))
-        base = f.mul(i, d)
-        lanes = f.lanes(8)
-        j, a, res = f.loop(0, d, lanes, [f.const(0.0, V8F)], V8F)
-        v = f.load(x, f.add(base, j), V8F)
-        f.end([f.fma(v, v, a[0], V8F)], V8F)
-        tot = f.op(
-            f"vector.reduction <add>, {res[0]} "
-            f"fastmath<reassoc> : {V8F} into f32"
-        )
-        mean = f.fbin("mulf", tot, f.const(1.0 / d, "f32"), "f32")
-        mean = f.fbin("addf", mean, f.const(eps, "f32"), "f32")
-        root = f.op(f"math.sqrt {mean} : f32")
-        inv = f.fbin("divf", f.const(1.0, "f32"), root, "f32")
-        inv = f.splat(inv, V8F)
-        tables = [_class_row(f, t, i, cond, classes) for t in rest[: mul + add]]
-        j, _, _ = f.loop(0, d, lanes)
-        o = f.add(base, j)
-        v = f.fbin("mulf", f.load(x, o, V8F), inv, V8F)
-        if mul:
-            m = f.load(tables[0], j, V8F)
-            if add:
-                m = f.fbin("addf", m, f.const(1.0, V8F), V8F)
-                v = f.fma(v, m, f.load(tables[1], j, V8F), V8F)
-            else:
-                v = f.fbin("mulf", v, m, V8F)
-        f.store(v, out, o, V8F)
-        f.end()
-        f.end()
-        f.end_parallel()
-
-    shapes = [shape] + [[classes, d]] * (mul + add)
-    return _kernel(name, shapes, shape, build)
-
-
-def residual(name, shape, gated, classes, cond, op="addf") -> str:
-    """out = x + h (or another op), or x + h gate with gate [classes, d] as in
-    rms_norm."""
-    rows, d, chunk, units = _row_units(shape)
-
-    def build(f, x, h, *rest):
-        out = rest[-1]
-        u = f.parallel(units)
-        lo = f.mul(u, chunk)
-        i, _, _ = f.loop(lo, f.min(f.add(lo, chunk), rows))
-        base = f.mul(i, d)
-        if gated:
-            g = _class_row(f, rest[0], i, cond, classes)
-        j, _, _ = f.loop(0, d, f.lanes(8))
-        o = f.add(base, j)
-        v, r = f.load(h, o, V8F), f.load(x, o, V8F)
-        if gated:
-            v = f.fma(v, f.load(g, j, V8F), r, V8F)
-        else:
-            v = f.fbin(op, r, v, V8F)
-        f.store(v, out, o, V8F)
-        f.end()
-        f.end()
-        f.end_parallel()
-
-    shapes = [shape, shape] + ([[classes, d]] if gated else [])
-    return _kernel(name, shapes, shape, build)
-
-
-def neighbours(name, h, w, c, k) -> str:
-    """[h, w, c] -> [h w, k]: the 3 x 3 pixels around each pixel, row by row,
-    zero outside of the picture and beyond 9 c."""
-
-    def build(f, x, out):
-        y = f.parallel(h)
-        xi, _, _ = f.loop(0, w)
-        dst = f.ptr(out, f.mul(f.add(f.mul(y, w), xi), k))
-        i, _, _ = f.loop(0, k)
-        f.store(f.const(0.0, "f32"), dst, i, "f32")
-        f.end()
-        for dy in range(3):
-            yy = f.add(y, dy)  # the row, plus one
-            f.when(f.cmp("ugt", yy, 0))
-            f.when(f.cmp("ule", yy, h))
-            for dx in range(3):
-                xx = f.add(xi, dx)
-                f.when(f.cmp("ugt", xx, 0))
-                f.when(f.cmp("ule", xx, w))
-                row = f.mul(f.sub(yy, 1), w)
-                src = f.ptr(x, f.mul(f.add(row, f.sub(xx, 1)), c))
-                _copy(f, src, f.ptr(dst, (dy * 3 + dx) * c), c)
-                f.end()
-                f.end()
-            f.end()
-            f.end()
-        f.end()
-        f.end_parallel()
-
-    return _kernel(name, [[h, w, c]], [h * w, k], build)
-
-
-def rope(name, m, d) -> str:
-    """out = x cos + swap(x) ssin; swap exchanges the elements of each pair,
-    ssin = (-sin, +sin) of each pair."""
-    v64 = "vector<[4]xi64>"
-
-    def build(f, x, cos, ssin, out):
-        u = f.parallel(m)
-        base = f.mul(u, d)
-        j, _, _ = f.loop(0, d, f.lanes(8))
-        o = f.add(base, j)
-        v = f.load(x, o, V8F)
-        q = f.op(f"vector.bitcast {v} : {V8F} to {v64}")
-        hi = f.op(f"arith.shrui {q}, {f.const(32, v64)} : {v64}")
-        lo = f.op(f"arith.shli {q}, {f.const(32, v64)} : {v64}")
-        q = f.op(f"arith.ori {hi}, {lo} : {v64}")
-        sw = f.op(f"vector.bitcast {q} : {v64} to {V8F}")
-        r = f.fbin("mulf", v, f.load(cos, o, V8F), V8F)
-        r = f.fma(sw, f.load(ssin, o, V8F), r, V8F)
-        f.store(r, out, o, V8F)
-        f.end()
-        f.end_parallel()
-
-    return _kernel(name, [[m, d]] * 3, [m, d], build)
-
-
-# ---------------------------------------------------------------------------
-# Attention
-# ---------------------------------------------------------------------------
-
-
 def attention(name, m, s, d, heads, bias) -> str:
     """softmax(q k^T / sqrt(hd) + bias) v per head. bias: None, "column" (a
     tensor [s], added to every row of the scores) or "pair" ([heads, m, s])."""
-    hd = d // heads
-    if hd != 64:
-        raise ValueError(f"head dimension {hd}")
+    hd = 64
+    if d != heads * hd:
+        raise ValueError(f"{heads} heads of {d} elements")
     sp = pad(s, PANEL)
     r = ROWS
 
@@ -882,26 +707,6 @@ class KernelSet:
                 text = conv3d(name, self._gemm(), *args)
             elif kind in ATTENTION:
                 text = attention(name, *args, bias=ATTENTION[kind])
-            elif kind == "rope":
-                text = rope(name, *args)
-            elif kind == "norm":
-                text = rms_norm(name, list(args[:-1]), args[-1], 0, 0, 1, 0)
-            elif kind == "norm_scale":
-                text = rms_norm(name, list(args[:-1]), args[-1], 1, 0, 1, 0)
-            elif kind == "norm_ada":
-                *shape, classes, cond, eps = args
-                text = rms_norm(name, shape, eps, 1, 1, classes, cond)
-            elif kind == "add":
-                text = residual(name, list(args), False, 1, 0)
-            elif kind == "mul":
-                text = residual(name, list(args), False, 1, 0, "mulf")
-            elif kind == "near":
-                text = neighbours(name, *args)
-            elif kind == "add_gated":
-                *shape, classes, cond = args
-                text = residual(name, shape, True, classes, cond)
-            elif kind in ("silu", "gelu"):
-                text = activation(name, kind, list(args))
             else:
                 raise ValueError(kind)
             self.parts[name] = text
