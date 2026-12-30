@@ -17,3 +17,18 @@ target_compile_definitions(buddy-rax-dependencies-test PRIVATE
 add_dependencies(buddy-rax-dependencies-test
   buddy-rax-dependencies-test-plugin
 )
+
+# Next to buddy-cli, where tests/Python/test_buddy_cli_output.py finds them.
+foreach(kind text file)
+  set(runner buddy-cli-test-runner-${kind})
+  add_library(${runner} MODULE BuddyCliTestRunner.cpp)
+  target_include_directories(${runner} PRIVATE
+    ${BUDDY_SOURCE_DIR}/runtime/include
+  )
+  set_target_properties(${runner} PROPERTIES
+    PREFIX ""
+    SUFFIX ".so"
+    LIBRARY_OUTPUT_DIRECTORY ${BUDDY_BINARY_DIR}
+  )
+endforeach()
+target_compile_definitions(buddy-cli-test-runner-file PRIVATE FILE_OUTPUT)
