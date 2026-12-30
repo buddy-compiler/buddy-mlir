@@ -534,7 +534,7 @@ function(buddy_add_model)
   #   SpacemiT TCM they read their activations from.
   execute_process(
     COMMAND "${Python3_EXECUTABLE}" -c
-            "import json,sys; s=json.load(open(sys.argv[1])); on=lambda k: 'ON' if s.get(k) is True else 'OFF'; print(on('arena') + ';' + str(s.get('variant', '')) + ';' + on('thread_pool') + ';' + on('prefill_ime') + ';' + str(s.get('kernels') or 'k3') + ';' + str(int(s.get('arena_prefault_mb', 0))) + ';' + on('ime'))"
+            "import json,sys; s=json.load(open(sys.argv[1])); on=lambda k: 'ON' if s.get(k) is True else 'OFF'; print(on('arena') + ';' + str(s.get('variant', '')) + ';' + on('thread_pool') + ';' + on('prefill_ime') + ';' + str(s.get('kernels') or 'k3') + ';' + str(int(s.get('arena_prefault_mb', 0))) + ';' + on('ime') + ';' + str(s.get('verify_rows', 0)))"
             "${MDL_SPEC}"
     OUTPUT_VARIABLE _mdl_spec_fields
     OUTPUT_STRIP_TRAILING_WHITESPACE
@@ -549,6 +549,7 @@ function(buddy_add_model)
   list(GET _mdl_spec_fields 4 MDL_W4_KERNELS)
   list(GET _mdl_spec_fields 5 MDL_ARENA_PREFAULT_MB)
   list(GET _mdl_spec_fields 6 MDL_IME)
+  list(GET _mdl_spec_fields 7 MDL_VERIFY_ROWS)
   # The A210 kernels target RVV cores with VLEN 128 and Zvfh
   # (docs/A210DeepSeekR1.md): a RISC-V build for another exact VLEN assumes
   # vector lengths the A210 does not have, and without Zvfh the f16 weight
@@ -1157,6 +1158,9 @@ function(buddy_add_model)
       "${BIN}/subgraph_prefill.o"
       "${BIN}/forward_decode.o"
       "${BIN}/subgraph_decode.o")
+    if(MDL_VERIFY_ROWS)
+      list(APPEND OBJ_FILES "${BIN}/forward_verify.o" "${BIN}/subgraph_verify.o")
+    endif()
     if(MDL_VARIANT STREQUAL "w4g32")
       list(APPEND OBJ_FILES "${BIN}/${MDL_W4_KERNELS}_kernels.o")
     endif()
@@ -1371,6 +1375,10 @@ function(buddy_add_model)
         "${MDL_BUILD_DIR}/subgraph_prefill.o"
         "${MDL_BUILD_DIR}/forward_decode.o"
         "${MDL_BUILD_DIR}/subgraph_decode.o")
+      if(MDL_VERIFY_ROWS)
+        list(APPEND OBJ_FILES
+          "${MDL_BUILD_DIR}/forward_verify.o" "${MDL_BUILD_DIR}/subgraph_verify.o")
+      endif()
     endif()
 
   else()
@@ -1490,6 +1498,11 @@ function(buddy_add_model)
           "${MLIR_SRC}/forward_decode.mlir"
           "${MLIR_SRC}/subgraph0_decode.mlir"
         )
+        if(MDL_VERIFY_ROWS)
+          list(APPEND MLIR_COMPILE_DEPS
+            "${MLIR_SRC}/forward_verify-w4g32.mlir"
+            "${MLIR_SRC}/subgraph0_verify-w4g32.mlir")
+        endif()
       endif()
     endif()
 

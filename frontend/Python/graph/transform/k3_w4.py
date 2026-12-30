@@ -310,11 +310,13 @@ class _Rewriter:
         merge_pairs=False,
         router_bf16=False,
         moe_ime=False,
+        few=False,
     ):
         self.g = graph
         self.merge_pairs = merge_pairs
         self.router_bf16 = router_bf16
         self.moe_ime = moe_ime
+        self.few = few
         self.f32_routers = []  # replaced by bf16 copies (rewrite_moe)
         self.m = m
         self.threads = threads
@@ -341,7 +343,9 @@ class _Rewriter:
         return pack_glu_both(wg, wu)
 
     def kernel_spec(self, kind, m, k, ns, bias, ime=False):
-        return kernel_spec(kind, m, k, ns, bias, self.threads, ime)
+        if self.few and kind not in ("plain", "multi"):
+            raise ValueError(f"k3_w4: {kind} has no few-row kernel")
+        return kernel_spec(kind, m, k, ns, bias, self.threads, ime, self.few)
 
     def add_param(self, name, array: numpy.ndarray, dtype: TensorDType):
         """A new parameter, after the existing ones (the importer binds
@@ -794,10 +798,15 @@ class _Rewriter:
                 inter,
                 experts,
                 topk,
-                self.threads,
+                min(self.threads, DECODE_BW_THREADS)
+                if self.few
+                else self.threads,
                 bool(shared),
                 ime,
+                few=self.few,
             )
+            if self.few:
+                spec["router_threads"] = self.threads
             # router_bf16: the router as bf16 (bf16_bytes; exact for a bf16
             # checkpoint), half the bytes each row reads, in a parameter of
             # its own: the f32 one may have other users (router logits as
@@ -1198,9 +1207,20 @@ class _Rewriter:
                     f"{self._shape(args[4])}, z {self._shape(args[6])}, "
                     f"norm_w {self._shape(args[7])}, state {sshape}"
                 )
+            keep = self._keep_state(node)
             spec = gdr_spec(
-                m, qk // dk, hv, dk, dv, self.threads, float(node.args[8])
+                m,
+                hk,
+                hv,
+                dk,
+                dv,
+                self.threads,
+                float(node.args[8]),
+                keep_state=keep,
             )
+            if keep:
+                self._call_for(node, spec, args, first_only=True)
+                continue
             self.kernels[spec["name"]] = spec
             call = CallExternalOp(
                 call_func_name=spec["name"],
@@ -1240,8 +1260,26 @@ class _Rewriter:
                     f"x {[m, c]}, state {self._shape(args[1])}, w "
                     f"{self._shape(args[2])}, dilation {dilation}"
                 )
-            spec = conv_spec(m, c, taps, dilation, span, self.threads)
-            self._call_for(node, spec, args, written=[1])
+            keep = self._keep_state(node)
+            spec = conv_spec(
+                m, c, taps, dilation, span, self.threads, keep_state=keep
+            )
+            if keep:
+                self._call_for(node, spec, args[:3], first_only=True)
+            else:
+                self._call_for(node, spec, args, written=[1])
+
+    def _keep_state(self, node):
+        """A state result that is neither read nor returned need not be written."""
+        items = [self.g.node_table[name] for name in node._children]
+        if any(not isinstance(item, GetItemOp) for item in items):
+            return False
+        state_items = [item for item in items if item.args[1] != 0]
+        if any(item._children for item in state_items):
+            return False
+        for item in state_items:
+            self.delete(item)
+        return True
 
     def rewrite_hyper_connections(self):
         """The elementwise operations of hyper-connection residuals (frontend
@@ -1359,12 +1397,14 @@ class _Rewriter:
             self.getitem(x, call, 0, shape)
             self.getitem(node, call, 1, shape)
 
-    def _call_for(self, node, spec, args, written=()):
+    def _call_for(self, node, spec, args, written=(), first_only=False):
         """Put a call of the kernel `spec` with `args` in place of `node`
         (same name and results: getitems of a node of several results stay
         as they are)."""
         self.kernels[spec["name"]] = spec
         shape = node.tensor_meta["shape"]
+        if first_only:
+            shape = shape[0]
         multi = isinstance(shape, (list, tuple)) and isinstance(
             shape[0], (list, tuple, torch.Size)
         )
@@ -1637,6 +1677,7 @@ def k3_w4_rewrite(
     merge_pairs: bool = False,
     router_bf16: bool = False,
     moe_ime: bool = False,
+    few: bool = False,
 ) -> list:
     """Rewrite the Linear layers and attention of `graph` (m rows per call,
     start position in the graph input `pos_input`) to kernel calls; the
@@ -1673,6 +1714,7 @@ def k3_w4_rewrite(
         merge_pairs=merge_pairs,
         router_bf16=router_bf16,
         moe_ime=moe_ime,
+        few=few,
     )
     rw.mark_moe_routers()
     rw.rewrite_qkv()
@@ -2555,7 +2597,7 @@ def moe_spec(
     on the matrix engine (_moe_ime, pack_moe_ime weights). The opt-in `few`
     path uses one activation block shared by all experts for 2--8 rows."""
     if few:
-        assert ime and 2 <= m <= 8, (ime, m)
+        assert 2 <= m <= 8, m
     spec = {
         "name": f"k3_moe_m{m}_k{k}_i{inter}_e{experts}_t{topk}"
         + ("_s" if shared else "")
@@ -2769,7 +2811,9 @@ def _moe_route(fn, ty, spec, x, wr, idx, wts):
     (number `experts`), weighted by sigmoid(x[r] . shared gate weight),
     the dot product computed with the logits."""
     m, k, ne, kk = spec["m"], spec["k"], spec["experts"], spec["topk"]
-    threads = spec["threads"]
+    # The number of routing partitions fixes the summation order. A few-row
+    # kernel can use fewer expert workers while retaining decode's partitions.
+    threads = spec.get("router_threads", spec["threads"])
     shared = bool(spec.get("shared"))
     wsg = fn.args[4] if shared else None
     ve = _vec(ne, ty.f32)

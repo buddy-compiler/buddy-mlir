@@ -215,7 +215,7 @@ print("n-gram table:", cfg["extra_constants"][0]["file"])
 # CHECK: architecture: Qwen4MoeForCausalLM
 # CHECK-NEXT: n-gram table: ngram-q8.data
 
-prefill, decode, _ = import_model.compile_qwen4_graphs(model, cfg)
+prefill, decode, _, verify = import_model.compile_qwen4_graphs(model, cfg)
 import_model.apply_pre_transforms(prefill[0], decode[0])
 import_model.apply_k3_w4(prefill[0], decode[0], cfg, work)
 for name, graph in (("prefill", prefill[0]), ("decode", decode[0])):
@@ -248,7 +248,10 @@ print(
 ime_cfg = gen_config.gen_config(
     {**spec, "prefill_chunk": 64, "prefill_ime": True, "moe_ime": True}, hf_path
 )
-ime_prefill, ime_decode, _ = import_model.compile_qwen4_graphs(model, ime_cfg)
+ime_prefill, ime_decode, _, ime_verify = import_model.compile_qwen4_graphs(
+    model, ime_cfg
+)
+assert ime_verify is None
 import_model.apply_pre_transforms(ime_prefill[0], ime_decode[0])
 import_model.apply_k3_w4(ime_prefill[0], ime_decode[0], ime_cfg, work)
 ime_moe = sorted(
@@ -271,8 +274,11 @@ print(
 # CHECK: ime: MoE kernels on the IME: [True] weights as gen_config computed: True
 
 import_model.apply_fusion(prefill[0], decode[0], chunked_prefill=True)
-drivers = import_model.create_drivers(prefill[0], decode[0])
-import_model.export_mlir(*drivers, cfg, work)
+driver_prefill, driver_decode, driver_verify = import_model.create_drivers(
+    prefill[0], decode[0]
+)
+assert verify is None and driver_verify is None
+import_model.export_mlir(driver_prefill, driver_decode, cfg, work)
 import_model.write_qwen4_abi(prefill[0], decode[0], model, cfg, work)
 with open(os.path.join(work, "qwen4_abi.json")) as f:
     abi = json.load(f)

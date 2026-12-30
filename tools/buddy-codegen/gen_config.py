@@ -1050,6 +1050,20 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
 
     variant = spec["variant"]
     model_family = spec.get("model_family", "unknown")
+    verify_rows = spec.get("verify_rows")
+    if "verify_rows" in spec:
+        if type(verify_rows) is not int or verify_rows not in (2, 3, 4):
+            raise ValueError(
+                f"verify_rows must be 2, 3 or 4, got {verify_rows!r}"
+            )
+        if (
+            model_family != "qwen4_moe"
+            or variant != "w4g32"
+            or derive_kernels(spec, variant) != "k3"
+        ):
+            raise ValueError(
+                "verify_rows needs qwen4_moe with w4g32 K3 kernels"
+            )
     fp16_optimizations = derive_fp16_optimizations(spec, variant)
 
     shape = derive_shapes(hf, spec)
@@ -1164,6 +1178,7 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
         ),
         # >0: forward_prefill takes this many prompt tokens per call
         "prefill_chunk": prefill_chunk,
+        **({"verify_rows": verify_rows} if verify_rows is not None else {}),
         "cpp_types": {
             "kv": ELEMENT_TYPE_CPP[kv_type],
             "logits": ELEMENT_TYPE_CPP[precision["logits_type"]],
@@ -1204,6 +1219,14 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
                 **(
                     {"k3_kernels_ime": "kernels_ime"}
                     if derive_prefill_ime(spec, variant, prefill_chunk)
+                    else {}
+                ),
+                **(
+                    {
+                        "forward_verify": "standard",
+                        "subgraph_verify": "subgraph_decode",
+                    }
+                    if verify_rows is not None
                     else {}
                 ),
             },

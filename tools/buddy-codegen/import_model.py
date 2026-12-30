@@ -270,7 +270,7 @@ def compile_qwen4_graphs(model, config: dict):
     """forward_prefill (prefill_chunk tokens) and forward_decode (one token)
     of a Qwen4-MoE text decoder: qwen4_moe.Qwen4Step traced with the inputs
     (input_ids, cache_position, ngram, n_valid, *state); both return
-    (logits, *state)."""
+    (logits, *state). Also return the verification graph when configured."""
     import qwen4_moe
 
     max_token_len = config["shape"]["max_token_len"]
@@ -283,31 +283,54 @@ def compile_qwen4_graphs(model, config: dict):
     step = qwen4_moe.Qwen4Step(model, max_token_len).eval()
     ngram_dim = model.config.ple_embed_dim
     graphs, params = {}, None
+    traces = [("forward_prefill", step, chunk), ("forward_decode", step, 1)]
+    verify_rows = config.get("verify_rows")
+    if verify_rows is not None:
+        verifier = qwen4_moe.Qwen4Verify(step).eval()
+        traces.append(("forward_verify", verifier, verify_rows))
     # Traced on uninitialized f32 tensors in place of the weights: the
     # graphs are those of an f32 model whatever the dtype of the weights
     # (bf16 as in the checkpoint: load_qwen4_moe), and the trace takes no
     # memory for them (it only reads them: pages never written are not
     # allocated). The graphs' parameters are then the real tensors again.
     with torch.no_grad(), _f32_placeholders(step) as real:
-        for name, tokens in (("forward_prefill", chunk), ("forward_decode", 1)):
+        reference_params = None
+        for name, module, tokens in traces:
             compiler = DynamoCompiler(
                 primary_registry=tosa.ops_registry,
                 aot_autograd_decomposition=inductor_decomp,
                 func_name=name,
             )
-            graphs[name] = compiler.importer(
-                step,
+            inputs = (
                 torch.zeros((1, tokens), dtype=torch.int64),
                 torch.arange(tokens, dtype=torch.int64),
                 torch.zeros((1, tokens, ngram_dim), dtype=torch.float32),
-                torch.tensor([tokens], dtype=torch.int64),
-                *step.initial_state(),
+            )
+            if name != "forward_verify":
+                inputs += (torch.tensor([tokens], dtype=torch.int64),)
+            graphs[name] = compiler.importer(
+                module, *inputs, *step.initial_state()
             )
             assert len(graphs[name]) == 1
             graph = graphs[name][0]
-            graph._params_ref = [
-                _real_tensor(real, t) for t in graph._params_ref
-            ]
+            if verify_rows is not None and params is not None:
+                # Compare the traced objects before detach(), which returns
+                # a new tensor object even when it shares the same storage.
+                if len(reference_params) != len(graph._params_ref):
+                    raise RuntimeError(f"qwen4: {name} parameter count differs")
+                aligned = zip(reference_params, graph._params_ref)
+                for i, (reference, actual) in enumerate(aligned):
+                    if reference is not actual:
+                        raise RuntimeError(
+                            f"qwen4: {name} parameter {i} differs from prefill"
+                        )
+                graph._params_ref = list(params)
+            else:
+                if verify_rows is not None:
+                    reference_params = tuple(graph._params_ref)
+                graph._params_ref = [
+                    _real_tensor(real, t) for t in graph._params_ref
+                ]
             compiler.imported_params[graph] = graph._params_ref
             graph._qwen4_input_roles = [
                 _qwen4_input_role(src)
@@ -315,12 +338,24 @@ def compile_qwen4_graphs(model, config: dict):
             ]
             if params is None:
                 params = compiler.imported_params[graph]
+            if name == "forward_verify":
+                graph._qwen4_output_roles = qwen4_moe.verify_result_roles(
+                    step.specs
+                )
     print(
         f"[import] Qwen4 graphs imported (prefill chunk {chunk}): "
         f"{len(params)} parameters",
         file=sys.stderr,
     )
-    return graphs["forward_prefill"], graphs["forward_decode"], params
+    graph_verify = (
+        graphs["forward_verify"][0] if verify_rows is not None else None
+    )
+    return (
+        graphs["forward_prefill"],
+        graphs["forward_decode"],
+        params,
+        graph_verify,
+    )
 
 
 @contextlib.contextmanager
@@ -394,9 +429,11 @@ def qwen4_abi(graph) -> dict:
             order.append(op.name)
     if sorted(order) != sorted(outs):
         raise RuntimeError("qwen4: graph outputs not computed in the graph")
+    roles = getattr(graph, "_qwen4_output_roles", range(-1, len(outs) - 1))
+    result_roles = dict(zip(outs, roles, strict=True))
     return {
         "inputs": graph._qwen4_input_roles,
-        "results": [outs.index(n) - 1 for n in order],
+        "results": [result_roles[n] for n in order],
     }
 
 
@@ -427,7 +464,9 @@ def check_qwen4_abi(path: str, func_name: str, abi: dict, shapes: dict):
         )
 
 
-def write_qwen4_abi(graph_prefill, graph_decode, model, config, output_dir):
+def write_qwen4_abi(
+    graph_prefill, graph_decode, model, config, output_dir, *, graph_verify=None
+):
     """qwen4_abi.json: the arguments and results of forward_prefill and
     forward_decode (qwen4_abi), checked against the exported MLIR, the
     states and the n-gram hash, for the session (models/qwen4_moe)."""
@@ -438,10 +477,13 @@ def write_qwen4_abi(graph_prefill, graph_decode, model, config, output_dir):
     specs = qwen4_moe.state_specs(tc, max_token_len)
     suffix = f"-{config['variant']}"
     abi = {"states": [{"name": n, "shape": list(s)} for n, s in specs]}
-    for func_name, graph, tokens in (
+    graphs = [
         ("forward_prefill", graph_prefill, config["prefill_chunk"]),
         ("forward_decode", graph_decode, 1),
-    ):
+    ]
+    if graph_verify is not None:
+        graphs.append(("forward_verify", graph_verify, config["verify_rows"]))
+    for func_name, graph, tokens in graphs:
         fabi = qwen4_abi(graph)
         shapes = {
             "input_ids": [1, tokens],
@@ -451,6 +493,32 @@ def write_qwen4_abi(graph_prefill, graph_decode, model, config, output_dir):
             -1: [1, 1, tc.vocab_size],
             **{k: s for k, (_, s) in enumerate(specs)},
         }
+        if func_name == "forward_verify":
+            commit = {"gdr": {}, "conv": {}}
+            hidden = tc.hc_count * tc.hidden_size
+            shapes[-1] = [1, tokens, tc.vocab_size]
+            shapes["hidden"] = [tokens, hidden]
+            hk, hv = tc.linear_num_key_heads, tc.linear_num_value_heads
+            dk, dv = tc.linear_key_head_dim, tc.linear_value_head_dim
+            from buddy.compiler.graph.transform.k3_w4 import gdr_commit_spec
+
+            kernel = gdr_commit_spec(
+                tokens, hk, hv, dk, dv, config["compilation"]["num_threads"]
+            )["name"]
+            for i, (name, state_shape) in enumerate(specs):
+                if name.startswith(("conv", "ple")):
+                    commit["conv"][i] = {"span": state_shape[2]}
+                    shapes[f"conv_x:{i}"] = [tokens, state_shape[3]]
+                elif name.startswith("rec"):
+                    commit["gdr"][i] = {
+                        "hk": hk,
+                        "hv": hv,
+                        "dk": dk,
+                        "dv": dv,
+                        "kernel": kernel,
+                    }
+                    shapes[f"conv_out:{i}"] = [tokens, 2 * hk * dk + hv * dv]
+                    shapes[f"g:{i}"] = shapes[f"beta:{i}"] = [tokens, hv]
         check_qwen4_abi(
             os.path.join(output_dir, f"{func_name}{suffix}.mlir"),
             func_name,
@@ -458,6 +526,8 @@ def write_qwen4_abi(graph_prefill, graph_decode, model, config, output_dir):
             shapes,
         )
         abi[func_name] = fabi
+        if func_name == "forward_verify":
+            abi["commit"] = commit
     path = os.path.join(output_dir, "qwen4_abi.json")
     with open(path, "w") as f:
         json.dump(abi, f, indent=1)
@@ -1062,7 +1132,7 @@ def pack_decode_weights(graph_decode, decode_pack: dict) -> None:
     )
 
 
-def apply_pre_transforms(graph_prefill, graph_decode):
+def apply_pre_transforms(graph_prefill, graph_decode, graph_verify=None):
     """Eliminate transposes and fused matmul reshapes."""
     graph_prefill.perform(
         [eliminate_transpose, eliminate_matmul_transpose_reshape]
@@ -1070,9 +1140,15 @@ def apply_pre_transforms(graph_prefill, graph_decode):
     graph_decode.perform(
         [eliminate_transpose, eliminate_matmul_transpose_reshape]
     )
+    if graph_verify is not None:
+        graph_verify.perform(
+            [eliminate_transpose, eliminate_matmul_transpose_reshape]
+        )
 
 
-def apply_fusion(graph_prefill, graph_decode, chunked_prefill=False):
+def apply_fusion(
+    graph_prefill, graph_decode, chunked_prefill=False, *, graph_verify=None
+):
     """Apply fusion patterns and rename subgraphs."""
     pattern_prefill = [
         simply_fuse,
@@ -1097,9 +1173,15 @@ def apply_fusion(graph_prefill, graph_decode, chunked_prefill=False):
         "subgraph0"
     )
     graph_decode.group_map_device["subgraph0_decode"] = DeviceType.CPU
+    if graph_verify is not None:
+        graph_verify.fuse_ops(pattern_decode)
+        graph_verify.op_groups["subgraph0_verify"] = graph_verify.op_groups.pop(
+            "subgraph0"
+        )
+        graph_verify.group_map_device["subgraph0_verify"] = DeviceType.CPU
 
 
-def create_drivers(graph_prefill, graph_decode):
+def create_drivers(graph_prefill, graph_decode, graph_verify=None):
     """Create GraphDrivers and lower to top-level IR."""
     driver_prefill = GraphDriver(graph_prefill)
     driver_prefill.subgraphs[0].lower_to_top_level_ir()
@@ -1107,7 +1189,11 @@ def create_drivers(graph_prefill, graph_decode):
     driver_decode = GraphDriver(graph_decode)
     driver_decode.subgraphs[0].lower_to_top_level_ir()
 
-    return driver_prefill, driver_decode
+    driver_verify = None
+    if graph_verify is not None:
+        driver_verify = GraphDriver(graph_verify)
+        driver_verify.subgraphs[0].lower_to_top_level_ir()
+    return driver_prefill, driver_decode, driver_verify
 
 
 def layer_split_strategy(config: dict, kind: str):
@@ -1340,7 +1426,48 @@ def export_template_partitioned_mlir(
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-def apply_k3_w4(graph_prefill, graph_decode, config: dict, output_dir: str):
+def _align_verify_parameter_names(reference, graph):
+    """Use the shared parameter names even though verify omits n_valid.
+
+    Dynamo numbers parameters and inputs together. The parameter objects
+    already matched by identity during tracing; this aligns the names used
+    to find the shared IME weight copies.
+    """
+    renames = {
+        actual.name: canonical.name
+        for canonical, actual in zip(
+            reference.params, graph.params, strict=True
+        )
+        if actual.name != canonical.name
+    }
+
+    def rename(old, new):
+        if new in graph.node_table:
+            raise RuntimeError(f"qwen4: verify name collision for {new}")
+        node = graph.node_table.pop(old)
+        for child in set(node._children):
+            graph.node_table[child].replace_input(old, new)
+        node.name = new
+        graph.node_table[new] = node
+
+    inputs = {node.name for node in graph.inputs}
+    for name in set(renames.values()) & inputs:
+        rename(name, f"verify_input_{name}")
+    for name in renames:
+        rename(name, f"verify_param_{name}")
+    for old, new in renames.items():
+        rename(f"verify_param_{old}", new)
+
+
+def apply_k3_w4(
+    graph_prefill,
+    graph_decode,
+    config: dict,
+    output_dir: str,
+    *,
+    graph_verify=None,
+    emulate_ime=False,
+):
     """w4g32: every Linear layer and the attention of both graphs become calls
     to the int4 kernels of graph/transform/k3_w4.py, which are written to
     k3_kernels-w4g32.mlir (compile_pipeline.py pipeline "kernels"); with
@@ -1353,7 +1480,11 @@ def apply_k3_w4(graph_prefill, graph_decode, config: dict, output_dir: str):
     layout, and decode gets the same copies; with "moe_ime" too, the MoE
     blocks of both graphs run on the matrix engine, on their experts in the
     IME layout."""
-    from buddy.compiler.graph.transform.k3_w4 import gen_kernels, k3_w4_rewrite
+    from buddy.compiler.graph.transform.k3_w4 import (
+        gdr_commit_spec,
+        gen_kernels,
+        k3_w4_rewrite,
+    )
 
     threads = config["compilation"]["num_threads"]
     if config.get("kernels") == "a210":
@@ -1363,15 +1494,20 @@ def apply_k3_w4(graph_prefill, graph_decode, config: dict, output_dir: str):
     # the MoE weights, packed once for both graphs
     packed = {}
     specs = {}
-    for graph, rows, ime in (
-        (graph_prefill, config["prefill_chunk"], use_ime),
-        (graph_decode, 1, False),
-    ):
+    graphs = [
+        (graph_prefill, config["prefill_chunk"], use_ime, False),
+        (graph_decode, 1, False, False),
+    ]
+    if graph_verify is not None:
+        _align_verify_parameter_names(graph_prefill, graph_verify)
+        graphs.append((graph_verify, config["verify_rows"], False, True))
+    for graph, rows, ime, few in graphs:
         # inputs: the token ids, then the start position
+        pos = graph._qwen4_input_roles.index("cache_position") if few else 1
         for spec in k3_w4_rewrite(
             graph,
             rows,
-            graph.inputs[1].name,
+            graph.inputs[pos].name,
             threads,
             ime,
             ime_weights,
@@ -1379,8 +1515,19 @@ def apply_k3_w4(graph_prefill, graph_decode, config: dict, output_dir: str):
             moe_ime=bool(config.get("moe_ime")),
             router_bf16=bool(config.get("router_bf16")),
             merge_pairs=bool(config.get("merge_pairs")),
+            few=few,
         ):
             specs[spec["name"]] = spec
+            if few and spec["kind"] == "gdr" and spec.get("keep_state"):
+                commit = gdr_commit_spec(
+                    rows,
+                    spec["hk"],
+                    spec["hv"],
+                    spec["dk"],
+                    spec["dv"],
+                    threads,
+                )
+                specs[commit["name"]] = commit
 
     def shapes(graph):
         return [
@@ -1390,12 +1537,24 @@ def apply_k3_w4(graph_prefill, graph_decode, config: dict, output_dir: str):
 
     if shapes(graph_prefill) != shapes(graph_decode):
         raise RuntimeError("w4g32: prefill and decode parameters differ")
+    if graph_verify is not None:
+        fingerprints = [
+            list(zip((p.name for p in graph.params), shapes(graph)))
+            for graph, _, _, _ in graphs
+        ]
+        if (
+            fingerprints[0] != fingerprints[1]
+            or fingerprints[0] != fingerprints[2]
+        ):
+            raise RuntimeError(
+                "w4g32: prefill, decode and verify parameters differ"
+            )
     for part, name in (("main", "k3_kernels"), ("ime", "k3_kernels_ime")):
-        if part == "ime" and not use_ime:
+        if part == "ime" and (not use_ime or emulate_ime):
             continue
         path = os.path.join(output_dir, f"{name}-w4g32.mlir")
         with open(path, "w") as f:
-            f.write(gen_kernels(specs.values(), part))
+            f.write(gen_kernels(specs.values(), part, emulate_ime=emulate_ime))
         print(f"[import] Written: {os.path.basename(path)}", file=sys.stderr)
 
 
@@ -1703,7 +1862,14 @@ def extract_quantized_weights(
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-def export_mlir(driver_prefill, driver_decode, config: dict, output_dir: str):
+def export_mlir(
+    driver_prefill,
+    driver_decode,
+    config: dict,
+    output_dir: str,
+    *,
+    driver_verify=None,
+):
     """Write MLIR files for prefill and decode."""
     variant = config["variant"]
     suffix = f"-{variant}" if variant not in ("f32",) else ""
@@ -1722,6 +1888,13 @@ def export_mlir(driver_prefill, driver_decode, config: dict, output_dir: str):
             True
         ),
     }
+    if driver_verify is not None:
+        files[f"subgraph0_verify{suffix}.mlir"] = driver_verify.subgraphs[
+            0
+        ]._imported_module
+        files[f"forward_verify{suffix}.mlir"] = (
+            driver_verify.construct_main_graph(True)
+        )
 
     for name, content in files.items():
         path = os.path.join(output_dir, name)
@@ -1959,6 +2132,7 @@ def import_model(
     direct_plain_weight_export: bool = True,
     reuse_existing_weights: bool = False,
     skip_weights: bool = False,
+    emulate_ime: bool = False,
 ):
     """Full import pipeline: load → compile → transform → export."""
     if export_layer_partitioned and export_template_partitioned:
@@ -2022,6 +2196,7 @@ def import_model(
 
     # 2. Compile graphs
     qwen4 = config.get("architecture") == "Qwen4MoeForCausalLM"
+    graph_verify = None
     if qwen4:
         # the n-gram table first, then freed: the rest of the import does
         # not hold it (82 GB as f32, 41 GB as bf16 for Qwen4-35B-A3B)
@@ -2032,7 +2207,7 @@ def import_model(
         release_qwen4_ngram(model)
     with timed_import_step("compile_graphs"):
         if qwen4:
-            graphs_prefill, graphs_decode, original_params = (
+            graphs_prefill, graphs_decode, original_params, graph_verify = (
                 compile_qwen4_graphs(model, config)
             )
         elif chunked_prefill:
@@ -2046,7 +2221,7 @@ def import_model(
 
     # 3. Pre-fusion transforms
     with timed_import_step("pre_transforms"):
-        apply_pre_transforms(graphs_prefill[0], graphs_decode[0])
+        apply_pre_transforms(graphs_prefill[0], graphs_decode[0], graph_verify)
 
     # 3b. Opt-in decode weight panel-packing (see gen_config.derive_decode_pack).
     # Must come after apply_pre_transforms, so the weights are already [K, N],
@@ -2063,7 +2238,14 @@ def import_model(
     # 4. Quantization (if applicable)
     if variant == "w4g32":
         with timed_import_step("k3_w4"):
-            apply_k3_w4(graphs_prefill[0], graphs_decode[0], config, output_dir)
+            apply_k3_w4(
+                graphs_prefill[0],
+                graphs_decode[0],
+                config,
+                output_dir,
+                graph_verify=graph_verify,
+                emulate_ime=emulate_ime,
+            )
     elif is_quantized:
         with timed_import_step("quantization"):
             apply_quantization(graphs_prefill[0], graphs_decode[0], variant)
@@ -2099,13 +2281,20 @@ def import_model(
     # 6. Fusion + subgraph rename
     with timed_import_step("fusion"):
         apply_fusion(
-            graphs_prefill[0], graphs_decode[0], chunked_prefill=chunked_prefill
+            graphs_prefill[0],
+            graphs_decode[0],
+            chunked_prefill=chunked_prefill,
+            graph_verify=graph_verify,
         )
 
     apply_attention_options(graphs_prefill[0], config, "prefill")
     apply_attention_options(
         graphs_decode[0], config, "decode", config["shape"]["max_token_len"]
     )
+    if graph_verify is not None:
+        apply_attention_options(
+            graph_verify, config, "decode", config["shape"]["max_token_len"]
+        )
 
     if export_layer_partitioned:
         with timed_import_step("export_layer_partitioned_mlir"):
@@ -2126,13 +2315,24 @@ def import_model(
     # consume layer_partitioned/forward_*.mlir instead, so this is optional.
     if export_full_mlir:
         with timed_import_step("export_full_mlir"):
-            driver_prefill, driver_decode = create_drivers(
-                graphs_prefill[0], graphs_decode[0]
+            driver_prefill, driver_decode, driver_verify = create_drivers(
+                graphs_prefill[0], graphs_decode[0], graph_verify
             )
-            export_mlir(driver_prefill, driver_decode, config, output_dir)
+            export_mlir(
+                driver_prefill,
+                driver_decode,
+                config,
+                output_dir,
+                driver_verify=driver_verify,
+            )
         if qwen4:
             write_qwen4_abi(
-                graphs_prefill[0], graphs_decode[0], model, config, output_dir
+                graphs_prefill[0],
+                graphs_decode[0],
+                model,
+                config,
+                output_dir,
+                graph_verify=graph_verify,
             )
     else:
         print("[import] Skipped whole-graph MLIR export.", file=sys.stderr)

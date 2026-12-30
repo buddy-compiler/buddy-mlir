@@ -341,18 +341,22 @@ class Qwen4Step(nn.Module):
         tokens = x.shape[0]
         hk, dk = la.num_k_heads, la.head_k_dim
         hv, dv = la.num_v_heads, la.head_v_dim
-        mixed = la.in_proj_qkv(x)  # [T, C]
+        conv_input = la.in_proj_qkv(x)  # [T, C]
         z = la.in_proj_z(x)
         b = la.in_proj_b(x)
         a = la.in_proj_a(x)
         mixed, conv_state = causal_conv1d(
-            mixed, conv_state, getattr(self, f"conv_taps{i}"), n_valid, 1
+            conv_input, conv_state, getattr(self, f"conv_taps{i}"), n_valid, 1
         )
         q, k, v = torch.split(mixed, [hk * dk, hk * dk, hv * dv], dim=-1)
-        mask = valid.to(x.dtype).view(tokens, 1)
-        beta = torch.sigmoid(b) * mask
+        if valid is None:
+            beta = torch.sigmoid(b)
+        else:
+            mask = valid.to(x.dtype).view(tokens, 1)
+            beta = torch.sigmoid(b) * mask
         g = -la.A_log.float().exp() * F.softplus(a.float() + la.dt_bias)
-        g = g * mask
+        if valid is not None:
+            g = g * mask
         o, rec_state = gated_delta_rule(
             q,
             k,
@@ -364,9 +368,14 @@ class Qwen4Step(nn.Module):
             la.norm.weight,
             la.norm.variance_epsilon,
         )
-        return la.out_proj(o), conv_state, rec_state
+        y = la.out_proj(o)
+        if valid is None:
+            return y, conv_input, mixed, g, beta
+        return y, conv_state, rec_state
 
-    def _ple(self, i, ple, hidden, ngram, state, n_valid):
+    def _ple(
+        self, i, ple, hidden, ngram, state, n_valid, return_conv_input=False
+    ):
         tc = self.tc
         h, hc = tc.hidden_size, tc.hc_count
         eps = ple.norm_key.eps
@@ -380,25 +389,28 @@ class Qwen4Step(nn.Module):
         gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(h)
         gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
         gated = (torch.sigmoid(gate) * value.unsqueeze(-2)).flatten(-2)
+        conv_input = norm(gated, "norm_conv")
         conv, state = causal_conv1d(
-            norm(gated, "norm_conv"),
+            conv_input,
             state,
             getattr(self, f"ple_taps{i}"),
             n_valid,
             ple.conv1d.dilation[0],
         )
-        return gated + conv, state
+        return gated + conv, conv_input if return_conv_input else state
 
-    def forward(self, input_ids, cache_position, ngram, n_valid, *state):
-        tc = self.tc
-        model = self.model.model
-        tokens = input_ids.shape[1]
-        valid = torch.arange(tokens, dtype=torch.int64) < n_valid
-        x = model.embed_tokens(input_ids)[0]  # [T, H]
+    def _inputs(self, input_ids, cache_position):
+        x = self.model.model.embed_tokens(input_ids)[0]  # [T, H]
         freqs = cache_position.float().view(-1, 1) * self.inv_freq.view(1, -1)
         emb = torch.cat((freqs, freqs), dim=-1)
         cos, sin = emb.cos().to(x.dtype), emb.sin().to(x.dtype)
-        hidden = x.repeat(1, tc.hc_count)  # [T, 4 H]
+        return x.repeat(1, self.tc.hc_count), cos, sin  # hidden [T, 4 H]
+
+    def forward(self, input_ids, cache_position, ngram, n_valid, *state):
+        model = self.model.model
+        tokens = input_ids.shape[1]
+        valid = torch.arange(tokens, dtype=torch.int64) < n_valid
+        hidden, cos, sin = self._inputs(input_ids, cache_position)
         state = list(state)
         out_state = []
         s = 0
@@ -465,3 +477,85 @@ class Qwen4Step(nn.Module):
 
     def initial_state(self, dtype=torch.float32) -> list[torch.Tensor]:
         return [torch.zeros(shape, dtype=dtype) for _, shape in self.specs]
+
+
+def verify_result_roles(specs):
+    """Results of Qwen4Verify in the order returned by its forward method."""
+    kv, commit = [], []
+    for i, (name, _) in enumerate(specs):
+        if name.startswith(("k", "v")):
+            kv.append(i)
+        elif name.startswith(("conv", "ple")):
+            commit.append(f"conv_x:{i}")
+        elif name.startswith("rec"):
+            commit.extend(f"{role}:{i}" for role in ("conv_out", "g", "beta"))
+    return [-1, "hidden", *kv, *commit]
+
+
+class Qwen4Verify(nn.Module):
+    """Run every candidate row, retaining the inputs for a later commit."""
+
+    def __init__(self, step: Qwen4Step):
+        super().__init__()
+        self.step = step
+
+    def forward(self, input_ids, cache_position, ngram, *state):
+        step = self.step
+        model = step.model.model
+        hidden, cos, sin = step._inputs(input_ids, cache_position)
+        zero = torch.zeros(1, dtype=torch.int64, device=input_ids.device)
+        kv, commit = [], []
+        s = 0
+        for i, layer in enumerate(model.layers):
+            attn_state = state[s : s + 2]
+            s += 2
+            if layer.ple is not None:
+                add, ple_input = step._ple(
+                    i,
+                    layer.ple,
+                    hidden,
+                    ngram[0],
+                    state[s],
+                    zero,
+                    return_conv_input=True,
+                )
+                s += 1
+                hidden = hidden + add
+            hyper = hidden
+            mixed, inject = step._hyper_in(
+                layer.attn_hyper_connection,
+                hidden,
+                getattr(step, f"attn_hyper_connection{i}"),
+            )
+            if layer.layer_type == "linear_attention":
+                y, conv_input, conv_output, g, beta = step._linear_attention(
+                    i, layer.linear_attn, mixed, *attn_state, None, zero
+                )
+                commit.extend((conv_input, conv_output, g, beta))
+            else:
+                y, k, v = step._attention(
+                    i,
+                    layer.self_attn,
+                    mixed,
+                    cos,
+                    sin,
+                    cache_position,
+                    *attn_state,
+                )
+                kv.extend((k, v))
+            if layer.ple is not None:
+                commit.append(ple_input)
+            hidden = hc_post(hyper, y, inject)
+            hyper = hidden
+            mixed, inject = step._hyper_in(
+                layer.mlp_hyper_connection,
+                hidden,
+                getattr(step, f"mlp_hyper_connection{i}"),
+            )
+            y = step._moe(i, layer.mlp, mixed)
+            hidden = hc_post(hyper, y, inject)
+        mixed, _ = step._hyper_in(
+            model.hyper_connection_mixer, hidden, step.mixer_norm
+        )
+        logits = step.model.lm_head(mixed).unsqueeze(0)
+        return (logits, hidden, *kv, *commit)

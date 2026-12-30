@@ -88,6 +88,11 @@ Verification GDR and convolution kernels read the incoming recurrent
 state without updating it. A separate GDR kernel applies the accepted
 rows to the persistent state.
 
+A Qwen4 specification with `verify_rows` emits a verification graph and
+its result layout. The generated session holds the logits and intermediate
+states from that call until `commit(rows)` advances the accepted prefix.
+The default specification uses the ordinary prefill and decode graphs.
+
 The MoE blocks run on the matrix engine in prefill and decode (`"moe_ime"`
 of the spec, with `"prefill_ime"`): the experts' weights (and the shared
 expert, one more expert of the block, weighted by the sigmoid of its gate,
