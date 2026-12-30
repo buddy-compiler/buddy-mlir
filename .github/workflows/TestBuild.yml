@@ -3,8 +3,29 @@ name: test build process
 on:
   push:
     branches: [ main ]
+    # Example changes are covered by test-example.yml.
+    paths-ignore:
+      - "examples/**"
+      - "**.md"
+      - "docs/**"
+      - "benchmarks/**"
+      - ".agents/**"
+      - ".claude/**"
+      - "flake.nix"
+      - "flake.lock"
+      - "nix/**"
   pull_request:
     branches: [ main ]
+    paths-ignore:
+      - "examples/**"
+      - "**.md"
+      - "docs/**"
+      - "benchmarks/**"
+      - ".agents/**"
+      - ".claude/**"
+      - "flake.nix"
+      - "flake.lock"
+      - "nix/**"
   workflow_dispatch:
 
 jobs:
@@ -70,8 +91,7 @@ jobs:
           python-version: ${{ matrix.python }}
           activate-environment: "true"
           no-project: "true"
-          enable-cache: "true"
-          cache-dependency-glob: requirements.txt
+          enable-cache: "false"
 
       - name: Build buddy-mlir
         continue-on-error: ${{ matrix.arch == 'arm64' }}

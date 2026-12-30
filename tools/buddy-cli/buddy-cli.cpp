@@ -197,7 +197,9 @@ makeBuiltinRunner(const std::string &modelName) {
 
 class RunnerHandle {
 public:
-  RunnerHandle(const std::string &runnerPath, const std::string &modelName) {
+  /// writesFile: the manifest says output = "file".
+  RunnerHandle(const std::string &runnerPath, const std::string &modelName,
+               bool writesFile) {
     if (runnerPath.empty())
       throw std::runtime_error(
           "buddy-cli: runner plugin not specified. Use a .rax with "
@@ -208,26 +210,14 @@ public:
       throw std::runtime_error(
           "buddy-cli: dlopen runner failed: " + runnerPath + ": " + dlerror());
 
-    dlerror();
-    auto *createSym = dlsym(handle, "buddy_create_inference_runner_v1");
-    const char *createErr = dlerror();
-    if (createErr)
-      throw std::runtime_error("buddy-cli: runner plugin missing "
-                               "buddy_create_inference_runner_v1: " +
-                               std::string(createErr));
-
-    dlerror();
-    auto *destroySym = dlsym(handle, "buddy_destroy_inference_runner_v1");
-    const char *destroyErr = dlerror();
-    if (destroyErr)
-      throw std::runtime_error("buddy-cli: runner plugin missing "
-                               "buddy_destroy_inference_runner_v1: " +
-                               std::string(destroyErr));
-
-    create =
-        reinterpret_cast<buddy::runtime::CreateInferenceRunnerFn>(createSym);
-    destroy =
-        reinterpret_cast<buddy::runtime::DestroyInferenceRunnerFn>(destroySym);
+    // The two kinds of runners have different names, so that a buddy-cli
+    // without RunConfig::outputPath refuses a runner that reads it.
+    const std::string suffix =
+        writesFile ? "_file_output_runner_v1" : "_inference_runner_v1";
+    create = reinterpret_cast<buddy::runtime::CreateInferenceRunnerFn>(
+        lookup("buddy_create" + suffix));
+    destroy = reinterpret_cast<buddy::runtime::DestroyInferenceRunnerFn>(
+        lookup("buddy_destroy" + suffix));
     runner = create();
     if (!runner)
       throw std::runtime_error("buddy-cli: runner plugin returned null for " +
@@ -247,6 +237,15 @@ public:
   buddy::runtime::InferenceRunner &get() { return *runner; }
 
 private:
+  void *lookup(const std::string &symbol) {
+    dlerror();
+    void *address = dlsym(handle, symbol.c_str());
+    if (const char *error = dlerror())
+      throw std::runtime_error("buddy-cli: runner plugin missing " + symbol +
+                               ": " + error);
+    return address;
+  }
+
   void *handle = nullptr;
   buddy::runtime::CreateInferenceRunnerFn create = nullptr;
   buddy::runtime::DestroyInferenceRunnerFn destroy = nullptr;
@@ -298,6 +297,7 @@ int main(int argc, char **argv) {
   bool deferDecodeTokenReadback = false;
   bool streamJsonl = false;
   bool interactive = false;
+  std::string outputPath;
   std::string perplexityIdsPath;
   int perplexityContext = 512;
   int perplexityChunks = 0;
@@ -393,6 +393,9 @@ int main(int argc, char **argv) {
                  "At most this many perplexity chunks (0 = all)")
       ->group("Evaluation");
 
+  app.add_option("--output", outputPath,
+                 "File to write, for models that generate a file (video)")
+      ->group("Output");
   app.add_flag("--no-stats", suppressStats, "Suppress performance statistics")
       ->group("Output");
   app.add_flag("--defer-decode-token-readback", deferDecodeTokenReadback,
@@ -473,6 +476,38 @@ int main(int argc, char **argv) {
     }
   }
 
+  buddy::runtime::ModelManifest manifest;
+  // A package can declare that it generates a file (output = "file").
+  bool writesFile = false;
+  if (!raxPath.empty()) {
+    try {
+      manifest = buddy::runtime::ModelManifest::loadFromRax(raxPath);
+    } catch (const std::exception &e) {
+      std::cerr << "\033[31;1m[Error]\033[0m reading manifest: " << e.what()
+                << "\n";
+      return 1;
+    }
+    const auto it = manifest.moduleAttrs.find("output");
+    writesFile = it != manifest.moduleAttrs.end() && it->second == "file";
+    try {
+      if (writesFile && outputPath.empty())
+        throw std::runtime_error("this model needs --output <file>");
+      if (!writesFile && !outputPath.empty())
+        throw std::runtime_error("this model does not support --output");
+      if (writesFile)
+        for (const char *option : {"--audio", "--interactive", "--perplexity"})
+          if (app.count(option))
+            throw std::runtime_error(
+                std::string("this model does not support ") + option);
+    } catch (const std::exception &e) {
+      std::cerr << "\033[31;1m[Error]\033[0m " << e.what() << "\n";
+      return 1;
+    }
+  } else if (!outputPath.empty()) {
+    std::cerr << "\033[31;1m[Error]\033[0m --output needs --model\n";
+    return 2;
+  }
+
   // Speech and vision-language runs are driven by media inputs.
   if (prompt.empty() && prompts.empty() && audioPath.empty() &&
       imagePath.empty() && !interactive && perplexityIdsPath.empty()) {
@@ -483,19 +518,8 @@ int main(int argc, char **argv) {
 
   // ── Determine model type ─────────────────────────────────────────────────
   std::string modelName;
-  std::string manifestRunnerSoPath;
-  std::vector<std::string> manifestDependencyPaths;
   if (!raxPath.empty()) {
-    try {
-      auto manifest = buddy::runtime::ModelManifest::loadFromRax(raxPath);
-      modelName = manifest.modelName;
-      manifestRunnerSoPath = manifest.runnerLibraryPath;
-      manifestDependencyPaths = manifest.dependentSoPaths;
-    } catch (const std::exception &e) {
-      std::cerr << "\033[31;1m[Error]\033[0m reading manifest: " << e.what()
-                << "\n";
-      return 1;
-    }
+    modelName = manifest.modelName;
     if (modelName.empty()) {
       std::cerr
           << "\033[33;1m[Warn]\033[0m "
@@ -506,7 +530,7 @@ int main(int argc, char **argv) {
     modelName = "legacy";
   }
   if (runnerSoPath.empty())
-    runnerSoPath = manifestRunnerSoPath;
+    runnerSoPath = manifest.runnerLibraryPath;
   runnerSoPath = resolvePathRelativeToRax(runnerSoPath, raxPath);
 
   // ── Run ──────────────────────────────────────────────────────────────────
@@ -538,15 +562,16 @@ int main(int argc, char **argv) {
   cfg.perplexityIdsPath = perplexityIdsPath;
   cfg.perplexityContext = perplexityContext;
   cfg.perplexityChunks = perplexityChunks;
+  cfg.outputPath = outputPath;
 
   try {
     std::unique_ptr<buddy::runtime::RaxDependenciesHandle> raxDependencies;
-    if (!manifestDependencyPaths.empty())
+    if (!manifest.dependentSoPaths.empty())
       raxDependencies = std::make_unique<buddy::runtime::RaxDependenciesHandle>(
-          manifestDependencyPaths, "buddy-cli");
+          manifest.dependentSoPaths, "buddy-cli");
 
     if (!runnerSoPath.empty()) {
-      RunnerHandle runner(runnerSoPath, modelName);
+      RunnerHandle runner(runnerSoPath, modelName, writesFile);
       runner.get().run(cfg);
     } else {
       auto runner = makeBuiltinRunner(modelName);
