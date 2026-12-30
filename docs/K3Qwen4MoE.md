@@ -70,19 +70,21 @@ board's 32 GB.
 
 Use `models/qwen4_moe/specs/k3_w4g32_mtp2.json` in the build command above
 to bundle the verification graph, MTP layer, and weights. The full RAX
-package is 44.05 GB. Enable two drafts in a single request or in the REPL:
+package is 44.05 GB. Enable speculative decoding for a single request or in
+the REPL:
 
 ```bash
-buddy-cli --model qwen4_moe.rax --draft-tokens 2 --prompt "..."
-buddy-cli --model qwen4_moe.rax --draft-tokens 2 --interactive
+buddy-cli --model qwen4_moe.rax --speculative --prompt "..."
+buddy-cli --model qwen4_moe.rax --speculative --interactive
 ```
 
-`--draft-tokens` defaults to 0. The draft layer proposes tokens using the
-main model's embeddings and a 131072-row prefix of its LM head. The
-main model verifies the two drafts together with the confirmed token in
-one three-row graph. The runtime commits only the accepted prefix and
-repairs the draft K/V cache before the next round. Perplexity uses
-ordinary decoding.
+`--speculative` is off by default. The compiled verification graph fixes the
+draft count at `verify_rows - 1`. To change it, edit the specification and
+rebuild the package. The draft layer proposes tokens using the main model's
+embeddings and a 131072-row prefix of its LM head. The main model verifies
+the drafts together with the confirmed token. The runtime commits only the
+accepted prefix and repairs the draft K/V cache before the next round.
+Perplexity uses ordinary decoding.
 
 For each request, MTP switches to ordinary decoding when the last 64
 verification rounds average fewer than 1.6 committed tokens per round.

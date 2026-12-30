@@ -198,7 +198,7 @@ makeBuiltinRunner(const std::string &modelName) {
 class RunnerHandle {
 public:
   RunnerHandle(const std::string &runnerPath, const std::string &modelName,
-               bool writesFile, bool needsDrafts) {
+               bool writesFile, bool speculative) {
     if (runnerPath.empty())
       throw std::runtime_error(
           "buddy-cli: runner plugin not specified. Use a .rax with "
@@ -214,9 +214,9 @@ public:
       const bool hasV2 =
           !writesFile && (dlsym(handle, "buddy_create_inference_runner_v2") ||
                           dlsym(handle, "buddy_destroy_inference_runner_v2"));
-      if (needsDrafts && !hasV2)
+      if (speculative && !hasV2)
         throw std::runtime_error(
-            "--draft-tokens requires a v2 inference runner");
+            "--speculative requires a v2 inference runner");
       const std::string suffix = writesFile ? "_file_output_runner_v1"
                                  : hasV2    ? "_inference_runner_v2"
                                             : "_inference_runner_v1";
@@ -289,7 +289,7 @@ int main(int argc, char **argv) {
   std::string imagePath;
   int maxTokens = 4096;
   int batchSize = 0;
-  int draftTokens = 0;
+  bool speculative = false;
 
   // Sampling args
   float temperature = 0.0f;
@@ -359,12 +359,9 @@ int main(int argc, char **argv) {
   app.add_option("--batch-size", batchSize,
                  "Batch size override for fixed-batch packages")
       ->group("Inference");
-  app.add_option(
-         "--draft-tokens", draftTokens,
-         "Number of tokens to draft per verification round (0: disabled)")
-      ->group("Inference")
-      ->check(CLI::NonNegativeNumber)
-      ->capture_default_str();
+  app.add_flag("--speculative", speculative,
+               "Enable the package's speculative decoding")
+      ->group("Inference");
 
   app.add_option("--temperature", temperature,
                  "Sampling temperature (0.0 = greedy, default)")
@@ -442,9 +439,9 @@ int main(int argc, char **argv) {
   } catch (const CLI::ParseError &e) {
     return app.exit(e);
   }
-  if (draftTokens && !perplexityIdsPath.empty()) {
+  if (speculative && !perplexityIdsPath.empty()) {
     std::cerr << "\033[31;1m[Error]\033[0m "
-                 "--draft-tokens cannot be combined with --perplexity\n";
+                 "--speculative cannot be combined with --perplexity\n";
     return 1;
   }
 
@@ -515,8 +512,8 @@ int main(int argc, char **argv) {
         throw std::runtime_error("this model needs --output <file>");
       if (!writesFile && !outputPath.empty())
         throw std::runtime_error("this model does not support --output");
-      if (writesFile && draftTokens)
-        throw std::runtime_error("this model does not support --draft-tokens");
+      if (writesFile && speculative)
+        throw std::runtime_error("this model does not support --speculative");
       if (writesFile)
         for (const char *option : {"--audio", "--interactive", "--perplexity"})
           if (app.count(option))
@@ -586,7 +583,7 @@ int main(int argc, char **argv) {
   cfg.perplexityContext = perplexityContext;
   cfg.perplexityChunks = perplexityChunks;
   cfg.outputPath = outputPath;
-  cfg.draftTokens = draftTokens;
+  cfg.speculative = speculative;
 
   try {
     std::unique_ptr<buddy::runtime::RaxDependenciesHandle> raxDependencies;
@@ -595,13 +592,12 @@ int main(int argc, char **argv) {
           manifest.dependentSoPaths, "buddy-cli");
 
     if (!runnerSoPath.empty()) {
-      RunnerHandle runner(runnerSoPath, modelName, writesFile,
-                          draftTokens != 0);
+      RunnerHandle runner(runnerSoPath, modelName, writesFile, speculative);
       runner.get().run(cfg);
     } else {
-      if (draftTokens)
+      if (speculative)
         throw std::runtime_error(
-            "--draft-tokens requires a v2 inference runner");
+            "--speculative requires a v2 inference runner");
       auto runner = makeBuiltinRunner(modelName);
       runner->run(cfg);
     }

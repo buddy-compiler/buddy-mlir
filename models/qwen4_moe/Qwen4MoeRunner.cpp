@@ -224,12 +224,12 @@ void runInteractive(LLMSession &session, const std::string &vocabPath,
 
 void Qwen4MoeRunner::run(const RunConfig &cfgIn) {
   RunConfig cfg = cfgIn;
-  if (cfg.draftTokens && !cfg.perplexityIdsPath.empty())
+  if (cfg.speculative && !cfg.perplexityIdsPath.empty())
     throw std::runtime_error(
-        "--draft-tokens cannot be combined with --perplexity");
+        "--speculative cannot be combined with --perplexity");
 #ifndef BUDDY_QWEN4_MOE_MTP
-  if (cfg.draftTokens)
-    throw std::runtime_error("Qwen4 --draft-tokens requires a package built "
+  if (cfg.speculative)
+    throw std::runtime_error("Qwen4 --speculative requires a package built "
                              "with k3_w4g32_mtp2.json");
 #endif
   const bool suppress = cfg.suppressStats || cfg.streamJsonl;
@@ -259,10 +259,7 @@ void Qwen4MoeRunner::run(const RunConfig &cfgIn) {
   std::optional<MtpDrafter> drafter;
   std::optional<SpeculativeSession> speculativeSession;
   const auto mtpWeights = separateMtpWeights(manifest);
-  if (cfg.draftTokens) {
-    if (cfg.draftTokens != session->maxDrafts())
-      throw std::runtime_error("Qwen4 --draft-tokens must be 0 or " +
-                               std::to_string(session->maxDrafts()));
+  if (cfg.speculative) {
     if (mtpWeights[0].empty() || mtpWeights[1].empty())
       throw std::runtime_error(
           "Qwen4 MTP weights are absent from the manifest. "

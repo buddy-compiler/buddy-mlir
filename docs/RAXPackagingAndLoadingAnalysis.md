@@ -102,10 +102,10 @@ package) and reaches the runner as `RunConfig::outputPath`; `--audio`,
 package exports `buddy_create_file_output_runner_v1` and
 `buddy_destroy_file_output_runner_v1` (`InferenceRunner.h`).
 
-An inference plugin consuming `RunConfig::draftTokens` exports the v2
+An inference plugin consuming `RunConfig::speculative` exports the v2
 inference runner pair. A CLI selecting an inference plugin probes v2
-before v1. File output packages support a separate v1 pair and reject a
-nonzero draft token count.
+before v1. File output packages support a separate v1 pair and reject
+`--speculative`.
 
 All files, including those with an appended payload, begin with this
 FlatBuffer. The payload is not represented by a table in `rax.fbs`.

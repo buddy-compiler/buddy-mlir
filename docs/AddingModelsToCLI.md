@@ -53,7 +53,7 @@ There is **no** universal “change one JSON and everything works” path yet; s
    extern "C" void
    buddy_destroy_inference_runner_v1(buddy::runtime::InferenceRunner *);
    ```
-   A runner that reads `RunConfig::draftTokens` exports
+   A runner that reads `RunConfig::speculative` exports
    `buddy_create_inference_runner_v2` and
    `buddy_destroy_inference_runner_v2` with the same signatures.
    `buddy-cli` looks for v2 before v1. Add new fields at the end of
