@@ -53,9 +53,11 @@ There is **no** universal “change one JSON and everything works” path yet; s
    extern "C" void
    buddy_destroy_inference_runner_v1(buddy::runtime::InferenceRunner *);
    ```
-   A runner that reads `RunConfig::outputPath` (a package with
-   `output = "file"`) exports the two functions as `..._v2` instead, and not
-   as `_v1`: a `buddy-cli` without that field then refuses the plugin.
+   The runner of a package with `output = "file"` exports
+   `buddy_create_file_output_runner_v1` and
+   `buddy_destroy_file_output_runner_v1` instead (same signatures): only these
+   runners may read `RunConfig::outputPath`, and a `buddy-cli` without that
+   field refuses them.
 3. Build that plugin from `models/<name>/CMakeLists.txt`; do not link it into
    `buddy-cli`.
 4. Emit **`.rax` `runner_library`** (RHAL `rhal.module` attribute) pointing to
@@ -113,7 +115,9 @@ For a **new family**, define a **custom spec schema** and teach **`gen_config`**
 
 - [ ] **`InferenceRunner` subclass** implemented; **`run()`** paths match the manifest.
 - [ ] Runner plugin exports **`buddy_create_inference_runner_v1`** and
-  **`buddy_destroy_inference_runner_v1`** (`_v2` for `output = "file"`).
+  **`buddy_destroy_inference_runner_v1`** (with
+  `output = "file"`: **`buddy_create_file_output_runner_v1`** and
+  **`buddy_destroy_file_output_runner_v1`**).
 - [ ] **`.rax` `runner_library`** points to the plugin.
 - [ ] **`models/CMakeLists.txt`** includes **`add_subdirectory`**.
 - [ ] Build produces **`<name>_model.so`** and **`<name>.rax`** (or your family’s naming).

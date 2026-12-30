@@ -197,9 +197,9 @@ makeBuiltinRunner(const std::string &modelName) {
 
 class RunnerHandle {
 public:
-  /// needsOutputPath: the runner has to know RunConfig::outputPath (v2).
+  /// writesFile: the manifest says output = "file".
   RunnerHandle(const std::string &runnerPath, const std::string &modelName,
-               bool needsOutputPath) {
+               bool writesFile) {
     if (runnerPath.empty())
       throw std::runtime_error(
           "buddy-cli: runner plugin not specified. Use a .rax with "
@@ -210,19 +210,14 @@ public:
       throw std::runtime_error(
           "buddy-cli: dlopen runner failed: " + runnerPath + ": " + dlerror());
 
-    // v2 has the signatures of v1. A runner that reads the RunConfig fields
-    // added with v2 exports only v2, so a buddy-cli without them rejects it.
-    version = dlsym(handle, "buddy_create_inference_runner_v2") ? 2 : 1;
-    const std::string suffix = "_inference_runner_v" + std::to_string(version);
+    // The two kinds of runners have different names, so that a buddy-cli
+    // without RunConfig::outputPath refuses a runner that reads it.
+    const std::string suffix =
+        writesFile ? "_file_output_runner_v1" : "_inference_runner_v1";
     create = reinterpret_cast<buddy::runtime::CreateInferenceRunnerFn>(
         lookup("buddy_create" + suffix));
     destroy = reinterpret_cast<buddy::runtime::DestroyInferenceRunnerFn>(
         lookup("buddy_destroy" + suffix));
-    if (needsOutputPath && version < 2)
-      throw std::runtime_error(
-          "buddy-cli: the model writes a file, but its runner plugin does not "
-          "export buddy_create_inference_runner_v2: " +
-          runnerPath);
     runner = create();
     if (!runner)
       throw std::runtime_error("buddy-cli: runner plugin returned null for " +
@@ -252,7 +247,6 @@ private:
   }
 
   void *handle = nullptr;
-  int version = 1;
   buddy::runtime::CreateInferenceRunnerFn create = nullptr;
   buddy::runtime::DestroyInferenceRunnerFn destroy = nullptr;
   buddy::runtime::InferenceRunner *runner = nullptr;

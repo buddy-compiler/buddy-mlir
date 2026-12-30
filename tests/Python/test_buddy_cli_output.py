@@ -60,17 +60,17 @@ with tempfile.TemporaryDirectory() as d:
     cli("unchanged", *plain, *prompt)
 
     bin_dir = os.path.dirname(os.path.realpath(shutil.which("buddy-cli")))
-    v1, v2 = (
-        ("--runner-so", f"{bin_dir}/buddy-cli-test-runner-v{v}.so")
-        for v in (1, 2)
+    text_runner, file_runner = (
+        ("--runner-so", f"{bin_dir}/buddy-cli-test-runner-{kind}.so")
+        for kind in ("text", "file")
     )
     # The runner gets the path as given and runs in the caller's directory.
     os.mkdir(f"{d}/caller")
-    # CHECK: absolute: rc=0 v2 prompt=x output=/abs/o.mp4
-    cli("absolute", *video, *v2, *prompt, "--output", "/abs/o.mp4")
-    # CHECK: relative: rc=0 v2 prompt=x output=sub/o.mp4
+    # CHECK: absolute: rc=0 file prompt=x output=/abs/o.mp4
+    cli("absolute", *video, *file_runner, *prompt, "--output", "/abs/o.mp4")
+    # CHECK: relative: rc=0 file prompt=x output=sub/o.mp4
     relative = ("--output", "sub/o.mp4")
-    cli("relative", *video, *v2, *prompt, *relative, cwd=f"{d}/caller")
+    cli("relative", *video, *file_runner, *prompt, *relative, cwd=f"{d}/caller")
     # CHECK: written: sub/o.mp4
     print(
         "written:",
@@ -81,11 +81,10 @@ with tempfile.TemporaryDirectory() as d:
         ),
         flush=True,
     )
-    # Both versions of the plugin interface run other models; a model that
-    # writes a file needs a runner that knows RunConfig::outputPath.
-    # CHECK: plain v1: rc=0 v1 prompt=x
-    cli("plain v1", *plain, *v1, *prompt)
-    # CHECK: plain v2: rc=0 v2 prompt=x output={{$}}
-    cli("plain v2", *plain, *v2, *prompt)
-    # CHECK: file v1: rc=1 {{.*}}buddy_create_inference_runner_v2
-    cli("file v1", *video, *v1, *out, *prompt)
+    # The manifest says which of the two kinds of runners is needed.
+    # CHECK: text: rc=0 text prompt=x
+    cli("text", *plain, *text_runner, *prompt)
+    # CHECK: not a file runner: rc=1 {{.*}}buddy_create_file_output_runner_v1
+    cli("not a file runner", *video, *text_runner, *out, *prompt)
+    # CHECK: not a text runner: rc=1 {{.*}}buddy_create_inference_runner_v1
+    cli("not a text runner", *plain, *file_runner, *prompt)

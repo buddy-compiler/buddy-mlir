@@ -109,8 +109,7 @@ struct RunConfig {
   /// File to write, for runners whose result is a file (a video). Relative
   /// paths are relative to the working directory of the caller. buddy-cli
   /// only passes it to packages whose manifest says `output = "file"`.
-  /// Since v2 of the plugin interface: a runner that reads it exports the v2
-  /// functions (see CreateInferenceRunnerFn).
+  /// Only for file output runners (see CreateInferenceRunnerFn).
   std::string outputPath;
 };
 
@@ -128,18 +127,15 @@ public:
   virtual void run(const RunConfig &cfg) = 0;
 };
 
-/// Functions a runner plugin exports:
-///   buddy_create_inference_runner_v<N>, buddy_destroy_inference_runner_v<N>
+/// Functions a runner plugin exports, by the kind of its package:
+///   buddy_{create,destroy}_inference_runner_v1
+///   buddy_{create,destroy}_file_output_runner_v1   (output = "file")
 ///
-/// Plugins and buddy-cli are built separately, and a buddy-cli that is older
-/// than the plugin passes a RunConfig without the newest fields. N states the
-/// RunConfig the runner needs:
-///   v1: the fields before outputPath
-///   v2: also outputPath
-/// buddy-cli runs both. Export only the version the runner needs: a buddy-cli
-/// that does not know it then refuses the plugin instead of passing a RunConfig
-/// that is too short. New fields go at the end of RunConfig and get a new
-/// version.
+/// Plugins and buddy-cli are built separately. A buddy-cli that is older than
+/// RunConfig::outputPath does not know the second pair and refuses the plugin,
+/// instead of passing a RunConfig without the field. For the same reason a
+/// runner that needs a field added later exports a new version (_v2) of its
+/// pair. New fields go at the end of RunConfig.
 using CreateInferenceRunnerFn = InferenceRunner *(*)();
 using DestroyInferenceRunnerFn = void (*)(InferenceRunner *);
 
