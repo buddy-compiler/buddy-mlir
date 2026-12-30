@@ -81,6 +81,13 @@ token, one pass over the 128 x 128 state decays it and computes its
 prediction of v, a second one adds the update and computes the output; the
 state is updated in place.
 
+For verification batches of two to four rows, the RVV dense kernels reuse
+the decode weight tiles and preserve each row's accumulation order. The
+MoE matrix-engine kernels share an activation block across experts.
+Verification GDR and convolution kernels read the incoming recurrent
+state without updating it. A separate GDR kernel applies the accepted
+rows to the persistent state.
+
 The MoE blocks run on the matrix engine in prefill and decode (`"moe_ime"`
 of the spec, with `"prefill_ime"`): the experts' weights (and the shared
 expert, one more expert of the block, weighted by the sigmoid of its gate,
