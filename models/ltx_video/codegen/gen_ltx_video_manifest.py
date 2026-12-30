@@ -82,7 +82,7 @@ def gen_manifest(spec, abi, runner_library, deps=(), version="0.1.0"):
         "text_params_bytes": abi["text_params_bytes"],
         "params_sample_sha256": abi["params_sample_sha256"],
         "text_params_sample_sha256": abi["text_params_sample_sha256"],
-        "weights_marker": abi["weights_marker"],
+        "model_abi_marker": abi["model_abi_marker"],
         "text_layers": abi["text_layers"],
         "vocabulary": abi["vocabulary"],
         **section_attrs(abi),

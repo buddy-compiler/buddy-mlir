@@ -80,8 +80,9 @@ disk, December 2026):
 From a disk the first run also reads the 14.6 GB of weights.
 
 The `.rax`, the libraries and the `.data` files belong together: with those of
-another build the run stops with an error. The check reads 1024 pages of each
-weight file; `sha256sum -c SHA256SUMS` in the package finds damaged files.
+another build (other weights, video size or cores) the run stops with an error
+before it computes anything. The check reads 1024 pages of each weight file;
+`sha256sum -c SHA256SUMS` in the package finds damaged files.
 
 The matrix kernels use the TCM of the A100 cores when they get it. Without it
 (another process holds it, or fewer than 8 threads) the results are the same
@@ -125,6 +126,8 @@ and a DiT block takes 3 to 4 times as long.
 
 - `tests/Python/test_ltx_video.py` and `test_ltx_video_kernels.py` (in
   `check-buddy`): the manifest, the lowering of the kernels.
+- `tests/Runtime/ltx/LtxPackageTest.cpp` (in `check-buddy`): a model library
+  of another build is refused, the output files are written together.
 - `tests/run_kernel_test.sh`: the kernels against scalar C++ code under qemu:
   the RVV kernels at VLEN 128 to 1024, those for the matrix engine with a
   function in place of its instruction, with and without a TCM.

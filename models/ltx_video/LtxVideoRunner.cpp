@@ -67,6 +67,7 @@
 #define STBI_NO_LINEAR
 #include "stb_image.h"
 
+#include "buddy/runtime/models/LtxPackage.h"
 #include "buddy/runtime/models/LtxPicture.h"
 
 namespace buddy {
@@ -76,9 +77,8 @@ namespace {
 
 namespace fs = std::filesystem;
 
-[[noreturn]] void fail(const std::string &message) {
-  throw std::runtime_error("LtxVideoRunner: " + message);
-}
+using ltx::fail;
+using ltx::PendingFile;
 
 class Timer {
 public:
@@ -317,42 +317,6 @@ void dump(const std::string &name, const float *data, size_t n) {
     fail("cannot write " + path.string());
 }
 
-/// A file that appears under its name only when it is complete.
-class PendingFile {
-public:
-  explicit PendingFile(fs::path target) : target_(std::move(target)) {
-    temporary_ = target_;
-    temporary_.replace_filename("." + target_.stem().string() + "." +
-                                std::to_string(::getpid()) + ".part" +
-                                target_.extension().string());
-    const int fd = ::open(temporary_.c_str(),
-                          O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0)
-      fail("cannot write to " + target_.string() + ": " + std::strerror(errno));
-    ::close(fd);
-  }
-  PendingFile(const PendingFile &) = delete;
-  PendingFile &operator=(const PendingFile &) = delete;
-  ~PendingFile() {
-    std::error_code ignored;
-    if (!committed_)
-      fs::remove(temporary_, ignored);
-  }
-  const fs::path &temporary() const { return temporary_; }
-  const fs::path &target() const { return target_; }
-  void commit() {
-    std::error_code ec;
-    fs::rename(temporary_, target_, ec);
-    if (ec)
-      fail("cannot create " + target_.string() + ": " + ec.message());
-    committed_ = true;
-  }
-
-private:
-  fs::path target_, temporary_;
-  bool committed_ = false;
-};
-
 /// Runs the packaged ffmpeg: `input` goes to its standard input or, if `output`
 /// is given, that many bytes come from its standard output.
 void runFfmpeg(const std::string &ffmpeg, std::vector<std::string> args,
@@ -380,7 +344,12 @@ void runFfmpeg(const std::string &ffmpeg, std::vector<std::string> args,
   }
   ::close(fds[theirs]);
   // A dead encoder must be reported, not kill this process.
-  auto *previous = std::signal(SIGPIPE, SIG_IGN);
+  // Only this thread blocks the signal: other threads of the process keep
+  // their handling of it.
+  sigset_t pipeSignal, before;
+  sigemptyset(&pipeSignal);
+  sigaddset(&pipeSignal, SIGPIPE);
+  ::pthread_sigmask(SIG_BLOCK, &pipeSignal, &before);
   const size_t size = input ? input->size() : output->size();
   size_t at = 0;
   while (at < size) {
@@ -388,6 +357,11 @@ void runFfmpeg(const std::string &ffmpeg, std::vector<std::string> args,
                             : ::read(fds[ours], output->data() + at, size - at);
     if (n < 0 && errno == EINTR)
       continue;
+    if (n < 0 && errno == EPIPE) {
+      // The signal of this write is pending: take it.
+      const timespec now{};
+      ::sigtimedwait(&pipeSignal, nullptr, &now);
+    }
     if (n <= 0)
       break;
     at += size_t(n);
@@ -396,7 +370,7 @@ void runFfmpeg(const std::string &ffmpeg, std::vector<std::string> args,
   int status = 0;
   while (::waitpid(child, &status, 0) < 0 && errno == EINTR)
     ;
-  std::signal(SIGPIPE, previous);
+  ::pthread_sigmask(SIG_SETMASK, &before, nullptr);
   if (WIFEXITED(status) && WEXITSTATUS(status) == 127)
     fail("cannot run the encoder " + ffmpeg);
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || at != size)
@@ -691,6 +665,7 @@ void LtxVideoRunner::run(const RunConfig &cfg) {
 #ifdef __GLIBC__
   // The model allocates buffers of up to hundreds of MB for every layer. Keep
   // them in the process: to map each anew costs a quarter of its run time.
+  // This holds for the whole process and stays (LtxVideoRunner.h).
   ::mallopt(M_MMAP_MAX, 0);
   ::mallopt(M_TRIM_THRESHOLD, 1 << 30);
   ::mallopt(M_ARENA_MAX, 1);
@@ -799,14 +774,7 @@ void LtxVideoRunner::run(const RunConfig &cfg) {
     for (const std::string &dep : m.dependentSoPaths)
       if (!::dlopen(dep.c_str(), RTLD_NOW | RTLD_GLOBAL))
         fail("cannot load " + dep + ": " + ::dlerror());
-    // The library stays loaded: its thread pool outlives this call.
-    void *model = ::dlopen(m.soPath.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!model)
-      fail("cannot load the model " + m.soPath + ": " + ::dlerror());
-    if (!::dlsym(model, attr(m, "weights_marker").c_str()))
-      fail("the model library " + m.soPath +
-           " was built for other weights: "
-           "take the .rax, the libraries and the .data files from one package");
+    void *model = ltx::openModel(m.soPath, attr(m, "model_abi_marker"));
     const auto prepare = symbol<PrepareFn>(model, "dit_prepare");
     const auto block = symbol<BlockFn>(model, "dit_block");
     const auto final = symbol<FinalFn>(model, "dit_final");
@@ -1085,8 +1053,7 @@ void LtxVideoRunner::run(const RunConfig &cfg) {
       fail("cannot write " + record.target().string());
     }
   }
-  record.commit();
-  video.commit(); // last: its presence means that everything succeeded
+  ltx::commitTogether(record, video);
 
   std::fprintf(stderr,
                "[ltx-video] prompt %.1f s, picture %.1f s, DiT %.1f s, "
