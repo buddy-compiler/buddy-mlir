@@ -1,4 +1,4 @@
-# ===- gen_ltx_video_manifest.py - RHAL manifest of LTX-Video ------------===//
+# ===- gen_ltx_video_manifest.py - RHAL manifest of LTX-Video -------------===//
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
