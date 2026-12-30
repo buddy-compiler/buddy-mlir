@@ -79,6 +79,10 @@ disk, December 2026):
 
 From a disk the first run also reads the 14.6 GB of weights.
 
+The `.rax`, the libraries and the `.data` files belong together: with those of
+another build the run stops with an error. The check reads 1024 pages of each
+weight file; `sha256sum -c SHA256SUMS` in the package finds damaged files.
+
 The matrix kernels use the TCM of the A100 cores when they get it. Without it
 (another process holds it, or fewer than 8 threads) the results are the same
 and a DiT block takes 3 to 4 times as long.

@@ -10,6 +10,7 @@ import tempfile
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
 sys.path.insert(0, os.path.join(ROOT, "models/ltx_video/codegen"))
 from gen_ltx_video_manifest import gen_manifest  # noqa: E402
+from import_ltx_video import sample_sha256, weights_marker  # noqa: E402
 
 SPEC = {
     "model_id": "ltx",
@@ -48,6 +49,9 @@ ABI = {
     "text_tokens": 256,
     "params_bytes": 4096 * 6,
     "text_params_bytes": 4096 * 5,
+    "params_sample_sha256": "0" * 64,
+    "text_params_sample_sha256": "1" * 64,
+    "weights_marker": "ltx_weights_0",
     "text_layers": 2,
     "vocabulary": 32128,
     "latent_mean": [0.0] * 128,
@@ -81,4 +85,24 @@ print(
     "ai cores:",
     'ai_cores = "spacemit_k3"' in ime,
     'ai_cores = "none"' in text,
+)
+
+# The runner compares a digest of the weights with that of the import: another
+# order of the same numbers has to give another one.
+with tempfile.TemporaryDirectory() as d:
+    samples = []
+    for name, first in (("a", b"xy"), ("b", b"yx"), ("c", b"xy")):
+        with open(f"{d}/{name}", "wb") as f:
+            f.write(first * 5000)
+        samples.append(sample_sha256(f"{d}/{name}"))
+a, b, c = samples
+# CHECK: weights: True True True
+print(
+    "weights:", a == c, a != b, weights_marker([a, b]) != weights_marker([b, a])
+)
+# CHECK: manifest: True True
+print(
+    "manifest:",
+    f'params_sample_sha256 = "{"0" * 64}"' in text,
+    'weights_marker = "ltx_weights_0"' in text,
 )
