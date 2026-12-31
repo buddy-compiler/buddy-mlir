@@ -17,6 +17,7 @@
 #ifndef BUDDY_TOOLS_BUDDY_SERVER_SERVERMODELPLUGINHANDLE_H
 #define BUDDY_TOOLS_BUDDY_SERVER_SERVERMODELPLUGINHANDLE_H
 
+#include "ServerModelLibrary.h"
 #include "buddy/runtime/core/ServerModelABI.h"
 
 #include <condition_variable>
@@ -82,7 +83,7 @@ private:
   void acquireCall() const;
   void releaseCall() const;
 
-  void *library = nullptr;
+  ServerModelLibrary library;
   const BuddyServerModelDescriptorV1 *descriptor = nullptr;
   void *model = nullptr;
   std::string pluginPath;
