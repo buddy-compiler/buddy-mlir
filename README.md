@@ -251,8 +251,8 @@ builds LLVM and buddy_mlir, and writes artifacts to:
 - `./build-docker/x86_64/buddy/<py_tag>-abi3/<buddy_hash>/target`
 - `./build-docker/riscv64/buddy/<py_tag>-abi3/<buddy_hash>/target`
 
-See the [manylinux build workflow](.github/workflows/build-manylinux.yml) for the
-current build and release steps.
+See the [release workflow](.github/workflows/release.yml) for the current build
+and release steps.
 
 Install and test the wheel:
 

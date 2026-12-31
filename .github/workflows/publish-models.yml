@@ -100,13 +100,11 @@ jobs:
     steps:
       - name: Prepare runner paths
         # Persistent caches live outside the workspace so actions/checkout's
-        # clean does not wipe them. Use the same LLVM source path as
-        # TestBuild.yml (x64) so the existing clone is reused.
+        # clean does not wipe them.
         run: |
           set -euo pipefail
           echo "CACHE_ROOT=$HOME/buddy-rax-cache" >> "$GITHUB_ENV"
-          echo "LLVM_SRC=$HOME/actions-runner/workspace/llvm-project" >> "$GITHUB_ENV"
-          mkdir -p "$HOME/buddy-rax-cache" "$HOME/actions-runner/workspace"
+          mkdir -p "$HOME/buddy-rax-cache"
 
       - name: Checkout revision
         uses: actions/checkout@v6
@@ -115,18 +113,8 @@ jobs:
           submodules: 'false'
           fetch-depth: 0
 
-      - name: Checkout LLVM submodule
-        uses: ./.github/actions/checkout_llvm
-        with:
-          llvm-src: ${{ env.LLVM_SRC }}
-
-      - name: Link cached LLVM source
-        # `make host` reads llvm/llvm; a symlink keeps source mtimes stable so
-        # incremental CMake/Ninja builds reuse the persistent build tree.
-        run: |
-          set -euo pipefail
-          rm -rf llvm
-          ln -s "$LLVM_SRC" llvm
+      - name: Checkout LLVM source
+        uses: ./.github/actions/checkout-llvm
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2

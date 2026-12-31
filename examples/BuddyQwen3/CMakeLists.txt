@@ -1,8 +1,3 @@
-# Define bufferize options as variables to avoid CMake quote parsing issues
-set(BUFFERIZE_FULL_OPTS "unknown-type-conversion=identity-layout-map function-boundary-type-conversion=identity-layout-map bufferize-function-boundaries")
-set(BUFFERIZE_SIMPLE_OPTS "bufferize-function-boundaries")
-set(TOSA_PIPELINE "builtin.module(func.func(tosa-to-linalg-named),func.func(tosa-to-linalg),func.func(tosa-to-tensor),func.func(tosa-to-arith))")
-
 # Detect RISC-V Vector (RVV) platform
 # Use HAVE_LOCAL_RVV from check_simd.cmake which is already called in the main CMakeLists.txt
 if(HAVE_LOCAL_RVV)
@@ -21,230 +16,202 @@ else()
   set(LLC_RISCV_ATTRS "-mcpu=native")
 endif()
 
+set(QWEN3_LAYER_PARTITIONED_DIR ${CMAKE_CURRENT_BINARY_DIR}/layer_partitioned)
+# Template partitioning of Qwen3-0.6B produces four templates per graph.
+set(QWEN3_TEMPLATE_IDS 0 1 2 3)
+
+function(qwen3_add_forward_object output input)
+  add_custom_command(
+    OUTPUT ${output}
+    COMMAND ${BUDDY_BINARY_DIR}/buddy-opt ${input}
+              -expand-strided-metadata
+              -canonicalize
+              -cse
+              -memref-expand
+              -arith-expand
+              -convert-vector-to-llvm
+              -convert-arith-to-llvm
+              -finalize-memref-to-llvm
+              -convert-scf-to-cf
+              -convert-cf-to-llvm
+              -llvm-request-c-wrappers
+              -convert-openmp-to-llvm
+              -convert-arith-to-llvm
+              -convert-math-to-llvm
+              -convert-math-to-libm
+              -convert-func-to-llvm
+              -reconcile-unrealized-casts |
+          ${LLVM_TOOLS_BINARY_DIR}/mlir-translate -mlir-to-llvmir |
+          ${LLVM_TOOLS_BINARY_DIR}/llvm-as |
+          ${LLVM_TOOLS_BINARY_DIR}/llc ${LLC_RISCV_ATTRS} -filetype=obj -relocation-model=pic -O3
+            -o ${output}
+    DEPENDS ${input} buddy-opt ${LLVM_TOOLS_BINARY_DIR}/mlir-translate
+            ${LLVM_TOOLS_BINARY_DIR}/llvm-as ${LLVM_TOOLS_BINARY_DIR}/llc
+    COMMENT "Building ${output}"
+    VERBATIM
+  )
+endfunction()
+
+function(qwen3_add_prefill_object output input)
+  add_custom_command(
+    OUTPUT ${output}
+    COMMAND ${BUDDY_BINARY_DIR}/buddy-opt ${input}
+              -simplify-tosa-reshape |
+            ${LLVM_TOOLS_BINARY_DIR}/mlir-opt
+              -pass-pipeline "builtin.module(func.func(tosa-to-linalg-named),func.func(tosa-to-linalg),func.func(tosa-to-tensor),func.func(tosa-to-arith))" |
+            ${BUDDY_BINARY_DIR}/buddy-opt
+              -eliminate-empty-tensors
+              -empty-tensor-to-alloc-tensor
+              -convert-elementwise-to-linalg
+              -one-shot-bufferize=bufferize-function-boundaries
+              -expand-strided-metadata
+              -ownership-based-buffer-deallocation
+              -canonicalize
+              -buffer-deallocation-simplification
+              -bufferization-lower-deallocations
+              -cse
+              -canonicalize
+              -optimize-allocation-liveness
+              -matmul-vectorization-blis
+              -batchmatmul-optimize
+              -batchmatmul-transpose-b-vectorization
+              -convert-linalg-to-affine-loops
+              -affine-parallelize
+              -convert-vector-to-scf
+              -lower-affine
+              -convert-scf-to-openmp=num-threads=48
+              -cse
+              -memref-expand
+              -arith-expand
+              -convert-vector-to-llvm
+              -convert-arith-to-llvm
+              -finalize-memref-to-llvm
+              -convert-scf-to-cf
+              -convert-cf-to-llvm
+              -llvm-request-c-wrappers
+              -convert-openmp-to-llvm
+              -convert-arith-to-llvm
+              -convert-math-to-llvm
+              -convert-math-to-libm
+              -convert-func-to-llvm
+              -reconcile-unrealized-casts |
+          ${LLVM_TOOLS_BINARY_DIR}/mlir-translate -mlir-to-llvmir |
+          ${LLVM_TOOLS_BINARY_DIR}/llvm-as |
+          ${LLVM_TOOLS_BINARY_DIR}/llc ${LLC_RISCV_ATTRS} -filetype=obj -relocation-model=pic -O3
+            -o ${output}
+    DEPENDS ${input} buddy-opt ${LLVM_TOOLS_BINARY_DIR}/mlir-opt
+            ${LLVM_TOOLS_BINARY_DIR}/mlir-translate ${LLVM_TOOLS_BINARY_DIR}/llvm-as
+            ${LLVM_TOOLS_BINARY_DIR}/llc
+    COMMENT "Building ${output}"
+    VERBATIM
+  )
+endfunction()
+
+function(qwen3_add_decode_object output input)
+  add_custom_command(
+    OUTPUT ${output}
+    COMMAND ${BUDDY_BINARY_DIR}/buddy-opt ${input}
+              -simplify-tosa-reshape
+              -simplify-tosa-matmul-scalar |
+            ${LLVM_TOOLS_BINARY_DIR}/mlir-opt
+              -pass-pipeline "builtin.module(func.func(tosa-to-linalg-named),func.func(tosa-to-linalg),func.func(tosa-to-tensor),func.func(tosa-to-arith))" |
+            ${BUDDY_BINARY_DIR}/buddy-opt
+              -eliminate-empty-tensors
+              -empty-tensor-to-alloc-tensor
+              -convert-elementwise-to-linalg
+              -one-shot-bufferize=bufferize-function-boundaries
+              -expand-strided-metadata
+              -ownership-based-buffer-deallocation
+              -canonicalize
+              -buffer-deallocation-simplification
+              -bufferization-lower-deallocations
+              -cse
+              -canonicalize
+              -optimize-allocation-liveness
+              -eliminate-memref-copy
+              -assume-tight-memref-layout
+              -staticize-memref-layout
+              -matmul-vectorization-decode=vector-size=128
+              -batch-matmul-vectorization-decode=vector-size=128
+              -batchmatmul-transpose-b-vectorization=vector-size=16
+              -convert-linalg-to-affine-loops
+              -convert-vector-to-scf
+              -lower-affine
+              -convert-scf-to-openmp=${OPENMP_NUM_THREADS}
+              -cse
+              -memref-expand
+              -arith-expand
+              -convert-vector-to-llvm
+              -convert-arith-to-llvm
+              -finalize-memref-to-llvm
+              -convert-scf-to-cf
+              -convert-cf-to-llvm
+              -llvm-request-c-wrappers
+              -convert-openmp-to-llvm
+              -convert-arith-to-llvm
+              -convert-math-to-llvm
+              -convert-math-to-libm
+              -convert-func-to-llvm
+              -reconcile-unrealized-casts |
+          ${LLVM_TOOLS_BINARY_DIR}/mlir-translate -mlir-to-llvmir |
+          ${LLVM_TOOLS_BINARY_DIR}/llvm-as |
+          ${LLVM_TOOLS_BINARY_DIR}/llc ${LLC_RISCV_ATTRS} -filetype=obj -relocation-model=pic -O3
+            -o ${output}
+    DEPENDS ${input} buddy-opt ${LLVM_TOOLS_BINARY_DIR}/mlir-opt
+            ${LLVM_TOOLS_BINARY_DIR}/mlir-translate ${LLVM_TOOLS_BINARY_DIR}/llvm-as
+            ${LLVM_TOOLS_BINARY_DIR}/llc
+    COMMENT "Building ${output}"
+    VERBATIM
+  )
+endfunction()
+
+set(QWEN3_IMPORT_OUTPUTS
+  ${QWEN3_LAYER_PARTITIONED_DIR}/forward_prefill.mlir
+  ${QWEN3_LAYER_PARTITIONED_DIR}/forward_decode.mlir
+  ${CMAKE_CURRENT_BINARY_DIR}/arg0_0_6b.data
+)
+foreach(kind prefill decode)
+  foreach(id ${QWEN3_TEMPLATE_IDS})
+    list(APPEND QWEN3_IMPORT_OUTPUTS
+      ${QWEN3_LAYER_PARTITIONED_DIR}/subgraph0_${kind}${id}.mlir)
+  endforeach()
+endforeach()
+
 add_custom_command(
-  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/forward_prefill_0_6b.mlir
-          ${CMAKE_CURRENT_BINARY_DIR}/subgraph0_prefill_0_6b.mlir
-          ${CMAKE_CURRENT_BINARY_DIR}/forward_decode_0_6b.mlir
-          ${CMAKE_CURRENT_BINARY_DIR}/subgraph0_decode_0_6b.mlir
-          ${CMAKE_CURRENT_BINARY_DIR}/arg0_0_6b.data
+  OUTPUT ${QWEN3_IMPORT_OUTPUTS}
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/import_qwen3.py
           --output-dir ${CMAKE_CURRENT_BINARY_DIR}
           --precision f32
   DEPENDS ${BUDDY_PYTHON_IMPORT_DEPENDS}
-  COMMENT "Generating forward_prefill.mlir, subgraph0_prefill.mlir and arg0.data..."
+          ${CMAKE_CURRENT_SOURCE_DIR}/import_qwen3.py
+  COMMENT "Generating partitioned Qwen3 MLIR and arg0.data..."
 )
 
-add_custom_command(
-  OUTPUT forward_prefill_0_6b.o
-  COMMAND ${BUDDY_BINARY_DIR}/buddy-opt ${CMAKE_CURRENT_BINARY_DIR}/forward_prefill_0_6b.mlir
-            -simplify-tosa-reshape |
-          ${LLVM_TOOLS_BINARY_DIR}/mlir-opt
-            -pass-pipeline ${TOSA_PIPELINE} |
-          ${BUDDY_BINARY_DIR}/buddy-opt
-            -eliminate-empty-tensors
-            -empty-tensor-to-alloc-tensor
-            -one-shot-bufferize=${BUFFERIZE_SIMPLE_OPTS}
-            -expand-strided-metadata
-            -ownership-based-buffer-deallocation
-            -canonicalize
-            -buffer-deallocation-simplification
-            -bufferization-lower-deallocations
-            -cse
-            -canonicalize
-            -optimize-allocation-liveness
-            -matmul-vectorization-blis
-            -batchmatmul-optimize
-            -convert-linalg-to-affine-loops
-            -affine-parallelize
-            -convert-vector-to-scf
-            -lower-affine
-            -convert-scf-to-openmp=${OPENMP_NUM_THREADS}
-            -memref-expand
-            -arith-expand
-            -convert-vector-to-llvm
-            -convert-arith-to-llvm
-            -finalize-memref-to-llvm
-            -convert-scf-to-cf
-            -convert-cf-to-llvm
-            -llvm-request-c-wrappers
-            -convert-openmp-to-llvm
-            -convert-arith-to-llvm
-            -convert-math-to-llvm
-            -convert-math-to-libm
-            -convert-func-to-llvm
-            -reconcile-unrealized-casts |
-        ${LLVM_TOOLS_BINARY_DIR}/mlir-translate -mlir-to-llvmir |
-        ${LLVM_TOOLS_BINARY_DIR}/llvm-as |
-        ${LLVM_TOOLS_BINARY_DIR}/llc ${LLC_RISCV_ATTRS} -filetype=obj -relocation-model=pic -O3
-          -o ${CMAKE_CURRENT_BINARY_DIR}/forward_prefill_0_6b.o
-  DEPENDS buddy-opt ${CMAKE_CURRENT_BINARY_DIR}/forward_prefill_0_6b.mlir
-  COMMENT "Building forward_prefill.o "
-  VERBATIM)
+set(QWEN3_OBJECTS)
+foreach(kind prefill decode)
+  qwen3_add_forward_object(
+    ${QWEN3_LAYER_PARTITIONED_DIR}/forward_${kind}.o
+    ${QWEN3_LAYER_PARTITIONED_DIR}/forward_${kind}.mlir
+  )
+  list(APPEND QWEN3_OBJECTS
+    ${QWEN3_LAYER_PARTITIONED_DIR}/forward_${kind}.o)
+  foreach(id ${QWEN3_TEMPLATE_IDS})
+    set(input ${QWEN3_LAYER_PARTITIONED_DIR}/subgraph0_${kind}${id}.mlir)
+    set(output ${QWEN3_LAYER_PARTITIONED_DIR}/subgraph0_${kind}${id}.o)
+    if("${kind}" STREQUAL "prefill")
+      qwen3_add_prefill_object(${output} ${input})
+    else()
+      qwen3_add_decode_object(${output} ${input})
+    endif()
+    list(APPEND QWEN3_OBJECTS ${output})
+  endforeach()
+endforeach()
 
-add_custom_command(
-    OUTPUT subgraph_prefill_0_6b.o
-    COMMAND ${BUDDY_BINARY_DIR}/buddy-opt ${CMAKE_CURRENT_BINARY_DIR}/subgraph0_prefill_0_6b.mlir
-              -simplify-tosa-reshape |
-            ${LLVM_TOOLS_BINARY_DIR}/mlir-opt
-              -pass-pipeline ${TOSA_PIPELINE} |
-            ${BUDDY_BINARY_DIR}/buddy-opt
-            -eliminate-empty-tensors
-            -empty-tensor-to-alloc-tensor
-            -convert-elementwise-to-linalg
-            -one-shot-bufferize=${BUFFERIZE_SIMPLE_OPTS}
-            -expand-strided-metadata
-            -ownership-based-buffer-deallocation
-            -canonicalize
-            -buffer-deallocation-simplification
-            -bufferization-lower-deallocations
-            -cse
-            -canonicalize
-            -optimize-allocation-liveness
-            -matmul-vectorization-blis
-            -batchmatmul-optimize
-            -batchmatmul-transpose-b-vectorization
-            -convert-linalg-to-affine-loops
-            -affine-parallelize
-            -convert-vector-to-scf
-            -lower-affine
-            -convert-scf-to-openmp=num-threads=48
-            -cse
-            -memref-expand
-            -arith-expand
-            -convert-vector-to-llvm
-            -convert-arith-to-llvm
-            -finalize-memref-to-llvm
-            -convert-scf-to-cf
-            -convert-cf-to-llvm
-            -llvm-request-c-wrappers
-            -convert-openmp-to-llvm
-            -convert-arith-to-llvm
-            -convert-math-to-llvm
-            -convert-math-to-libm
-            -convert-func-to-llvm
-            -reconcile-unrealized-casts |
-          ${LLVM_TOOLS_BINARY_DIR}/mlir-translate -mlir-to-llvmir |
-          ${LLVM_TOOLS_BINARY_DIR}/llvm-as |
-          ${LLVM_TOOLS_BINARY_DIR}/llc ${LLC_RISCV_ATTRS} -filetype=obj -relocation-model=pic -O3
-            -o ${CMAKE_CURRENT_BINARY_DIR}/subgraph_prefill_0_6b.o
-    DEPENDS buddy-opt ${CMAKE_CURRENT_BINARY_DIR}/subgraph0_prefill_0_6b.mlir
-    COMMENT "Building subgraph_prefill.o "
-    VERBATIM)
-
-add_custom_command(
-  OUTPUT forward_decode_0_6b.o
-  COMMAND ${BUDDY_BINARY_DIR}/buddy-opt ${CMAKE_CURRENT_BINARY_DIR}/forward_decode_0_6b.mlir
-            -simplify-tosa-reshape |
-          ${LLVM_TOOLS_BINARY_DIR}/mlir-opt
-            -pass-pipeline ${TOSA_PIPELINE} |
-          ${BUDDY_BINARY_DIR}/buddy-opt
-            -eliminate-empty-tensors
-            -empty-tensor-to-alloc-tensor
-            -one-shot-bufferize=${BUFFERIZE_SIMPLE_OPTS}
-            -expand-strided-metadata
-            -ownership-based-buffer-deallocation
-            -canonicalize
-            -buffer-deallocation-simplification
-            -bufferization-lower-deallocations
-            -cse
-            -canonicalize
-            -optimize-allocation-liveness
-            -matmul-vectorization-blis
-            -batchmatmul-optimize
-            -convert-linalg-to-affine-loops
-            -affine-parallelize
-            -convert-vector-to-scf
-            -lower-affine
-            -convert-scf-to-openmp=${OPENMP_NUM_THREADS}
-            -memref-expand
-            -arith-expand
-            -convert-vector-to-llvm
-            -convert-arith-to-llvm
-            -finalize-memref-to-llvm
-            -convert-scf-to-cf
-            -convert-cf-to-llvm
-            -llvm-request-c-wrappers
-            -convert-openmp-to-llvm
-            -convert-arith-to-llvm
-            -convert-math-to-llvm
-            -convert-math-to-libm
-            -convert-func-to-llvm
-            -reconcile-unrealized-casts |
-        ${LLVM_TOOLS_BINARY_DIR}/mlir-translate -mlir-to-llvmir |
-        ${LLVM_TOOLS_BINARY_DIR}/llvm-as |
-        ${LLVM_TOOLS_BINARY_DIR}/llc ${LLC_RISCV_ATTRS} -filetype=obj -relocation-model=pic -O3
-          -o ${CMAKE_CURRENT_BINARY_DIR}/forward_decode_0_6b.o
-  DEPENDS buddy-opt ${CMAKE_CURRENT_BINARY_DIR}/forward_decode_0_6b.mlir
-  COMMENT "Building forward_decode.o "
-  VERBATIM)
-
-add_custom_command(
-    OUTPUT subgraph_decode_0_6b.o
-    COMMAND ${BUDDY_BINARY_DIR}/buddy-opt ${CMAKE_CURRENT_BINARY_DIR}/subgraph0_decode_0_6b.mlir
-              -simplify-tosa-reshape
-              -simplify-tosa-matmul-scalar |
-            ${LLVM_TOOLS_BINARY_DIR}/mlir-opt
-              -pass-pipeline ${TOSA_PIPELINE} |
-            ${BUDDY_BINARY_DIR}/buddy-opt
-            -eliminate-empty-tensors
-            -empty-tensor-to-alloc-tensor
-            -convert-elementwise-to-linalg
-            -one-shot-bufferize=${BUFFERIZE_SIMPLE_OPTS}
-            -expand-strided-metadata
-            -ownership-based-buffer-deallocation
-            -canonicalize
-            -buffer-deallocation-simplification
-            -bufferization-lower-deallocations
-            -cse
-            -canonicalize
-            -optimize-allocation-liveness
-            -eliminate-memref-copy
-            -assume-tight-memref-layout
-            -staticize-memref-layout
-            -matmul-vectorization-decode=vector-size=128
-            -batch-matmul-vectorization-decode=vector-size=128
-            -batchmatmul-transpose-b-vectorization=vector-size=16
-            -convert-linalg-to-affine-loops
-            -convert-vector-to-scf
-            -lower-affine
-            -convert-scf-to-openmp=${OPENMP_NUM_THREADS}
-            -cse
-            -memref-expand
-            -arith-expand
-            -convert-vector-to-llvm
-            -convert-arith-to-llvm
-            -finalize-memref-to-llvm
-            -convert-scf-to-cf
-            -convert-cf-to-llvm
-            -llvm-request-c-wrappers
-            -convert-openmp-to-llvm
-            -convert-arith-to-llvm
-            -convert-math-to-llvm
-            -convert-math-to-libm
-            -convert-func-to-llvm
-            -reconcile-unrealized-casts |
-          ${LLVM_TOOLS_BINARY_DIR}/mlir-translate -mlir-to-llvmir |
-          ${LLVM_TOOLS_BINARY_DIR}/llvm-as |
-          ${LLVM_TOOLS_BINARY_DIR}/llc ${LLC_RISCV_ATTRS} -filetype=obj -relocation-model=pic -O3
-            -o ${CMAKE_CURRENT_BINARY_DIR}/subgraph_decode_0_6b.o
-    DEPENDS buddy-opt ${CMAKE_CURRENT_BINARY_DIR}/subgraph0_decode_0_6b.mlir
-    COMMENT "Building subgraph_decode.o "
-    VERBATIM)
-
-
-add_library(QWEN3_0_6B STATIC forward_prefill_0_6b.o subgraph_prefill_0_6b.o forward_decode_0_6b.o subgraph_decode_0_6b.o)
-
-SET_SOURCE_FILES_PROPERTIES(
-  template.o
-  PROPERTIES
-  EXTERNAL_OBJECT true
-  GENERATED true)
-
-SET_TARGET_PROPERTIES(
+add_library(QWEN3_0_6B STATIC ${QWEN3_OBJECTS})
+set_target_properties(
   QWEN3_0_6B
   PROPERTIES
   LINKER_LANGUAGE C)
-
 
 add_executable(buddy-qwen3-0.6b-run buddy-qwen3-0.6b-main.cpp)
 

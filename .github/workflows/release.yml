@@ -1,23 +1,21 @@
 name: build-manylinux
 
 on:
-  # A pull request builds the wheels to prove the release packaging still
-  # works, and publishes nothing (like triton-riscv's Release Wheels job).
+  # A pull request only validates the release wheel when packaging,
+  # dependency, release-script, or workflow files change.  The scheduled
+  # build remains the full canary for torch/container drift.
   pull_request:
-    # A release build also runs check-buddy and uses the CI actions/patches,
-    # so only documentation/benchmark/example-only changes can be skipped.
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "benchmarks/**"
-      - "examples/**"
-      - ".agents/**"
-      - ".claude/**"
-      - "flake.nix"
-      - "flake.lock"
-      - "nix/**"
-      - "CODEOWNERS"
-      - "LICENSE"
+    paths:
+      - "requirements.txt"
+      - "pyproject.toml"
+      - "setup.py"
+      - "patches/**"
+      - "scripts/release.sh"
+      - "scripts/_release_llvm.sh"
+      - "scripts/_apply_llvm_patches.sh"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/_release_llvm.yml"
+      - ".github/actions/checkout-llvm/**"
   workflow_dispatch:
     inputs:
       bump:
@@ -30,15 +28,6 @@ on:
           - patch
           - minor
           - major
-      llvm_cache_mode:
-        description: "LLVM cache mode: cache reuses a ready install, incremental keeps the build dir, clean deletes it first."
-        required: false
-        default: incremental
-        type: choice
-        options:
-          - cache
-          - incremental
-          - clean
   schedule:
     # Sunday publishes a stable patch; the other days publish a dev prerelease.
     - cron: '30 18 * * *'
@@ -57,7 +46,6 @@ jobs:
       tag_name: ${{ steps.vars.outputs.tag_name }}
       name: ${{ steps.vars.outputs.name }}
       version: ${{ steps.vars.outputs.version }}
-      llvm_cache_mode: ${{ steps.vars.outputs.llvm_cache_mode }}
       is_prerelease: ${{ steps.vars.outputs.is_prerelease }}
       should_release: ${{ steps.vars.outputs.should_release }}
       release_id: ${{ steps.create_release.outputs.id }}
@@ -75,13 +63,10 @@ jobs:
 
           # Get bump type
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            CACHE_MODE="${{ inputs.llvm_cache_mode }}"
             BUMP="${{ inputs.bump }}"
           elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
-            CACHE_MODE="incremental"
             BUMP="dev"
           else
-            CACHE_MODE="incremental"
             if [ "$(TZ=Asia/Shanghai date +%u)" = "7" ]; then
               BUMP="patch"
             else
@@ -125,7 +110,6 @@ jobs:
           fi
 
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "llvm_cache_mode=${CACHE_MODE}" >> "$GITHUB_OUTPUT"
 
       - name: Create or refresh draft release
         id: create_release
@@ -143,15 +127,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  release_llvm:
+    uses: ./.github/workflows/_release_llvm.yml
+
   wheel:
-    needs: prepare_release
+    needs: [prepare_release, release_llvm]
     if: ${{ needs.prepare_release.outputs.should_release == 'true' }}
     name: Build (${{ matrix.arch }}, py${{ matrix.python }})
     timeout-minutes: 360
     continue-on-error: false
 
     concurrency:
-      group: buddy-mlir-manylinux-${{ matrix.arch }}-py${{ matrix.python }}-${{ needs.prepare_release.outputs.tag_name }}
+      group: buddy-mlir-manylinux-${{ github.event.number || github.ref }}-${{ matrix.arch }}-py${{ matrix.python }}-${{ needs.prepare_release.outputs.tag_name }}
       cancel-in-progress: true
 
     strategy:
@@ -165,7 +152,7 @@ jobs:
             runner: [self-hosted-docker, x64]
           - arch: riscv64
             target_arch: riscv64
-            runner: [ubuntu-24.04-riscv, rva23, xlarge]
+            runner: [rva23, xlarge]
 
     runs-on: ${{ matrix.runner }}
 
@@ -184,24 +171,34 @@ jobs:
           PY_TAG="cp${PY_NODOT}"
           PY_WHEEL_TAG="${PY_TAG}-abi3"
           BUDDY_HASH="$(git rev-parse HEAD)"
+          llvm_commit="$(git ls-tree HEAD llvm | awk '{print $3}')"
+          llvm_cache_key="release-llvm-v2-${{ matrix.arch }}-py${PY_NODOT}-${llvm_commit}"
           echo "py_tag=${PY_TAG}" >> "$GITHUB_OUTPUT"
           echo "py_wheel_tag=${PY_WHEEL_TAG}" >> "$GITHUB_OUTPUT"
           echo "buddy_hash=${BUDDY_HASH}" >> "$GITHUB_OUTPUT"
+          echo "llvm_cache_key=${llvm_cache_key}" >> "$GITHUB_OUTPUT"
           if [[ "${{ matrix.target_arch }}" == "riscv64" ]]; then
             host_build_dir="$RUNNER_TEMP/buddy-mlir-release"
-            llvm_src="$HOME/src/llvm-project"
           else
             host_build_dir="$HOME/actions-runner/workspace/buddy-mlir-release"
-            llvm_src="$HOME/actions-runner/workspace/llvm-project"
           fi
+          llvm_src="$GITHUB_WORKSPACE/llvm"
           echo "host_build_dir=${host_build_dir}" >> "$GITHUB_OUTPUT"
           echo "llvm_src=${llvm_src}" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout LLVM source
-        id: setup-llvm
-        uses: ./.github/actions/checkout_llvm
+      - name: Restore LLVM cache
+        uses: actions/cache/restore@v4
         with:
-          llvm-src: ${{ steps.vars.outputs.llvm_src }}
+          path: .cache/llvm.tar.zst
+          key: ${{ steps.vars.outputs.llvm_cache_key }}
+
+      - name: Verify LLVM cache
+        run: |
+          set -euo pipefail
+          test -f .cache/llvm.tar.zst
+
+      - name: Checkout LLVM source
+        uses: ./.github/actions/checkout-llvm
 
       - name: Build manylinux wheel in container
         env:
@@ -209,20 +206,10 @@ jobs:
           SKIP_ARCHIVE: ${{ github.event_name == 'pull_request' && '1' || '0' }}
         run: |
           set -euo pipefail
-          export LLVM_CACHE_MODE="${{ needs.prepare_release.outputs.llvm_cache_mode }}"
           export HOST_LLVM_SRC="${{ steps.vars.outputs.llvm_src }}"
           export HOST_BUILD_DIR="${{ steps.vars.outputs.host_build_dir }}"
           mkdir -p "$HOST_BUILD_DIR"
           ./scripts/release.sh "${{ steps.vars.outputs.py_tag }}" "${{ needs.prepare_release.outputs.version }}" "${{ matrix.target_arch }}"
-
-      - name: Upload wheel artifact
-        if: ${{ github.event_name == 'pull_request' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: buddy-mlir-wheel-${{ matrix.arch }}-py${{ matrix.python }}
-          path: "${{ steps.vars.outputs.host_build_dir }}/${{ matrix.target_arch }}/buddy/${{ steps.vars.outputs.py_wheel_tag }}/${{ steps.vars.outputs.buddy_hash }}/target/buddy-*.whl"
-          if-no-files-found: error
-          retention-days: 14
 
       - name: Upload release assets
         if: ${{ github.event_name != 'pull_request' }}
