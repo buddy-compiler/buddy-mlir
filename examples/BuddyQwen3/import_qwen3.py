@@ -175,10 +175,10 @@ for filename in os.listdir(partition_dir):
 
 def export_template_partitioned(graph):
     plan = build_transformer_partition_plan(graph)
-    if len(plan.templates) != 3:
+    if len(plan.templates) != 4:
         raise ValueError(
-            f"{graph._func_name}: expected 3 templates (prelude, layer, "
-            f"epilogue), got {len(plan.templates)}; update QWEN3_TEMPLATE_IDS "
+            f"{graph._func_name}: expected 4 templates, got "
+            f"{len(plan.templates)}; update QWEN3_TEMPLATE_IDS "
             "in examples/BuddyQwen3/CMakeLists.txt"
         )
     driver = TemplatePartitionedGraphDriver(graph, plan)

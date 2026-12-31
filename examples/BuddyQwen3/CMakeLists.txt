@@ -17,9 +17,8 @@ else()
 endif()
 
 set(QWEN3_LAYER_PARTITIONED_DIR ${CMAKE_CURRENT_BINARY_DIR}/layer_partitioned)
-# Template partitioning of Qwen3-0.6B produces one template each for the
-# embedding prelude, the repeated decoder layer, and the output epilogue.
-set(QWEN3_TEMPLATE_IDS 0 1 2)
+# Template partitioning of Qwen3-0.6B produces four templates per graph.
+set(QWEN3_TEMPLATE_IDS 0 1 2 3)
 
 function(qwen3_add_forward_object output input)
   add_custom_command(
