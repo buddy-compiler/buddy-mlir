@@ -151,6 +151,15 @@ jobs:
           arch: ${{ matrix.arch }}
           python: ${{ matrix.python }}
 
+      - name: Upload riscv64 buddy-cli
+        if: ${{ matrix.arch == 'riscv64' && needs.changes.outputs.cross == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: buddy-cli-riscv64
+          path: build/bin/buddy-cli
+          if-no-files-found: error
+          retention-days: 3
+
       - name: check qwen3
         if: ${{ needs.changes.outputs.cli == 'true' && matrix.arch != 'arm64' }}
         run: |
@@ -336,39 +345,32 @@ jobs:
     if: ${{ needs.changes.outputs.cross == 'true' }}
     runs-on: [rva23, xlarge]
     timeout-minutes: 360
-    env:
-      # Read-only mirror for the snapshot downloads.
-      HF_ENDPOINT: https://hf-mirror.com
-      CMAKE_GENERATOR: Ninja
     concurrency:
       group: cross-run-${{ github.event.number || github.ref }}
       cancel-in-progress: true
     steps:
-      - uses: actions/checkout@v6
-
-      - uses: ./.github/actions/checkout-llvm
-
-      - name: Build LLVM/MLIR and buddy-mlir
-        # setup-buddy, not `make host`: it carries the riscv64 OpenMP flags.
-        uses: ./.github/actions/setup-buddy
-        with:
-          arch: riscv64
-
       - uses: actions/download-artifact@v4
         with:
           name: cross-riscv64-rax
           path: cross-rax
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: buddy-cli-riscv64
+          path: buddy-cli
+
       - name: check deepseek_r1
         run: |
           set -euo pipefail
 
-          ls -l cross-rax
+          ls -l cross-rax buddy-cli
           rax=cross-rax/deepseek_r1.rax
           [ -f "$rax" ] || { echo "::error::$rax is missing"; exit 1; }
+          cli=buddy-cli/buddy-cli
+          chmod +x "$cli"
 
           # Run.  The whole output goes to the log, a human reads it: one
           # decode step is enough to show the prefill and decode paths ran,
           # which means libmlir_c_runner_utils, its own dependencies and libomp
           # loaded.
-          build/bin/buddy-cli --model "$rax" --prompt "hello" --max-tokens 1
+          "$cli" --model "$rax" --prompt "hello" --max-tokens 1
