@@ -29,6 +29,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -40,6 +41,7 @@
 #include <random>
 #include <string>
 #include <sys/mman.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 #ifdef LTX_IME
@@ -242,6 +244,14 @@ void _mlir_ciface_t_conv3d_3x4x7x128x48(MemRef<4> *, MemRef<3> *, MemRef<1> *,
                                         MemRef<4> *);
 void _mlir_ciface_t_conv3d_2x3x5x128x256(MemRef<4> *, MemRef<3> *, MemRef<1> *,
                                          MemRef<4> *);
+#ifdef LTX_IME
+void _mlir_ciface_t_conv3d_2x5x17x128x96_tcm32768(MemRef<4> *, MemRef<3> *,
+                                                  MemRef<1> *, MemRef<4> *);
+void _mlir_ciface_t_conv3d_2x5x17x128x96_tcm12288(MemRef<4> *, MemRef<3> *,
+                                                  MemRef<1> *, MemRef<4> *);
+void _mlir_ciface_t_conv3d_2x5x17x128x96_tcm4096(MemRef<4> *, MemRef<3> *,
+                                                 MemRef<1> *, MemRef<4> *);
+#endif
 void ATTN(MemRef<2> *, MemRef<2> *, MemRef<2> *, MemRef<2> *);
 void ATTN_PAIR(MemRef<2> *, MemRef<2> *, MemRef<2> *, MemRef<3> *, MemRef<2> *);
 void ATTN_BIAS(MemRef<2> *, MemRef<2> *, MemRef<2> *, MemRef<1> *, MemRef<2> *);
@@ -272,8 +282,10 @@ static void testLinear(const char *name, LinearFn fn, int m, int k, int n) {
 }
 
 using ConvFn = void (*)(MemRef<4> *, MemRef<3> *, MemRef<1> *, MemRef<4> *);
-static void testConv(const char *name, ConvFn fn, int fr, int h, int w, int c,
-                     int n) {
+// Kernels of one shape, by name. They add in the same order: the outputs must
+// be the same bit for bit, which finds errors far below the tolerance.
+static void testConv(const std::vector<std::pair<const char *, ConvFn>> &fns,
+                     int fr, int h, int w, int c, int n) {
   int np = (n + PANEL - 1) / PANEL * PANEL, k = 27 * c;
   auto x = random((size_t)fr * h * w * c), wt = random((size_t)k * n, 0.1f),
        b = random(np);
@@ -283,27 +295,44 @@ static void testConv(const char *name, ConvFn fn, int fr, int h, int w, int c,
   auto rx = ref<4>(x, {fr, h, w, c});
   auto rw = ref<3>(p, {np / PANEL, k / 2 * PANEL / 128, 128});
   auto rb = ref<1>(b, {np});
-  Floats y((size_t)fr * h * w * n, NAN);
-  auto out = ref<4>(y, {fr, h, w, n});
-  fn(&rx, &rw, &rb, &out);
   std::vector<double> want((size_t)fr * h * w * n);
+  auto row = [&](int t, int y) {
+    for (int xi = 0; xi < w; ++xi) {
+      double *s = &want[(((size_t)t * h + y) * w + xi) * n];
+      std::copy_n(b.begin(), n, s);
+      for (int a = 0; a < 27; ++a) {
+        int tt = std::min(std::max(t + a / 9 - 1, 0), fr - 1);
+        int yy = y + a / 3 % 3 - 1, xx = xi + a % 3 - 1;
+        if (yy < 0 || yy >= h || xx < 0 || xx >= w)
+          continue;
+        const float *px = &x[(((size_t)tt * h + yy) * w + xx) * c];
+        for (int i = 0; i < c; ++i) {
+          const float *pw = &wt[(size_t)(a * c + i) * n];
+          for (int o = 0; o < n; ++o)
+            s[o] += (double)px[i] * pw[o];
+        }
+      }
+    }
+  };
+  std::vector<std::thread> threads; // slow under qemu
   for (int t = 0; t < fr; ++t)
     for (int y = 0; y < h; ++y)
-      for (int xi = 0; xi < w; ++xi)
-        for (int o = 0; o < n; ++o) {
-          double s = b[o];
-          for (int a = 0; a < 27; ++a) {
-            int tt = std::min(std::max(t + a / 9 - 1, 0), fr - 1);
-            int yy = y + a / 3 % 3 - 1, xx = xi + a % 3 - 1;
-            if (yy < 0 || yy >= h || xx < 0 || xx >= w)
-              continue;
-            const float *px = &x[(((size_t)tt * h + yy) * w + xx) * c];
-            for (int i = 0; i < c; ++i)
-              s += (double)px[i] * wt[(size_t)(a * c + i) * n + o];
-          }
-          want[(((size_t)t * h + y) * w + xi) * n + o] = s;
-        }
-  check(name, y.data(), want, TOLERANCE_CONV);
+      threads.emplace_back(row, t, y);
+  for (auto &t : threads)
+    t.join();
+  Floats y0;
+  for (auto [name, fn] : fns) {
+    Floats y((size_t)fr * h * w * n, NAN);
+    auto out = ref<4>(y, {fr, h, w, n});
+    fn(&rx, &rw, &rb, &out);
+    check(name, y.data(), want, TOLERANCE_CONV);
+    if (y0.empty())
+      y0 = y;
+    if (std::memcmp(y.data(), y0.data(), y.size() * sizeof(float))) {
+      printf("%-10s differs from %s FAILED\n", name, fns[0].first);
+      ++failures;
+    }
+  }
 }
 
 static void testAttention(const char *name, int m, int s, int d, int heads,
@@ -361,9 +390,15 @@ int main(int argc, char **argv) {
   testLinear("linear", LINEAR_1, 13, 6, 128);
   testLinear("linear_kc", LINEAR_2, 164, 2100, 256);
 #endif
-  testConv("conv3d_48", _mlir_ciface_t_conv3d_3x4x7x128x48, 3, 4, 7, 128, 48);
-  testConv("conv3d", _mlir_ciface_t_conv3d_2x3x5x128x256, 2, 3, 5, 128, 256);
+  testConv({{"conv3d_48", _mlir_ciface_t_conv3d_3x4x7x128x48}}, 3, 4, 7, 128,
+           48);
+  testConv({{"conv3d", _mlir_ciface_t_conv3d_2x3x5x128x256}}, 2, 3, 5, 128,
+           256);
 #ifdef LTX_IME
+  testConv({{"conv3d_blk", _mlir_ciface_t_conv3d_2x5x17x128x96_tcm32768},
+            {"conv3d_12u", _mlir_ciface_t_conv3d_2x5x17x128x96_tcm12288},
+            {"conv3d_mem", _mlir_ciface_t_conv3d_2x5x17x128x96_tcm4096}},
+           2, 5, 17, 128, 96);
   testAttention("attn", 23, 144, 256, 4, false);
   testAttention("attn_bias", 7, 128, 256, 4, true);
   testAttention("attn_pair", 16, 48, 256, 4, false, true);

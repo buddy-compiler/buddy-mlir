@@ -705,12 +705,18 @@ class KernelSet:
             self.parts[name] = ltx_ime.HELPERS[kind](name)
         return name
 
-    def get(self, kind, *args) -> str:
-        """The name of the kernel `kind` for the shapes `args`."""
+    def get(self, kind, *args, tcm=None) -> str:
+        """The name of the kernel `kind` for the shapes `args`. tcm: the words
+        of TCM per thread for a conv3d on the matrix engine, if not all."""
         if any(a <= 0 for a in args):
             raise ValueError(f"{kind} of shape {args}")
         tag = "x".join(str(a) for a in args)
         name = f"{self.prefix}_{kind}_{tag}"
+        options = {}
+        if tcm is not None:
+            if not self.ime or kind != "conv3d":
+                raise ValueError(f"{kind} with a TCM size")
+            name, options = f"{name}_tcm{tcm}", {"tcm": tcm}
         if name not in self.parts:
             if self.ime and kind in ("linear", "conv3d", *ATTENTION):
                 import ltx_ime
@@ -718,7 +724,7 @@ class KernelSet:
                 if kind in ATTENTION:
                     args += (ATTENTION[kind],)
                 make = getattr(ltx_ime, "attn" if kind in ATTENTION else kind)
-                text = make(name, self._helper, *args)
+                text = make(name, self._helper, *args, **options)
             elif kind == "linear":
                 text = linear(name, self._gemm(), *args)
             elif kind == "conv3d":

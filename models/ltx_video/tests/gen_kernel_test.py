@@ -35,6 +35,11 @@ ks = KernelSet("t", ime)
 ks.get("conv3d", 3, 4, 7, 128, 48)
 ks.get("conv3d", 2, 3, 5, 128, 256)
 if ime:
+    # Less TCM, for a small convolution in several blocks: 8 + 2 rows of two
+    # tiles by 2 + 1 panels; 3 + 3 + 3 + 1 rows by 1 panel, 12 units for the 8
+    # threads; no block fits, without the TCM.
+    for tcm in (32 * 1024, 12 * 1024, 4 * 1024):
+        ks.get("conv3d", 2, 5, 17, 128, 96, tcm=tcm)
     ks.get("linear", 13, 128, 128)
     ks.get("linear", 36, 640, 320)
     ks.get("attn", 23, 144, 256, 4)
