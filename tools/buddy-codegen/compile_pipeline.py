@@ -448,12 +448,17 @@ def build_stages(
                 "A100 Prefill packing requires matching 32-column panels"
             )
         panel_width = next(iter(panel_widths.values()))
+        tile_m = prefill.get("ime_tile_m", 8)
+        if type(tile_m) is not int or tile_m not in (8, 16):
+            raise ValueError("Invalid A100 IME Prefill row tile")
+        tile_option = " a100-gemm-tile-m=16" if tile_m == 16 else ""
         opts.extend(
             [
                 "-staticize-memref-layout",
                 "-lower-linalg-to-ime="
                 f"target=k3 matmul-shapes={','.join(prefill_shapes)} "
-                f"a100-fp16=true a100-gemm=true gemm-panel-width={panel_width}",
+                f"a100-fp16=true a100-gemm=true gemm-panel-width={panel_width}"
+                f"{tile_option}",
                 "-lower-ime=target=k3",
                 "-expand-strided-metadata",
             ]
