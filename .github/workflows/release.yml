@@ -140,7 +140,7 @@ jobs:
     continue-on-error: false
 
     concurrency:
-      group: buddy-mlir-manylinux-${{ matrix.arch }}-py${{ matrix.python }}-${{ needs.prepare_release.outputs.tag_name }}
+      group: buddy-mlir-manylinux-${{ github.event.number || github.ref }}-${{ matrix.arch }}-py${{ matrix.python }}-${{ needs.prepare_release.outputs.tag_name }}
       cancel-in-progress: true
 
     strategy:
