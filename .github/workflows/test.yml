@@ -8,18 +8,18 @@ name: test
 # dependency loading of the CLI (libmlir_c_runner_utils and its own
 # dependencies, libomp, ...).  Add a model by adding one block to the step list.
 #
-# bge_m3 is the lightest of the models buddy-cli can run (a single embedding
-# forward).  deepseek_r1 is the smallest LLM: it runs an OpenMP-parallel
-# decode, which bge_m3 does not, and is only built on x64, where generating
-# its 1.7 GB f16 weight file is a few minutes.
+# qwen3 is the smallest LLM tested through buddy-cli on both architectures.
+# Its HuggingFace snapshot is also reused by the Qwen3 example test in the same
+# job.  deepseek_r1 is only built on x64, where generating its 1.7 GB f16
+# weight file is a few minutes.
 #
 # cross cross-compiles deepseek_r1 for riscv64 on x86 and runs the resulting
 # .rax on the riscv64 runner.  deepseek_r1 (w4a16, the smallest quantized
 # variant) is the Makefile's default cross model and its decode runs
 # OpenMP-parallel, so the run covers libmlir_c_runner_utils, its own
 # dependencies and libomp.  Whisper and Qwen3-VL are rejected by
-# IS_RVV_CROSSCOMPILE.  The plain host model runs, and bge_m3 on both
-# architectures, live in the test_cli job below.
+# IS_RVV_CROSSCOMPILE.  The plain host model runs, and qwen3 on both
+# architectures, live in the test job below.
 
 on:
   push:
@@ -111,15 +111,18 @@ jobs:
           echo "cross=${cross}" >> "$GITHUB_OUTPUT"
           echo "examples=${examples}" >> "$GITHUB_OUTPUT"
 
-  test_build:
+  test:
     needs: [ release_llvm, changes ]
-    if: ${{ needs.changes.outputs.build == 'true' }}
-    name: Build (${{ matrix.arch == 'arm64' && 'macos' || 'linux' }}-${{ matrix.arch }}-py${{ matrix.python }})
+    if: ${{ needs.changes.outputs.build == 'true' || needs.changes.outputs.cli == 'true' || needs.changes.outputs.examples == 'true' }}
+    name: Test (${{ matrix.arch == 'arm64' && 'macos' || 'linux' }}-${{ matrix.arch }}-py${{ matrix.python }})
     timeout-minutes: 360
-    continue-on-error: ${{ matrix.arch != 'x64' }}
+    continue-on-error: ${{ matrix.arch == 'arm64' }}
+    env:
+      # Read-only mirror for the snapshot downloads.
+      HF_ENDPOINT: https://hf-mirror.com
 
     concurrency:
-      group: build-${{ github.event.number || github.ref }}-${{ matrix.arch }}-py${{ matrix.python }}
+      group: test-${{ github.event.number || github.ref }}-${{ matrix.arch }}-py${{ matrix.python }}
       cancel-in-progress: true
 
     strategy:
@@ -143,14 +146,67 @@ jobs:
       - uses: ./.github/actions/checkout-llvm
 
       - name: Setup and build buddy-mlir
-        continue-on-error: ${{ matrix.arch == 'arm64' }}
         uses: ./.github/actions/setup-buddy
         with:
           arch: ${{ matrix.arch }}
           python: ${{ matrix.python }}
 
+      - name: check qwen3
+        if: ${{ needs.changes.outputs.cli == 'true' && matrix.arch != 'arm64' }}
+        run: |
+          set -euo pipefail
+
+          # Prepare
+          snap="$HOME/buddy-cli-cache/snapshots/qwen3-0.6b"
+          mkdir -p "$(dirname "$snap")"
+          [ -f "$snap/config.json" ] || hf download Qwen/Qwen3-0.6B --local-dir "$snap"
+          echo "QWEN3_0_6B_MODEL_PATH=$snap" >> "$GITHUB_ENV"
+
+          # Compile.  The generic template layer partitioning shares the
+          # partitioned Qwen3 lowering with the example test.
+          python tools/buddy-codegen/build_model.py \
+            --spec models/qwen3/specs/f16.json \
+            --build-dir build \
+            --local-model "$snap" \
+            --cmake-args=-DBUDDY_MODEL_LAYER_PARTITION=ON
+
+          # Run with the same prompt/output check as the Qwen3 example.
+          output="$(build/bin/buddy-cli --model build/models/qwen3/qwen3.rax \
+            --prompt "Hi" --max-tokens 128 2>&1)"
+          printf '%s\n' "$output"
+          grep -q "Hello! How can I assist you today?" <<< "$output"
+          grep -Eq '\[Decode\].*\([1-9][0-9]* tokens\)' <<< "$output"
+
+      - name: check deepseek_r1
+        if: ${{ needs.changes.outputs.cli == 'true' && matrix.arch == 'x64' }}
+        run: |
+          set -euo pipefail
+
+          # Prepare
+          snap="$HOME/buddy-cli-cache/snapshots/deepseek-r1-1.5b"
+          mkdir -p "$(dirname "$snap")"
+          [ -f "$snap/config.json" ] ||
+            hf download deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --local-dir "$snap"
+
+          # Compile
+          python tools/buddy-codegen/build_model.py \
+            --spec models/deepseek_r1/specs/f16.json \
+            --build-dir build \
+            --local-model "$snap"
+
+          # Run.  Same as above, whole output to the log: the stats line and
+          # the generated text say whether it is sane.
+          build/bin/buddy-cli --model build/models/deepseek_r1/deepseek_r1.rax \
+            --prompt "hello" --max-tokens 8
+
+      - name: Run example tests
+        if: ${{ needs.changes.outputs.examples == 'true' }}
+        run: |
+          bash .github/scripts/test_examples.sh "${{ matrix.arch }}"
+
       - name: Run check-buddy
-        continue-on-error: ${{ matrix.arch == 'arm64' }}
+        if: ${{ needs.changes.outputs.build == 'true' }}
+        continue-on-error: ${{ matrix.arch == 'riscv64' }}
         run: |
           # Test the installed torch and the four preceding minor releases,
           # newest first so regressions fail fast.
@@ -211,76 +267,6 @@ jobs:
               ninja -C build check-tests check-buddy-examples-buddyjit
             fi
           done
-
-  test_cli:
-    needs: [ release_llvm, changes ]
-    if: ${{ needs.changes.outputs.cli == 'true' }}
-    name: Build and run the models (${{ matrix.arch }})
-    timeout-minutes: 360
-    env:
-      # Read-only mirror for the snapshot downloads.
-      HF_ENDPOINT: https://hf-mirror.com
-    concurrency:
-      group: cli-${{ github.event.number || github.ref }}-${{ matrix.arch }}
-      cancel-in-progress: true
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x64, riscv64]
-    runs-on: ${{ matrix.arch == 'riscv64' && fromJSON('["rva23", "xlarge"]') || fromJSON(format('["self-hosted", "{0}"]', matrix.arch)) }}
-    steps:
-      - uses: actions/checkout@v6
-
-      - uses: ./.github/actions/checkout-llvm
-
-      - name: Build LLVM/MLIR and buddy-mlir
-        uses: ./.github/actions/setup-buddy
-        with:
-          arch: ${{ matrix.arch }}
-
-      - name: check bge_m3
-        run: |
-          set -euo pipefail
-
-          # Prepare
-          snap="$HOME/buddy-cli-cache/snapshots/bge-m3"
-          mkdir -p "$(dirname "$snap")"
-          [ -f "$snap/config.json" ] || hf download BAAI/bge-m3 --local-dir "$snap"
-
-          # Compile
-          python tools/buddy-codegen/build_model.py \
-            --spec models/bge_m3/specs/base.json \
-            --build-dir build \
-            --local-model "$snap"
-
-          # Run.  The whole output goes to the log, a human reads it: the
-          # runner reports the embedding dimension it computed, and reaching
-          # that line at all means libmlir_c_runner_utils, its own dependencies
-          # and libomp loaded.
-          build/bin/buddy-cli --model build/models/bge_m3/bge_m3.rax \
-            --prompt "hello world"
-
-      - name: check deepseek_r1
-        if: matrix.arch == 'x64'
-        run: |
-          set -euo pipefail
-
-          # Prepare
-          snap="$HOME/buddy-cli-cache/snapshots/deepseek-r1-1.5b"
-          mkdir -p "$(dirname "$snap")"
-          [ -f "$snap/config.json" ] ||
-            hf download deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --local-dir "$snap"
-
-          # Compile
-          python tools/buddy-codegen/build_model.py \
-            --spec models/deepseek_r1/specs/f16.json \
-            --build-dir build \
-            --local-model "$snap"
-
-          # Run.  Same as above, whole output to the log: the stats line and
-          # the generated text say whether it is sane.
-          build/bin/buddy-cli --model build/models/deepseek_r1/deepseek_r1.rax \
-            --prompt "hello" --max-tokens 8
 
   cross:
     name: Cross-compile for riscv64
@@ -385,48 +371,3 @@ jobs:
           # which means libmlir_c_runner_utils, its own dependencies and libomp
           # loaded.
           build/bin/buddy-cli --model "$rax" --prompt "hello" --max-tokens 1
-
-  test_examples:
-    needs: [ release_llvm, changes ]
-    if: ${{ needs.changes.outputs.examples == 'true' }}
-    name: Example Test (${{ matrix.arch == 'arm64' && 'macos' || 'linux' }}-${{ matrix.arch }}-py${{ matrix.python }})
-    timeout-minutes: 360
-    env:
-      # Speedup hf download
-      HF_ENDPOINT: https://hf-mirror.com
-
-    concurrency:
-      group: examples-${{ github.event.number || github.ref }}-${{ matrix.arch }}-py${{ matrix.python }}
-      cancel-in-progress: true
-
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x64, arm64, riscv64]
-        python: ["3.12"]
-
-    runs-on: ${{ matrix.arch == 'riscv64' && fromJSON('["rva23", "xlarge"]') || fromJSON(format('["self-hosted", "{0}"]', matrix.arch)) }}
-
-    steps:
-      - name: Print target
-        run: |
-          echo "Building on ${{ matrix.arch }}"
-          echo "Python: ${{ matrix.python }}"
-          echo "------ uname ------"
-          uname -a
-
-      - uses: actions/checkout@v6
-
-      - uses: ./.github/actions/checkout-llvm
-
-      - name: Setup and build buddy-mlir
-        continue-on-error: ${{ matrix.arch == 'arm64' }}
-        uses: ./.github/actions/setup-buddy
-        with:
-          arch: ${{ matrix.arch }}
-          python: ${{ matrix.python }}
-
-      - name: Run example tests
-        continue-on-error: ${{ matrix.arch == 'arm64' }}
-        run: |
-          bash .github/scripts/test_examples.sh "${{ matrix.arch }}"

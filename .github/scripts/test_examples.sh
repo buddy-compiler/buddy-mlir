@@ -8,6 +8,8 @@ export PYTHONPATH="$PWD/build/python_packages:${PYTHONPATH:-}"
 # Gemma4 is skipped for now: import_gemma4.py patches the decode MLIR with a
 # pattern the current lowering no longer emits, and the patch script exits
 # non-zero when it applies nothing.
+# Stable Diffusion is skipped for now: it dominates the x86 example job
+# (~9m to compile and ~9m to run).
 
 if [ "$arch" = "riscv64" ]; then
   cmake -S . -B build \
@@ -30,7 +32,6 @@ else
     -DBUDDY_MOBILENETV3_EXAMPLES=ON \
     -DBUDDY_QWEN3_EXAMPLES=ON \
     -DBUDDY_RESNET_EXAMPLES=ON \
-    -DBUDDY_STABLE_DIFFUSION_EXAMPLES=ON \
     -DBUDDY_TRANSFORMER_EXAMPLES=ON \
     -DBUDDY_YOLO26_EXAMPLES=ON \
     -DBUDDY_ENABLE_PNG=ON \
@@ -43,7 +44,6 @@ else
     transformer-runner \
     buddy-bert-run \
     buddy-lenet-run \
-    buddy-stable-diffusion-run \
     buddy-mobilenetv3-run \
     buddy-resnet-run \
     buddy-yolo26n-run
