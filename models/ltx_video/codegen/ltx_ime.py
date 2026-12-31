@@ -60,6 +60,7 @@ KSTEPS = 64  # K steps per cache block of `linear`
 GROUP = 8  # panels of 32 columns per cache block of `linear`
 W_SCALE = 4096.0  # of the packed weights
 P_SCALE = 32768.0  # of the softmax
+CONV_VOXELS = 512  # voxels per parallel unit of `conv3d` without the TCM
 THREADS = 8
 
 # The TCM: 768 KiB per core pair (runtime/spacemit/BuddySpacemitTcm.c), half
@@ -608,31 +609,32 @@ def linear(name, helper, m, k, n) -> str:
     return _kernel(name, shapes, [m, n], build)
 
 
-def _conv_block(rows, tiles, cb, panels, line):
+def _conv_block(rows, tiles, cb, panels, line, tcm):
     """Panels and rows of a parallel unit of conv3d: the weights of 3 taps for
-    these panels, a row of the input and the accumulators fill the TCM of a
-    thread. More rows use a copy of the weights more often, more panels one of
-    the input. Per K step, the copies take about 160 ns for the 512 bytes of
+    these panels, a row of the input and the accumulators fill the `tcm` words
+    of a thread. None if one panel and one row do not fit.
+
+    More rows use a copy of the weights more often, more panels one of the
+    input. Per K step, the copies take about 160 ns for the 512 bytes of
     weights (from DRAM, 8 threads) and 10 ns for the 256 of the input (L2)."""
     best = None
     group = 1
     while group <= panels:
-        left = TCM_WORDS - group * 3 * cb * 128 - pad(line, 256)
+        left = tcm - group * 3 * cb * 128 - pad(line, 256)
         count = min(left // (group * tiles * ACC), rows)
         if count > 0:
             cost = 160 / (count * tiles) + 10 / group
             best = min(best or (cost, group, count), (cost, group, count))
         group *= 2
-    if best is None:
-        raise ValueError(f"conv3d: {cb * 8} channels do not fit the TCM")
-    return best[1:]
+    return best and best[1:]
 
 
-def conv3d(name, helper, fr, h, w, c, n) -> str:
+def conv3d(name, helper, fr, h, w, c, n, tcm=TCM_WORDS) -> str:
     """3 x 3 x 3, stride 1; zeros around each frame, the first and the last
     frame repeated in time. The input is packed to fp16
     [fr][h + 2][c / 8][w + 2, padded][8] with zeros around each frame: 16
-    voxels of a row are contiguous at every filter tap."""
+    voxels of a row are contiguous at every filter tap. A thread uses `tcm`
+    words of its TCM, or none if the smallest block does not fit."""
     if c % 128:
         raise ValueError(f"conv3d of {c} channels")
     gemm, store = helper("gemm_conv"), helper("store_tile")
@@ -641,7 +643,8 @@ def conv3d(name, helper, fr, h, w, c, n) -> str:
     xs = (tiles * ROWS + 2) * 4  # words of a row of one channel block
     line = cb * xs  # words of a row
     rows = fr * h
-    group, chunk = _conv_block(rows, tiles, cb, panels, line)
+    block = _conv_block(rows, tiles, cb, panels, line, tcm)
+    group, chunk = block or (1, max(1, CONV_VOXELS // (tiles * ROWS)))
     chunks, groups = -(-rows // chunk), -(-panels // group)
     units = chunks * groups
     taps = 3 * cb * 128  # words of the weights of a panel for kx = 0, 1, 2
@@ -691,12 +694,12 @@ def conv3d(name, helper, fr, h, w, c, n) -> str:
         bb, bias = f.scratch(group * 256)
         zb, zero = f.scratch(ACC)
         _zero(f, zero, ACC)
-        near = _Near(
-            f,
-            _tcm_base(f, helper, u),
-            f.mul(f.bin("remui", u, 2), TCM_WORDS),
-            TCM_WORDS,
+        base = (
+            _tcm_base(f, helper, u)
+            if block
+            else f.op(f"llvm.mlir.zero : {PTR}")
         )
+        near = _Near(f, base, f.mul(f.bin("remui", u, 2), TCM_WORDS), tcm)
         unit, _, _ = f.loop(u, units, THREADS)
         q, g = f.bin("divui", unit, groups), f.bin("remui", unit, groups)
         r0, p0 = f.mul(q, chunk), f.mul(g, group)
