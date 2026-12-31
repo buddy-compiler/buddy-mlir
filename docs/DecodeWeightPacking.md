@@ -258,7 +258,7 @@ two N axes of the logical panel into one axis of length 32. A marked
 `linalg.unpack` restores the logical matrix type for matmul. A100 lowering
 checks the layout and replaces the unpack with a direct panel view that
 includes the weight's offset. An incompatible marked unpack is an error.
-Only the FP16 storage order changes. The 8×32 GEMM arithmetic is unchanged.
+Only the FP16 storage order changes. The A100 GEMM arithmetic is unchanged.
 
 Prefill reads `arg0-f16.data`. Decode keeps its own `arg0-decode.data` when
 Decode packing is enabled. Otherwise the exporter writes a second full
