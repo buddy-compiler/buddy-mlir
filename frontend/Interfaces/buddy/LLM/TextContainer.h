@@ -24,11 +24,13 @@
 #define FRONTEND_INTERFACES_BUDDY_LLM_TEXTCONTAINER
 
 #include "buddy/Core/Container.h"
-#include "buddy/LLM/QwenPreTokenizer.h"
+#include "buddy/LLM/UnicodeData.h"
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <new>
 #include <stdexcept>
 #include <unordered_map>
@@ -203,6 +205,16 @@ private:
   // its byte-level BPE string that tokenizeQwen3() uses; the vocabulary must
   // be loaded. Bytes the vocabulary cannot cover are dropped.
   std::vector<size_t> encodeBpeDP(const std::string &text);
+  // The class of a code point (UnicodeData.h).
+  static unicode::CharClass charClass(uint32_t cp);
+  // The pieces of `text` (UTF-8) that encodeBpe encodes one by one, as the
+  // offsets of their ends: the split of the "pre_tokenizer" of Qwen4's
+  // tokenizer.json,
+  //   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N}
+  //   | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+  // A byte that is not part of a UTF-8 character counts as a character of
+  // class Other.
+  static std::vector<size_t> splitQwen4Pieces(const std::string &text);
   // The token ids of `text` (raw UTF-8) by byte-level BPE, as HF tokenizers
   // computes them; the vocabulary must be loaded. The ids from firstSpecial on
   // are special tokens, recognized in the text; the others are in the order of
@@ -937,6 +949,111 @@ size_t Text<T, N>::splitBpe(size_t id, size_t firstSpecial) const {
 }
 
 template <typename T, size_t N>
+unicode::CharClass Text<T, N>::charClass(uint32_t cp) {
+  const auto *r = std::upper_bound(
+      std::begin(unicode::charRanges), std::end(unicode::charRanges), cp,
+      [](uint32_t c, const unicode::CharRange &x) { return c < x.first; });
+  if (r == std::begin(unicode::charRanges) || cp > (--r)->last)
+    return unicode::CharClass::Other;
+  return r->cls;
+}
+
+template <typename T, size_t N>
+std::vector<size_t> Text<T, N>::splitQwen4Pieces(const std::string &text) {
+  using unicode::CharClass;
+  struct Char {
+    uint32_t cp;
+    CharClass cls;
+    size_t end;
+  };
+  std::vector<Char> chars;
+  for (size_t i = 0; i < text.size();) {
+    const auto lead = static_cast<unsigned char>(text[i]);
+    size_t size = lead < 0x80   ? 1
+                  : lead < 0xC0 ? 0
+                  : lead < 0xE0 ? 2
+                  : lead < 0xF0 ? 3
+                  : lead < 0xF8 ? 4
+                                : 0;
+    uint32_t cp = size == 1 ? lead : lead & (0x7F >> size);
+    bool valid = size != 0 && i + size <= text.size();
+    for (size_t j = 1; valid && j < size; j++) {
+      const auto byte = static_cast<unsigned char>(text[i + j]);
+      valid = (byte & 0xC0) == 0x80;
+      cp = cp << 6 | (byte & 0x3F);
+    }
+    if (!valid)
+      size = 1;
+    i += size;
+    chars.push_back(
+        {valid ? cp : 0xFFFD, valid ? charClass(cp) : CharClass::Other, i});
+  }
+
+  const size_t n = chars.size();
+  auto is = [&](size_t i, CharClass cls) {
+    return i < n && chars[i].cls == cls;
+  };
+  auto isNewline = [&](size_t i) {
+    return i < n && (chars[i].cp == '\r' || chars[i].cp == '\n');
+  };
+  // The first position from i on that is not of class cls
+  auto skip = [&](size_t i, CharClass cls) {
+    while (is(i, cls))
+      i++;
+    return i;
+  };
+  auto lower = [&](size_t i) -> uint32_t {
+    if (i >= n)
+      return 0;
+    const uint32_t cp = chars[i].cp;
+    // U+017F (long s) matches s in a case-insensitive expression
+    return cp >= 'A' && cp <= 'Z' ? cp + 32 : cp == 0x17F ? 's' : cp;
+  };
+  auto contraction = [&](size_t i) -> size_t {
+    if (chars[i].cp != '\'')
+      return 0;
+    const uint32_t a = lower(i + 1), b = lower(i + 2);
+    if (a == 's' || a == 't' || a == 'm' || a == 'd')
+      return 2;
+    if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') ||
+        (a == 'l' && b == 'l'))
+      return 3;
+    return 0;
+  };
+
+  std::vector<size_t> ends;
+  for (size_t i = 0; i < n;) {
+    size_t end;
+    if (size_t size = contraction(i)) {
+      end = i + size;
+    } else if (is(i, CharClass::Letter) ||
+               (!is(i, CharClass::Number) && !isNewline(i) &&
+                is(i + 1, CharClass::Letter))) {
+      end = skip(i + 1, CharClass::Letter);
+    } else if (is(i, CharClass::Number)) {
+      end = i + 1;
+    } else if (is(i, CharClass::Other) ||
+               (chars[i].cp == ' ' && is(i + 1, CharClass::Other))) {
+      end = skip(i + 1, CharClass::Other);
+      while (isNewline(end))
+        end++;
+    } else {
+      // Spaces: up to the last line break among them, else all but the one
+      // before the next word
+      const size_t stop = skip(i, CharClass::Space);
+      end = stop;
+      while (end > i && !isNewline(end - 1))
+        end--;
+      if (end == i)
+        end = stop < n && stop - i > 1 ? stop - 1 : stop;
+    }
+    ends.push_back(chars[end - 1].end);
+    i = end;
+  }
+  return ends;
+}
+
+template <typename T, size_t N>
 std::vector<size_t> Text<T, N>::encodeBpe(const std::string &text,
                                           size_t firstSpecial) {
   std::vector<size_t> ids;
@@ -972,7 +1089,7 @@ std::vector<size_t> Text<T, N>::encodeBpe(const std::string &text,
   auto encode = [&](size_t begin, size_t end) {
     const std::string part = text.substr(begin, end - begin);
     size_t from = 0;
-    for (size_t to : qwen::splitPieces(part)) {
+    for (size_t to : splitQwen4Pieces(part)) {
       encodePiece(part.substr(from, to - from));
       from = to;
     }
