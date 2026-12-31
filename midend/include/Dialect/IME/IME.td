@@ -114,10 +114,18 @@ def VfwmadotOp : IME_Op<"vfwmadot"> {
 
 def PackBF16Op : IME_Op<"pack_b_f16"> {
   let summary = "Pack one Kx32 Prefill panel into A100 N32/K8 tiles";
+  let description = [{
+    If a scale is present, multiply the loaded FP16 elements by it before
+    storing the packed panel. The caller supplies an exactly representable
+    scale for this panel.
+  }];
   let arguments = (ins MemRefRankOf<[F16], [1]>:$packed,
                        MemRefRankOf<[F16], [2]>:$source,
-                       Index:$column, I64Attr:$k);
-  let assemblyFormat = "$packed `,` $source `,` $column attr-dict `:` type($packed) `,` type($source)";
+                       Index:$column, I64Attr:$k, Optional<F16>:$scale);
+  let assemblyFormat = [{
+    $packed `,` $source `,` $column (`scale` $scale^)?
+    attr-dict `:` type($packed) `,` type($source)
+  }];
 }
 
 def GemmF16Op : IME_Op<"gemm_f16"> {
@@ -126,13 +134,20 @@ def GemmF16Op : IME_Op<"gemm_f16"> {
     Computes an 8x32 block of C += A*B. A is packed as [M/8][K/8][8][8],
     B is a single [K/8][4][8][8] panel, and C is contiguous row-major F16.
     Four 8x8 FP32 accumulators remain in registers across the K reduction.
+    With an inverse scale, A and B have been scaled by powers of two. The
+    kernel applies the combined inverse scale to the FP32 product, adds the
+    initial C in FP32 and narrows once.
     Requires A100 VLEN=1024, M%8=0, K%8=0 and N%32=0.
   }];
   let arguments = (ins MemRefRankOf<[F16], [2]>:$vd,
                        MemRefRankOf<[F16], [1]>:$vs1,
                        MemRefRankOf<[F16], [1]>:$vs2,
-                       Index:$row, Index:$column, I64Attr:$k, I64Attr:$n);
-  let assemblyFormat = "$vd `,` $vs1 `,` $vs2 `,` $row `,` $column attr-dict `:` type($vd) `,` type($vs1) `,` type($vs2)";
+                       Index:$row, Index:$column, I64Attr:$k, I64Attr:$n,
+                       Optional<F32>:$inverse_scale);
+  let assemblyFormat = [{
+    $vd `,` $vs1 `,` $vs2 `,` $row `,` $column (`scale` $inverse_scale^)?
+    attr-dict `:` type($vd) `,` type($vs1) `,` type($vs2)
+  }];
 }
 
 def GemvF16Op : IME_Op<"gemv_f16"> {

@@ -315,7 +315,7 @@ static Value packKeys(OpBuilder &rewriter, Location loc, Value K) {
     Value kPanel = panel(rewriter, loc, packedK, b, p, numKP, D * 32);
     Value col = arith::MulIOp::create(rewriter, loc, p, c32);
     PackBF16Op::create(rewriter, loc, kPanel, ktView, col,
-                       rewriter.getI64IntegerAttr(D));
+                       rewriter.getI64IntegerAttr(D), Value{});
   }
   if (N % 32 != 0) {
     Value vColBase = index(tiledN32 * 32);
@@ -386,7 +386,7 @@ static Value packValues(OpBuilder &rewriter, Location loc, Value V) {
           SmallVector<OpFoldResult>{rewriter.getIndexAttr(completeN8 * 32)},
           SmallVector<OpFoldResult>{idx1});
       PackBF16Op::create(rewriter, loc, subPanel, vSlice, col,
-                         rewriter.getI64IntegerAttr(completeN8));
+                         rewriter.getI64IntegerAttr(completeN8), Value{});
     }
     if (completeN8 < N) {
       Value tailOff = index(completeN8 * 32);
@@ -598,7 +598,7 @@ void rewriteTiledAttention(ModuleOp module, bool verifyFP16) {
         Value col = arith::MulIOp::create(rewriter, loc, p, c32);
         GemmF16Op::create(rewriter, loc, dst, lhs, packed, c0, col,
                           rewriter.getI64IntegerAttr(k),
-                          rewriter.getI64IntegerAttr(n));
+                          rewriter.getI64IntegerAttr(n), Value{});
       };
       emitProduct(packedQ, packedK, sTile, D);
 
