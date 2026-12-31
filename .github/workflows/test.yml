@@ -373,8 +373,10 @@ jobs:
           cli=buddy-cli/buddy-cli
           chmod +x "$cli"
 
-          # Run.  The whole output goes to the log, a human reads it: one
-          # decode step is enough to show the prefill and decode paths ran,
-          # which means libmlir_c_runner_utils, its own dependencies and libomp
-          # loaded.
-          "$cli" --model "$rax" --prompt "hello" --max-tokens 1
+          # Run.  The whole output goes to the log; reaching the stats line
+          # with decoded tokens shows the prefill and decode paths ran (and
+          # that libmlir_c_runner_utils, its dependencies and libomp loaded).
+          output="$("$cli" --model "$rax" --prompt "hello" --max-tokens 8 2>&1)"
+          printf '%s\n' "$output"
+          grep -Fq "Alright" <<< "$output"
+          grep -Eq '\[Decode\].*\([1-9][0-9]* tokens\)' <<< "$output"
