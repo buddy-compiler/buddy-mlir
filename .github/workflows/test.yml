@@ -116,7 +116,6 @@ jobs:
     if: ${{ needs.changes.outputs.build == 'true' || needs.changes.outputs.cli == 'true' || needs.changes.outputs.examples == 'true' }}
     name: Test (${{ matrix.arch == 'arm64' && 'macos' || 'linux' }}-${{ matrix.arch }}-py${{ matrix.python }})
     timeout-minutes: 360
-    continue-on-error: ${{ matrix.arch == 'arm64' }}
     env:
       # Read-only mirror for the snapshot downloads.
       HF_ENDPOINT: https://hf-mirror.com
@@ -135,6 +134,7 @@ jobs:
 
     steps:
       - name: Print target
+        continue-on-error: ${{ matrix.arch == 'arm64' }}
         run: |
           echo "Building on ${{ matrix.arch }}"
           echo "Python: ${{ matrix.python }}"
@@ -142,10 +142,13 @@ jobs:
           uname -a
 
       - uses: actions/checkout@v6
+        continue-on-error: ${{ matrix.arch == 'arm64' }}
 
       - uses: ./.github/actions/checkout-llvm
+        continue-on-error: ${{ matrix.arch == 'arm64' }}
 
       - name: Setup and build buddy-mlir
+        continue-on-error: ${{ matrix.arch == 'arm64' }}
         uses: ./.github/actions/setup-buddy
         with:
           arch: ${{ matrix.arch }}
@@ -211,12 +214,13 @@ jobs:
 
       - name: Run example tests
         if: ${{ needs.changes.outputs.examples == 'true' }}
+        continue-on-error: ${{ matrix.arch == 'arm64' }}
         run: |
           bash .github/scripts/test_examples.sh "${{ matrix.arch }}"
 
       - name: Run check-buddy
         if: ${{ needs.changes.outputs.build == 'true' }}
-        continue-on-error: ${{ matrix.arch == 'riscv64' }}
+        continue-on-error: ${{ matrix.arch != 'x64' }}
         run: |
           # Test the installed torch and the four preceding minor releases,
           # newest first so regressions fail fast.
@@ -341,8 +345,8 @@ jobs:
 
   cross_run:
     name: Run the cross-compiled packages
-    needs: [ cross, release_llvm, changes ]
-    if: ${{ needs.changes.outputs.cross == 'true' }}
+    needs: [ cross, release_llvm, changes, test ]
+    if: ${{ !cancelled() && needs.changes.outputs.cross == 'true' && needs.cross.result == 'success' && needs.release_llvm.result == 'success' }}
     runs-on: [rva23, xlarge]
     timeout-minutes: 360
     concurrency:
