@@ -102,18 +102,27 @@ double mtpMinTokensPerRound() {
 void reportGeneration(const GenerationResult &result,
                       const SpeculativeSession *speculative, bool suppress,
                       bool verbose = false) {
-  const bool timing = std::getenv("BUDDY_QWEN4_TIMING") != nullptr;
-  if (!suppress)
-    printStats(result, verbose);
-  else if (timing)
-    std::fprintf(stderr, "[Qwen4] generation prefill_ms=%.3f decode_ms=%.3f\n",
-                 result.prefillSecs * 1000.0, result.decodeSecs * 1000.0);
-  if (!speculative || (suppress && !timing))
-    return;
-  const auto &stats = speculative->stats();
+  const auto stats =
+      speculative ? speculative->stats() : SpeculativeSession::Stats();
   const double perRound =
       stats.rounds ? 1.0 + static_cast<double>(stats.accepted) / stats.rounds
                    : 0;
+  if (!suppress) {
+    printStats(result, verbose);
+    if (speculative)
+      std::cerr << "\033[33;1m[Speculative]\033[0m " << perRound
+                << " tokens/round (" << stats.rounds << " rounds, "
+                << stats.accepted << "/" << stats.drafts << " drafts accepted"
+                << (stats.disableRound ? ", then ordinary decoding" : "")
+                << ")\n";
+  }
+
+  if (!std::getenv("BUDDY_QWEN4_TIMING"))
+    return;
+  std::fprintf(stderr, "[Qwen4] generation prefill_ms=%.3f decode_ms=%.3f\n",
+               result.prefillSecs * 1000.0, result.decodeSecs * 1000.0);
+  if (!speculative)
+    return;
   const double rate =
       result.decodeSecs > 0 ? result.generatedTokens / result.decodeSecs : 0;
   std::fprintf(stderr,
