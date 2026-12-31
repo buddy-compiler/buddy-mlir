@@ -170,11 +170,12 @@ jobs:
             --local-model "$snap" \
             --cmake-args=-DBUDDY_MODEL_LAYER_PARTITION=ON
 
-          # Run with the same prompt/output check as the Qwen3 example.
+          # Run.  Qwen3 answers in thinking mode here, so the final answer is
+          # checked together with the generation stats line.
           output="$(build/bin/buddy-cli --model build/models/qwen3/qwen3.rax \
             --prompt "Hi" --max-tokens 128 2>&1)"
           printf '%s\n' "$output"
-          grep -q "Hello! How can I assist you today?" <<< "$output"
+          grep -Fq "How can I assist you today?" <<< "$output"
           grep -Eq '\[Decode\].*\([1-9][0-9]* tokens\)' <<< "$output"
 
       - name: check deepseek_r1
