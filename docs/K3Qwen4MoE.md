@@ -52,7 +52,7 @@ answer without a reasoning block), `low`, `high` or `xhigh`. The scaffold
 is built by the tokenizer, so `--chat-template` is ignored. With
 `--interactive` each line read from stdin is one user turn and `--prompt`
 is the system prompt of every turn. The context is 2048 tokens, prefilled
-in chunks of 512.
+in chunks of 512; generation stops when it is full.
 
 Both user text and the optional system prompt use Qwen4's byte-level BPE.
 It follows the checkpoint tokenizer's piece boundaries and ranked

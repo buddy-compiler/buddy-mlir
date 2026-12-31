@@ -100,14 +100,17 @@ double mtpMinTokensPerRound() {
 #endif
 
 void reportGeneration(const GenerationResult &result,
-                      const SpeculativeSession *speculative, bool suppress,
-                      bool verbose = false) {
+                      const SpeculativeSession *speculative, int maxTokens,
+                      bool suppress, bool verbose = false) {
   const auto stats =
       speculative ? speculative->stats() : SpeculativeSession::Stats();
   const double perRound =
       stats.rounds ? 1.0 + static_cast<double>(stats.accepted) / stats.rounds
                    : 0;
   if (!suppress) {
+    if (result.hitTokenLimit)
+      printLog("Stopped at the limit of " + std::to_string(maxTokens) +
+               " tokens, prompt included");
     printStats(result, verbose);
     if (speculative)
       std::cerr << "\033[33;1m[Speculative]\033[0m " << perRound
@@ -220,7 +223,7 @@ void runInteractive(LLMSession &session, const std::string &vocabPath,
         runGeneration(bufferedInput, session, vocabPath, cfg.maxNewTokens,
                       stopTokenIds, sampler, codec, suppress, cfg.streamJsonl);
 
-    reportGeneration(result, speculative, suppress);
+    reportGeneration(result, speculative, cfg.maxNewTokens, suppress);
 
     bufferedInput.clear();
   }
@@ -241,6 +244,10 @@ void Qwen4MoeRunner::run(const RunConfig &cfgIn) {
     throw std::runtime_error("Qwen4 --speculative requires a package built "
                              "with k3_w4g32_mtp2.json");
 #endif
+  // Stop at the end of the context: the linear-attention states cannot drop
+  // tokens to go on. The limit counts the prompt too.
+  if (cfg.maxNewTokens <= 0 || cfg.maxNewTokens > BUDDY_QWEN4_MOE_MAX_TOKEN_LEN)
+    cfg.maxNewTokens = BUDDY_QWEN4_MOE_MAX_TOKEN_LEN;
   const bool suppress = cfg.suppressStats || cfg.streamJsonl;
   if (!suppress)
     std::cerr << "\033[33;1mQwen4-MoE Inference (buddy-cli / "
@@ -338,7 +345,8 @@ void Qwen4MoeRunner::run(const RunConfig &cfgIn) {
   GenerationResult result =
       runGeneration(cfg.prompt, *generationSession, vocabPath, cfg.maxNewTokens,
                     stopTokenIds, sampler, codec, suppress, cfg.streamJsonl);
-  reportGeneration(result, speculative, suppress, /*verbose=*/true);
+  reportGeneration(result, speculative, cfg.maxNewTokens, suppress,
+                   /*verbose=*/true);
 }
 
 } // namespace runtime
