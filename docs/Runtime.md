@@ -70,6 +70,14 @@ A runner whose result is a file (`output = "file"` in the manifest) exports
 `buddy_create_file_output_runner_v1` and `buddy_destroy_file_output_runner_v1`
 instead, with the same signatures.
 
+An inference runner that reads `RunConfig::speculative` exports
+`buddy_create_inference_runner_v2` and `buddy_destroy_inference_runner_v2`.
+`buddy-cli` probes the inference runner symbols in order v2, v1.
+`--speculative` enables speculative decoding with the package's draft
+count. It requires a v2 plugin and is incompatible with perplexity
+evaluation. Built-in runners and file output packages use ordinary
+inference.
+
 To add a model, implement an `InferenceRunner` subclass under
 `models/<new_model>/`, build a runner plugin that exports this ABI, and emit
 `runner_library = "file:<new_model>_runner.so"` in the RHAL manifest.
@@ -95,6 +103,15 @@ buddy-cli --model deepseek_r1.rax
 ```
 
 The `buddy-cli` binary carries no model symbols (`nm buddy-cli | grep ciface` is empty).
+
+### Draft verification
+
+`SpeculativeSession` combines a `SpecTarget` with a `Drafter` and implements
+the ordinary one-token `LLMSession` interface. The target evaluates the
+confirmed token and a batch of candidates. The generation loop continues
+sampling the target's logits and the session commits only the matching
+prefix. A new request resets both sessions and the verification counters,
+including when generation stopped during an unfinished verification batch.
 
 ### KV cache shape
 

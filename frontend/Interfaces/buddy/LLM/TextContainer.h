@@ -24,10 +24,13 @@
 #define FRONTEND_INTERFACES_BUDDY_LLM_TEXTCONTAINER
 
 #include "buddy/Core/Container.h"
+#include "buddy/LLM/UnicodeData.h"
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <new>
 #include <stdexcept>
 #include <unordered_map>
@@ -95,9 +98,9 @@ public:
   void tokenizeQwen3VL(const std::string &vocab, size_t length,
                        size_t numImageTokens);
   // Qwen4 Tokenizer
-  // Tokenizes the prompt with the byte-level BPE encoder of tokenizeQwen3()
-  // and the Qwen4 vocabulary (that of Qwen3.5), and wraps it in the Qwen4
-  // chat scaffold: <|im_start|>system\nReasoning effort is set to
+  // Encodes each turn's text with the Qwen4 byte-level BPE tokenizer and
+  // wraps it in the Qwen4 chat scaffold:
+  // <|im_start|>system\nReasoning effort is set to
   // {effort}.<|im_end|>\n[<|im_start|>system\n{systemPrompt}<|im_end|>\n]
   // <|im_start|>user\n{prompt}<|im_end|>\n
   // <|im_start|>assistant\n<think>, followed by </think> when the effort is
@@ -200,10 +203,39 @@ private:
 
   // The token ids of `text` (raw UTF-8) by the DP longest-match search over
   // its byte-level BPE string that tokenizeQwen3() uses; the vocabulary must
-  // be loaded. When the vocabulary cannot cover the text: with `strict`,
-  // throws std::runtime_error; else skips back over the uncovered bytes and
-  // drops them (tokenizeQwen3's behavior).
-  std::vector<size_t> encodeBpeDP(const std::string &text, bool strict);
+  // be loaded. Bytes the vocabulary cannot cover are dropped.
+  std::vector<size_t> encodeBpeDP(const std::string &text);
+  // The class of a code point (UnicodeData.h).
+  static unicode::CharClass charClass(uint32_t cp);
+  // The pieces of `text` (UTF-8) that encodeBpe encodes one by one, as the
+  // offsets of their ends: the split of the "pre_tokenizer" of Qwen4's
+  // tokenizer.json,
+  //   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N}
+  //   | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+  // A byte that is not part of a UTF-8 character counts as a character of
+  // class Other.
+  static std::vector<size_t> splitQwen4Pieces(const std::string &text);
+  // The token ids of `text` (raw UTF-8) by byte-level BPE, as HF tokenizers
+  // computes them; the vocabulary must be loaded. The ids from firstSpecial on
+  // are special tokens, recognized in the text; the others are in the order of
+  // their merges, so the id of a token is also the rank of its merge. Throws
+  // std::runtime_error when the vocabulary has no token for a byte.
+  std::vector<size_t> encodeBpe(const std::string &text, size_t firstSpecial);
+  // The id of a byte-level BPE string that is a token but no special one, else
+  // noToken.
+  size_t findBpe(const std::string &token, size_t firstSpecial) const;
+  static constexpr size_t noToken = -1;
+  // The byte-level BPE string `bpe` with the pair of the lowest rank merged
+  // until no pair has one: where each token starts, then the size of `bpe`.
+  // rank(begin, middle, end) is that of merging the tokens at begin and middle,
+  // noToken for a pair without a merge.
+  template <typename Rank>
+  static std::vector<size_t> mergeBpe(const std::string &bpe, Rank rank);
+  // Where the merge that gives token `id` splits it, 0 if it has none. The
+  // vocabulary does not list the merges; those of tokenizer.json are the pairs
+  // that merging the text of a token leaves when the token itself is not used.
+  // A few tokens are left in more than two parts: they have no merge.
+  size_t splitBpe(size_t id, size_t firstSpecial) const;
   // The ids of the Qwen4 chat scaffold around `str` into `ids`
   // (tokenizeQwen4); throws if they need more than `length`.
   void encodeQwen4(std::vector<size_t> &ids, const std::string &reasoningEffort,
@@ -580,7 +612,7 @@ void Text<T, N>::tokenizeQwen3(const std::string &vocab, size_t length) {
 
   // 3. The byte-level BPE string of the prompt (e.g. "你好 😊" becomes
   // "ä½ å¥½ðŁĺĬ"), split by the DP longest-match search (encodeBpeDP)
-  std::vector<size_t> res = encodeBpeDP(this->str, /*strict=*/false);
+  std::vector<size_t> res = encodeBpeDP(this->str);
 
   // 4. Fill in results
   for (size_t id : res) {
@@ -832,8 +864,7 @@ template <typename T, size_t N> std::string Text<T, N>::revertQwen3() {
 }
 
 template <typename T, size_t N>
-std::vector<size_t> Text<T, N>::encodeBpeDP(const std::string &text,
-                                            bool strict) {
+std::vector<size_t> Text<T, N>::encodeBpeDP(const std::string &text) {
   const std::string bpe = this->bytes_to_bpe_string(text);
   const int n = bpe.length();
   std::vector<float> score(n + 1, -1e10);
@@ -855,21 +886,10 @@ std::vector<size_t> Text<T, N>::encodeBpeDP(const std::string &text,
       }
     }
   }
-  if (strict && score[n] < -1e9) {
-    // No split of the whole text: some character has no token (a vocabulary
-    // without the 256 byte tokens). The text after the last reachable
-    // position would be lost.
-    int last = n - 1;
-    while (last > 0 && score[last] < -1e9)
-      last--;
-    throw std::runtime_error(
-        "byte-level BPE: the vocabulary has no token for the text at byte " +
-        std::to_string(last) + " of its byte-level BPE string");
-  }
   std::vector<size_t> res;
   for (int curr = n; curr > 0;) {
     if (score[curr] < -1e9) {
-      curr--; // uncovered: dropped (not strict)
+      curr--; // uncovered: dropped
       continue;
     }
     res.push_back(prevTokenId[curr]);
@@ -879,13 +899,232 @@ std::vector<size_t> Text<T, N>::encodeBpeDP(const std::string &text,
 }
 
 template <typename T, size_t N>
+size_t Text<T, N>::findBpe(const std::string &token,
+                           size_t firstSpecial) const {
+  auto it = tokenToIdMap.find(token);
+  return it == tokenToIdMap.end() || it->second >= firstSpecial ? noToken
+                                                                : it->second;
+}
+
+template <typename T, size_t N>
+template <typename Rank>
+std::vector<size_t> Text<T, N>::mergeBpe(const std::string &bpe, Rank rank) {
+  // The start of each token, and the rank of its merge with the next one
+  std::vector<size_t> begins, ranks;
+  // a byte is one character of one or two UTF-8 bytes
+  for (size_t i = 0; i < bpe.size();
+       i += static_cast<unsigned char>(bpe[i]) < 0x80 ? 1 : 2)
+    begins.push_back(i);
+  begins.push_back(bpe.size());
+  auto rankOf = [&](size_t i) {
+    return i + 2 < begins.size() ? rank(begins[i], begins[i + 1], begins[i + 2])
+                                 : noToken;
+  };
+  for (size_t i = 0; i < begins.size(); i++)
+    ranks.push_back(rankOf(i));
+  while (true) {
+    // the first of the pairs of the lowest rank
+    const size_t i =
+        std::min_element(ranks.begin(), ranks.end()) - ranks.begin();
+    if (ranks[i] == noToken)
+      return begins;
+    begins.erase(begins.begin() + i + 1);
+    ranks.erase(ranks.begin() + i + 1);
+    ranks[i] = rankOf(i);
+    if (i > 0)
+      ranks[i - 1] = rankOf(i - 1);
+  }
+}
+
+template <typename T, size_t N>
+size_t Text<T, N>::splitBpe(size_t id, size_t firstSpecial) const {
+  const std::string &token = idToTokenVec[id];
+  const std::vector<size_t> begins =
+      mergeBpe(token, [&](size_t begin, size_t, size_t end) {
+        const size_t merged =
+            findBpe(token.substr(begin, end - begin), firstSpecial);
+        return merged == id ? noToken : merged;
+      });
+  return begins.size() == 3 ? begins[1] : 0;
+}
+
+template <typename T, size_t N>
+unicode::CharClass Text<T, N>::charClass(uint32_t cp) {
+  const auto *r = std::upper_bound(
+      std::begin(unicode::charRanges), std::end(unicode::charRanges), cp,
+      [](uint32_t c, const unicode::CharRange &x) { return c < x.first; });
+  if (r == std::begin(unicode::charRanges) || cp > (--r)->last)
+    return unicode::CharClass::Other;
+  return r->cls;
+}
+
+template <typename T, size_t N>
+std::vector<size_t> Text<T, N>::splitQwen4Pieces(const std::string &text) {
+  using unicode::CharClass;
+  struct Char {
+    uint32_t cp;
+    CharClass cls;
+    size_t end;
+  };
+  std::vector<Char> chars;
+  for (size_t i = 0; i < text.size();) {
+    const auto lead = static_cast<unsigned char>(text[i]);
+    size_t size = lead < 0x80   ? 1
+                  : lead < 0xC0 ? 0
+                  : lead < 0xE0 ? 2
+                  : lead < 0xF0 ? 3
+                  : lead < 0xF8 ? 4
+                                : 0;
+    uint32_t cp = size == 1 ? lead : lead & (0x7F >> size);
+    bool valid = size != 0 && i + size <= text.size();
+    for (size_t j = 1; valid && j < size; j++) {
+      const auto byte = static_cast<unsigned char>(text[i + j]);
+      valid = (byte & 0xC0) == 0x80;
+      cp = cp << 6 | (byte & 0x3F);
+    }
+    if (!valid)
+      size = 1;
+    i += size;
+    chars.push_back(
+        {valid ? cp : 0xFFFD, valid ? charClass(cp) : CharClass::Other, i});
+  }
+
+  const size_t n = chars.size();
+  auto is = [&](size_t i, CharClass cls) {
+    return i < n && chars[i].cls == cls;
+  };
+  auto isNewline = [&](size_t i) {
+    return i < n && (chars[i].cp == '\r' || chars[i].cp == '\n');
+  };
+  // The first position from i on that is not of class cls
+  auto skip = [&](size_t i, CharClass cls) {
+    while (is(i, cls))
+      i++;
+    return i;
+  };
+  auto lower = [&](size_t i) -> uint32_t {
+    if (i >= n)
+      return 0;
+    const uint32_t cp = chars[i].cp;
+    // U+017F (long s) matches s in a case-insensitive expression
+    return cp >= 'A' && cp <= 'Z' ? cp + 32 : cp == 0x17F ? 's' : cp;
+  };
+  auto contraction = [&](size_t i) -> size_t {
+    if (chars[i].cp != '\'')
+      return 0;
+    const uint32_t a = lower(i + 1), b = lower(i + 2);
+    if (a == 's' || a == 't' || a == 'm' || a == 'd')
+      return 2;
+    if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') ||
+        (a == 'l' && b == 'l'))
+      return 3;
+    return 0;
+  };
+
+  std::vector<size_t> ends;
+  for (size_t i = 0; i < n;) {
+    size_t end;
+    if (size_t size = contraction(i)) {
+      end = i + size;
+    } else if (is(i, CharClass::Letter) ||
+               (!is(i, CharClass::Number) && !isNewline(i) &&
+                is(i + 1, CharClass::Letter))) {
+      end = skip(i + 1, CharClass::Letter);
+    } else if (is(i, CharClass::Number)) {
+      end = i + 1;
+    } else if (is(i, CharClass::Other) ||
+               (chars[i].cp == ' ' && is(i + 1, CharClass::Other))) {
+      end = skip(i + 1, CharClass::Other);
+      while (isNewline(end))
+        end++;
+    } else {
+      // Spaces: up to the last line break among them, else all but the one
+      // before the next word
+      const size_t stop = skip(i, CharClass::Space);
+      end = stop;
+      while (end > i && !isNewline(end - 1))
+        end--;
+      if (end == i)
+        end = stop < n && stop - i > 1 ? stop - 1 : stop;
+    }
+    ends.push_back(chars[end - 1].end);
+    i = end;
+  }
+  return ends;
+}
+
+template <typename T, size_t N>
+std::vector<size_t> Text<T, N>::encodeBpe(const std::string &text,
+                                          size_t firstSpecial) {
+  std::vector<size_t> ids;
+  std::unordered_map<size_t, size_t> splits; // splitBpe of the tokens met
+  auto encodePiece = [&](const std::string &piece) {
+    const std::string bpe = this->bytes_to_bpe_string(piece);
+    // A whole piece that is a token needs no merges ("ignore_merges" of
+    // tokenizer.json): the tokens without a merge are only found this way.
+    if (const size_t whole = findBpe(bpe, firstSpecial); whole != noToken) {
+      ids.push_back(whole);
+      return;
+    }
+    const std::vector<size_t> begins =
+        mergeBpe(bpe, [&](size_t begin, size_t middle, size_t end) {
+          const size_t id =
+              findBpe(bpe.substr(begin, end - begin), firstSpecial);
+          if (id == noToken)
+            return noToken;
+          auto it = splits.find(id);
+          if (it == splits.end())
+            it = splits.emplace(id, splitBpe(id, firstSpecial)).first;
+          return it->second == middle - begin ? id : noToken;
+        });
+    for (size_t i = 0; i + 1 < begins.size(); i++) {
+      ids.push_back(findBpe(bpe.substr(begins[i], begins[i + 1] - begins[i]),
+                            firstSpecial));
+      if (ids.back() == noToken)
+        throw std::runtime_error(
+            "byte-level BPE: the vocabulary has no token for a byte of \"" +
+            piece + "\"");
+    }
+  };
+  auto encode = [&](size_t begin, size_t end) {
+    const std::string part = text.substr(begin, end - begin);
+    size_t from = 0;
+    for (size_t to : splitQwen4Pieces(part)) {
+      encodePiece(part.substr(from, to - from));
+      from = to;
+    }
+  };
+  size_t done = 0;
+  for (size_t i = 0; i < text.size();) {
+    size_t special = 0, size = 0;
+    for (size_t id = firstSpecial; id < idToTokenVec.size(); id++) {
+      const std::string &token = idToTokenVec[id];
+      if (token.size() > size && text.compare(i, token.size(), token) == 0) {
+        special = id;
+        size = token.size();
+      }
+    }
+    if (size == 0) {
+      i++;
+      continue;
+    }
+    encode(done, i);
+    ids.push_back(special);
+    done = i += size;
+  }
+  encode(done, text.size());
+  return ids;
+}
+
+template <typename T, size_t N>
 void Text<T, N>::encodeQwen4(std::vector<size_t> &ids,
                              const std::string &reasoningEffort, size_t length,
                              const std::string &systemPrompt) {
-  const size_t imStart = 248045, imEnd = 248046, newline = 198;
+  const size_t firstSpecial = 248044, imStart = 248045, imEnd = 248046;
+  const size_t newline = 198;
   const size_t thinkOpen = 248068, thinkClose = 248069;
   auto text = [&](const std::string &s) {
-    for (size_t id : encodeBpeDP(s, /*strict=*/true))
+    for (size_t id : encodeBpe(s, firstSpecial))
       ids.push_back(id);
   };
   ids.push_back(imStart);

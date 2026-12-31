@@ -3,8 +3,8 @@
 The text decoder of Qwen4-35B-A3B runs on the 8 A100 cores of a SpacemiT K3
 with the `w4g32` variant of [K3DeepSeekR1.md](K3DeepSeekR1.md): int4
 weights with one f16 scale per 32 rows, kernels generated per shape by
-`import_model.py`. Prompts are text; the vision encoder and the MTP layer
-are not built.
+`import_model.py`. Prompts are text. The default build uses the ordinary
+text decoder with optional MTP support in a separate specification.
 
 The decoder has 40 layers: 30 Gated DeltaNet (linear attention) layers and
 10 sparse-attention layers, each followed by a MoE block of 256 experts (8
@@ -52,7 +52,12 @@ answer without a reasoning block), `low`, `high` or `xhigh`. The scaffold
 is built by the tokenizer, so `--chat-template` is ignored. With
 `--interactive` each line read from stdin is one user turn and `--prompt`
 is the system prompt of every turn. The context is 2048 tokens, prefilled
-in chunks of 512.
+in chunks of 512; generation stops when it is full.
+
+Both user text and the optional system prompt use Qwen4's byte-level BPE.
+It follows the checkpoint tokenizer's piece boundaries and ranked
+merges, including for text such as `RISC-V`. This may change prompt IDs
+and generated text compared with the former longest-token encoder.
 
 The `.rax` is ~43.6 GB, most of it the int4 weights (20.4 GB, read into
 memory) and the n-gram table (21.1 GB, mapped: the rows of each token read
@@ -60,6 +65,47 @@ from the disk); `buddy-cli` extracts it on its first run (~44 GB of disk).
 The weights and the arena of a 512-token prefill call (7.7 GB, faulted in
 when the model loads: `arena_prefault_mb` of the spec) take ~30 GB of the
 board's 32 GB.
+
+### Speculative decoding with MTP
+
+Use `models/qwen4_moe/specs/k3_w4g32_mtp2.json` in the build command above
+to bundle the verification graph, MTP layer, and weights. The full RAX
+package is 44.05 GB. Enable speculative decoding for a single request or in
+the REPL:
+
+```bash
+buddy-cli --model qwen4_moe.rax --speculative --prompt "..."
+buddy-cli --model qwen4_moe.rax --speculative --interactive
+```
+
+`--speculative` is off by default. The compiled verification graph fixes the
+draft count at `verify_rows - 1`. To change it, edit the specification and
+rebuild the package. The draft layer proposes tokens using the main model's
+embeddings and a 131072-row prefix of its LM head. The main model verifies
+the drafts together with the confirmed token. The runtime commits only the
+accepted prefix and repairs the draft K/V cache before the next round.
+Perplexity uses ordinary decoding.
+
+For each request, MTP switches to ordinary decoding when the last 64
+verification rounds average fewer than 1.6 committed tokens per round.
+The measured break-even point was about 1.80. The lower threshold gives
+acceptance time to recover from short dips. With `BUDDY_QWEN4_TIMING=1`,
+the runner reports the verification and draft timings and the window
+that triggered any switch.
+
+On a K3 with 8 A100 cores, each of 12 prompts was run once in each mode
+with greedy decoding and reasoning disabled. The output token IDs
+matched. The lowest sampled available memory was 1.21 GiB with MTP.
+
+| Prompts | Decode speedup | Including prefill |
+| --- | ---: | ---: |
+| Code | 1.42x | 1.34x |
+| Math | 1.53x | 1.42x |
+| Summary | 1.32x | 1.15x |
+| Chat | 1.02x | 1.02x |
+| Mean | 1.32x | 1.23x |
+
+Two chat prompts ran about 2% slower with MTP.
 
 ## How it works
 
@@ -75,6 +121,18 @@ The gated delta rule kernel runs each value head's tokens in order: for each
 token, one pass over the 128 x 128 state decays it and computes its
 prediction of v, a second one adds the update and computes the output; the
 state is updated in place.
+
+For verification batches of two to four rows, the RVV dense kernels reuse
+the decode weight tiles and preserve each row's accumulation order. The
+MoE matrix-engine kernels share an activation block across experts.
+Verification GDR and convolution kernels read the incoming recurrent
+state without updating it. A separate GDR kernel applies the accepted
+rows to the persistent state.
+
+A Qwen4 specification with `verify_rows` emits a verification graph and
+its result layout. The generated session holds the logits and intermediate
+states from that call until `commit(rows)` advances the accepted prefix.
+The default specification uses the ordinary prefill and decode graphs.
 
 The MoE blocks run on the matrix engine in prefill and decode (`"moe_ime"`
 of the spec, with `"prefill_ime"`): the experts' weights (and the shared

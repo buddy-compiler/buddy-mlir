@@ -32,6 +32,8 @@
 #    one func.func per shape in one module (scf / vector / memref,
 #    scf.parallel for the threads); LLVM lowers the inner loop to vle8 / vsll /
 #    vsra / vwmacc.vx.
+#    Verification uses few-row kernels and _keep variants that omit unused
+#    state writes. Commit kernels apply the accepted rows to recurrent state.
 #
 # Weight layout. W[K, N] is int4 with one f16 scale per (32-row group,
 # column), rounded like llama.cpp Q4_0 (d = signed max / -8, q in [-8, 7]).
@@ -67,6 +69,7 @@ from ..operation import (
     AddMMOp,
     AmaxOp,
     CacheAttentionOp,
+    CacheUpdateOp,
     CallExternalOp,
     CausalConv1dOp,
     DivOp,
@@ -237,19 +240,30 @@ def pack_glu(wg: numpy.ndarray, wu: numpy.ndarray) -> numpy.ndarray:
 
 
 def kernel_spec(
-    kind: str, m: int, k: int, ns: list, bias: bool, threads: int, ime=False
+    kind: str,
+    m: int,
+    k: int,
+    ns: list,
+    bias: bool,
+    threads: int,
+    ime=False,
+    few=False,
 ) -> dict:
     """A matmul kernel: kind "plain" (x W), "multi" (x [W0 | W1 | ...] with
     one result per part, q / k / v) or "glu" (silu(x Wg) * (x Wu)); with
     `ime`, its tiles run on the matrix engine (IME layout, IME_ROWS rows
-    per call: m a multiple of IME_ROWS, in blocks of IME_ROWS rows)."""
+    per call: m a multiple of IME_ROWS, in blocks of IME_ROWS rows).
+    `few` opts into RVV decode tiling with a K split for small
+    plain matmuls."""
+    if few and ime:
+        raise ValueError("few-row dense kernels require RVV")
     name = f"k3_q4_{kind}_m{m}_k{k}_n{'_'.join(map(str, ns))}"
     if bias:
         name += "_b"
     direct = False
     if ime:
-        assert m % IME_ROWS == 0, m
         name += "_ime"
+        assert m % IME_ROWS == 0, m
         # "ime_direct": a chunk of several IME calls of a small K (<= 512:
         # little work per tile): all its rows quantized at once and its
         # (row block, tile) items in one parallel loop, the activations read
@@ -258,7 +272,7 @@ def kernel_spec(
         direct = m > IME_ROWS and k // G <= 16
         if direct:
             name += "_d"
-    return {
+    spec = {
         "ime": ime,
         "ime_direct": direct,
         "name": name,
@@ -269,6 +283,11 @@ def kernel_spec(
         "bias": bias,
         "threads": threads,
     }
+    if few:
+        assert kind in ("plain", "multi") and 2 <= m <= 4, spec
+        spec["few"] = True
+        spec["name"] += "_few"
+    return spec
 
 
 # ---------------------------------------------------------------------------
@@ -294,11 +313,15 @@ class _Rewriter:
         merge_pairs=False,
         router_bf16=False,
         moe_ime=False,
+        few=False,
+        mtp=False,
     ):
         self.g = graph
         self.merge_pairs = merge_pairs
         self.router_bf16 = router_bf16
         self.moe_ime = moe_ime
+        self.few = few
+        self.mtp = mtp
         self.f32_routers = []  # replaced by bf16 copies (rewrite_moe)
         self.m = m
         self.threads = threads
@@ -325,7 +348,10 @@ class _Rewriter:
         return pack_glu_both(wg, wu)
 
     def kernel_spec(self, kind, m, k, ns, bias, ime=False):
-        return kernel_spec(kind, m, k, ns, bias, self.threads, ime)
+        if self.few and kind not in ("plain", "multi"):
+            raise RuntimeError(f"k3_w4: {kind} has no few-row kernel")
+        few = self.few and (not self.mtp or m == self.m)
+        return kernel_spec(kind, m, k, ns, bias, self.threads, ime, few)
 
     def add_param(self, name, array: numpy.ndarray, dtype: TensorDType):
         """A new parameter, after the existing ones (the importer binds
@@ -353,7 +379,11 @@ class _Rewriter:
         the matrix engine."""
         tiles, ime = packed
         self.set_param(name, tiles, TensorDType.Int8)
-        on_ime = self.use_ime and rows == self.m and rows % IME_ROWS == 0
+        on_ime = (
+            self.use_ime
+            and (rows == self.m or (self.mtp and rows % self.m == 0))
+            and rows % IME_ROWS == 0
+        )
         if on_ime:
             self.ime_weights.add(name)
         if name in self.ime_weights:
@@ -778,10 +808,15 @@ class _Rewriter:
                 inter,
                 experts,
                 topk,
-                self.threads,
+                min(self.threads, DECODE_BW_THREADS)
+                if self.few
+                else self.threads,
                 bool(shared),
                 ime,
+                few=self.few,
             )
+            if self.few:
+                spec["router_threads"] = self.threads
             # router_bf16: the router as bf16 (bf16_bytes; exact for a bf16
             # checkpoint), half the bytes each row reads, in a parameter of
             # its own: the f32 one may have other users (router logits as
@@ -823,19 +858,32 @@ class _Rewriter:
     def rewrite_plain(self):
         """Every other Linear -> one "plain" kernel, with the rows of its
         input (the lm_head of a prefill chunk sees its last row only)."""
+        shared = {}
         for node in list(self.g.body):
-            if not isinstance(node, MatmulOp) or not self.is_linear(node):
+            if not isinstance(node, MatmulOp):
+                continue
+            w = str(node.args[1])
+            packed = shared.get(w)
+            if packed is None and not self.is_linear(node):
                 continue
             if node.name in self.keep_f32:
                 continue
-            w = str(node.args[1])
-            W = self.weight(w)
-            kdim, n = W.shape
             rows = list(node.tensor_meta["shape"])[0]
             lhs = str(node.args[0])
             self.unlink(node)
             node._parents = []
-            w, ime = self.set_weights(w, self.pack_q4(W), rows)
+            if packed is None:
+                W = self.weight(w)
+                kdim, n = W.shape
+                packed_w, ime = self.set_weights(w, self.pack_q4(W), rows)
+                if self.mtp:
+                    shared[w] = (rows, kdim, n, packed_w, ime)
+            else:
+                packed_rows, kdim, n, packed_w, ime = packed
+                if rows != packed_rows:
+                    raise RuntimeError(
+                        "k3_w4: shared MTP projection has different row counts"
+                    )
             spec = self.kernel_spec("plain", rows, kdim, [n], False, ime)
             if rows == 1 and self.m > 1:
                 # the lm_head of a prefill chunk: computed only when the
@@ -844,7 +892,7 @@ class _Rewriter:
                 spec["prefill_logits"] = True
             call = CallExternalOp(
                 call_func_name=spec["name"],
-                args=[lhs, w],
+                args=[lhs, packed_w],
                 args_index=[0, 0],
                 tensor_meta={
                     "shape": [rows, n],
@@ -855,7 +903,7 @@ class _Rewriter:
             )
             self.kernels[spec["name"]] = spec
             self.replace(node, call)
-            self.link(call, [lhs, w])
+            self.link(call, [lhs, packed_w])
 
     def _rope_input(self, name):
         """x of rope(x) = x * cos + rotate_half(x) * sin (HF Qwen2)."""
@@ -1033,7 +1081,7 @@ class _Rewriter:
                 dim <= 0
                 or kv_heads <= 0
                 or dim % ATTN_DIMS
-                or (m != 1 and m % ATTN_ROWS)
+                or (not 1 <= m <= 4 and (m < 1 or m % ATTN_ROWS))
                 or hd_all % dim
                 or heads % kv_heads
                 or self._shape(vc) != cshape
@@ -1044,7 +1092,8 @@ class _Rewriter:
                 raise RuntimeError(
                     "k3_w4: cache_attention: needs q [T, Hq * D], k / v "
                     "[T, Hkv * D], caches [1, Hkv, L, D], pos [T], Hq a "
-                    f"multiple of Hkv, D a multiple of {ATTN_DIMS}, T 1 or "
+                    f"multiple of Hkv, D a multiple of {ATTN_DIMS}, "
+                    "T 1 to 4 or "
                     f"a multiple of {ATTN_ROWS}; got q {[m, hd_all]}, k "
                     f"{self._shape(k)}, v {self._shape(v)}, caches {cshape} "
                     f"/ {self._shape(vc)}, pos {self._shape(pos)}"
@@ -1097,6 +1146,34 @@ class _Rewriter:
                 gi = self.g.node_table[c]
                 if isinstance(gi, GetItemOp) and gi.args[1] in (1, 2):
                     gi._arguments = [gi.args[0], gi.args[1] + 1]
+
+    def rewrite_cache_update(self):
+        """Write MTP keys and values to the cache at the supplied positions."""
+        for node in list(self.g.body):
+            if not isinstance(node, CacheUpdateOp):
+                continue
+            args = [str(arg) for arg in node.args]
+            key, value, kc, vc, pos = map(self._shape, args)
+            if len(kc) != 4 or kc[0] != 1 or kc != vc:
+                raise RuntimeError(
+                    "k3_w4: cache_update needs matching [1, Hkv, L, D] caches"
+                )
+            _, heads, context, dim = kc
+            rows = pos[0]
+            if pos != [rows] or key != [rows, heads * dim] or value != key:
+                raise RuntimeError(
+                    "k3_w4: cache_update has incompatible "
+                    "row and position shapes"
+                )
+            spec = {
+                "name": f"k3_kv_update_m{rows}_h{heads}_c{context}_d{dim}",
+                "kind": "kv_update",
+                "m": rows,
+                "heads": heads,
+                "ctx": context,
+                "dim": dim,
+            }
+            self._call_for(node, spec, args, written=(2, 3))
 
     def rewrite_qk_norm_rope(self):
         """buddy::qk_norm_rope (frontend cache_attention.py: the per-head
@@ -1182,9 +1259,20 @@ class _Rewriter:
                     f"{self._shape(args[4])}, z {self._shape(args[6])}, "
                     f"norm_w {self._shape(args[7])}, state {sshape}"
                 )
+            keep = self._keep_state(node)
             spec = gdr_spec(
-                m, qk // dk, hv, dk, dv, self.threads, float(node.args[8])
+                m,
+                hk,
+                hv,
+                dk,
+                dv,
+                self.threads,
+                float(node.args[8]),
+                keep_state=keep,
             )
+            if keep:
+                self._call_for(node, spec, args, first_only=True)
+                continue
             self.kernels[spec["name"]] = spec
             call = CallExternalOp(
                 call_func_name=spec["name"],
@@ -1224,8 +1312,26 @@ class _Rewriter:
                     f"x {[m, c]}, state {self._shape(args[1])}, w "
                     f"{self._shape(args[2])}, dilation {dilation}"
                 )
-            spec = conv_spec(m, c, taps, dilation, span, self.threads)
-            self._call_for(node, spec, args, written=[1])
+            keep = self._keep_state(node)
+            spec = conv_spec(
+                m, c, taps, dilation, span, self.threads, keep_state=keep
+            )
+            if keep:
+                self._call_for(node, spec, args[:3], first_only=True)
+            else:
+                self._call_for(node, spec, args, written=[1])
+
+    def _keep_state(self, node):
+        """Delete unused state outputs so the kernel can omit their writes."""
+        items = [self.g.node_table[name] for name in node._children]
+        if any(not isinstance(item, GetItemOp) for item in items):
+            return False
+        state_items = [item for item in items if item.args[1] != 0]
+        if any(item._children for item in state_items):
+            return False
+        for item in state_items:
+            self.delete(item)
+        return True
 
     def rewrite_hyper_connections(self):
         """The elementwise operations of hyper-connection residuals (frontend
@@ -1343,12 +1449,14 @@ class _Rewriter:
             self.getitem(x, call, 0, shape)
             self.getitem(node, call, 1, shape)
 
-    def _call_for(self, node, spec, args, written=()):
+    def _call_for(self, node, spec, args, written=(), first_only=False):
         """Put a call of the kernel `spec` with `args` in place of `node`
         (same name and results: getitems of a node of several results stay
         as they are)."""
         self.kernels[spec["name"]] = spec
         shape = node.tensor_meta["shape"]
+        if first_only:
+            shape = shape[0]
         multi = isinstance(shape, (list, tuple)) and isinstance(
             shape[0], (list, tuple, torch.Size)
         )
@@ -1621,6 +1729,8 @@ def k3_w4_rewrite(
     merge_pairs: bool = False,
     router_bf16: bool = False,
     moe_ime: bool = False,
+    few: bool = False,
+    mtp: bool = False,
 ) -> list:
     """Rewrite the Linear layers and attention of `graph` (m rows per call,
     start position in the graph input `pos_input`) to kernel calls; the
@@ -1640,6 +1750,8 @@ def k3_w4_rewrite(
     MoE routers stored as bf16 (exact for a bf16 checkpoint), read as f32.
     `moe_ime`: with `use_ime`, the MoE blocks on the matrix engine too
     (_moe_ime), in both graphs: the first rewritten decides.
+    `few`: use the few-row kernels for verification.
+    `mtp`: share packed weights between repeated projections within a graph.
 
     `rewriter`: the _Rewriter subclass of another kernel collection.
 
@@ -1657,14 +1769,21 @@ def k3_w4_rewrite(
         merge_pairs=merge_pairs,
         router_bf16=router_bf16,
         moe_ime=moe_ime,
+        few=few,
+        mtp=mtp,
     )
     rw.mark_moe_routers()
-    rw.rewrite_qkv()
+    # The MTP KV graphs only use K and V; keep their packed weights in
+    # separate parameters that also appear in the draft graph.
+    if not mtp:
+        rw.rewrite_qkv()
     rw.rewrite_glu()
     rw.rewrite_moe()
     rw.rewrite_plain()
     rw.rewrite_attention(pos_input)
     rw.rewrite_cache_attention()
+    if mtp:
+        rw.rewrite_cache_update()
     rw.rewrite_qk_norm_rope()
     rw.rewrite_gated_delta_rule()
     rw.rewrite_causal_conv1d()
@@ -1998,7 +2117,7 @@ def _accumulate(fn, ty, spec, a, wtile, rows, g_lo=None, g_hi=None):
 def _tile_fn(ty, spec):
     """One weight tile (NB output columns) for all the rows."""
     m = spec["m"]
-    mb = 1 if m == 1 else PREFILL_MB
+    mb = m if m in (1, 2, 3) else PREFILL_MB
     assert m % mb == 0, (m, mb)
     names = ["w", "xq", "xs", "wt", "out", "ocol"]
     if spec["kind"] == "glu":
@@ -2053,10 +2172,10 @@ def _q8_group(fn, ty, xv):
 
 
 def _ksplit(spec) -> int:
-    """Parts of K of a one-row plain kernel with fewer tiles than threads
-    (_tiles_ksplit), else 1: a low-rank projection of 256 columns (2 tiles)
-    otherwise runs on 2 of the threads. Also 2 for few long tiles."""
-    if spec["m"] != 1 or spec["kind"] != "plain" or spec.get("ime"):
+    """Parts of K of a decode plain kernel with fewer tiles than threads.
+    Also split long tiles when there are only a few tiles per thread."""
+    few_rows = spec["m"] in (1, 2, 3) or spec.get("few")
+    if not few_rows or spec["kind"] != "plain" or spec.get("ime"):
         return 1
     tiles, threads = spec["ns"][0] // NB, spec["threads"]
     if tiles >= threads:
@@ -2112,6 +2231,91 @@ def _tiles_ksplit(fn, ty, spec, a, xq, xs, y, ks):
         if spec.get("residual"):
             v = _addf(_read(vf, a["res"], [fn.idx(0), col], f0), v)
         vector.StoreOp(v, y, [fn.idx(0), col])
+    memref.DeallocOp(part)
+
+
+def _store_ksplit_tile(fn, ty, spec, a, y, part, ks, rows, col, f0):
+    """Sum a tile's scratch values in the same K-slice order for every row."""
+    vf = _vec(NB, ty.f32)
+    for r in rows:
+        at = [col] if spec["m"] == 1 else [r, col]
+        v = vector.LoadOp(vf, part, [fn.idx(0), *at]).result
+        for p in range(1, ks):
+            v = _addf(v, vector.LoadOp(vf, part, [fn.idx(p), *at]).result)
+        if spec["bias"]:
+            v = _addf(v, _read(vf, a["bias"], [col], f0))
+        if spec.get("residual"):
+            v = _addf(_read(vf, a["res"], [r, col], f0), v)
+        vector.StoreOp(v, y, [r, col])
+
+
+def _ksplit_part_fn(ty, spec):
+    """Accumulate one slice into its tile view, separate from scheduling."""
+    m, n = spec["m"], spec["ns"][0]
+    out_type = _memref([m, NB], ty.f32, [n, 1])
+    args = [ty.bytes, *_act_types(ty, spec), *([ty.index] * 3), out_type]
+    fn = _Fn(f"{spec['name']}__part", args, [], public=False)
+    fn.op.attributes["no_inline"] = ir.UnitAttr.get()
+    w, xq, xs, tile, g_lo, g_hi, out = fn.args
+    with ir.InsertionPoint(fn.entry):
+        rows = [fn.idx(r) for r in range(m)]
+        values = _accumulate(
+            fn, ty, spec, {"w": w, "xq": xq, "xs": xs}, tile, rows, g_lo, g_hi
+        )
+        for row, value in zip(rows, values):
+            vector.StoreOp(value, out, [row, fn.idx(0)])
+        func.ReturnOp([])
+
+
+def _tiles_ksplit_few(fn, ty, spec, a, xq, xs, y, ks):
+    """Keep all parts of a tile local when there are enough tiles to fill
+    the pool; otherwise spread each tile's individual K slices."""
+    m, n, groups = spec["m"], spec["ns"][0], spec["k"] // G
+    nt, groups_per_part = n // NB, groups // ks
+    assert groups % ks == 0
+    f0 = fn.const(ty.f32, 0.0)
+    part = _alloc(_memref([ks, m, n], ty.f32))
+    part_type = _memref([m, NB], ty.f32, [n, 1])
+    dynamic = ir.ShapedType.get_dynamic_size()
+    rows = [fn.idx(r) for r in range(m)]
+
+    def accumulate(tile, slice_no, col):
+        dst = memref.SubViewOp(
+            part_type,
+            part,
+            [slice_no, col],
+            [],
+            [],
+            [dynamic, 0, dynamic],
+            [1, m, NB],
+            [1, 1, 1],
+        ).result
+        span = fn.idx(groups_per_part)
+        lo = _muli(slice_no, span)
+        func.CallOp(
+            [],
+            f"{spec['name']}__part",
+            [a["w"], xq, xs, tile, lo, _addi(lo, span), dst],
+        )
+
+    if nt >= spec["threads"]:
+        body, (tile,) = _parallel(fn, [fn.idx(nt)])
+        with ir.InsertionPoint(body):
+            col = _muli(tile, fn.idx(NB))
+            for p in range(ks):
+                accumulate(tile, fn.idx(p), col)
+            _store_ksplit_tile(fn, ty, spec, a, y, part, ks, rows, col, f0)
+            scf.ReduceOp([], 0)
+    else:
+        body, (item,) = _parallel(fn, [fn.idx(nt * ks)])
+        with ir.InsertionPoint(body):
+            tile = _divui(item, fn.idx(ks))
+            p = arith.RemUIOp(item, fn.idx(ks)).result
+            accumulate(tile, p, _muli(tile, fn.idx(NB)))
+            scf.ReduceOp([], 0)
+        for tile in range(nt):
+            col = fn.idx(tile * NB)
+            _store_ksplit_tile(fn, ty, spec, a, y, part, ks, rows, col, f0)
     memref.DeallocOp(part)
 
 
@@ -2317,7 +2521,10 @@ def _matmul_fn(ty, spec):
             if m == 1 and ks == 1 and tiles >= 16:
                 tthreads = min(threads, DECODE_BW_THREADS)
             if ks > 1:
-                _tiles_ksplit(fn, ty, spec, a, xq, xs, ys[0], ks)
+                if 2 <= m <= 4:
+                    _tiles_ksplit_few(fn, ty, spec, a, xq, xs, ys[0], ks)
+                else:
+                    _tiles_ksplit(fn, ty, spec, a, xq, xs, ys[0], ks)
                 passes = []
             elif spec.get("ime"):
                 gp = _ime_pass_groups(groups)
@@ -2376,6 +2583,23 @@ def _prefill_logits_flag(ty):
         func.ReturnOp([])
 
 
+def _tile_output(fn, ty, ns, ys, tile, width):
+    """The destination and local column of a tile in concatenated outputs."""
+    col = _muli(tile, fn.idx(width))
+    dsts = [memref.CastOp(ty.mat, y).result for y in ys]
+    dst = dsts[-1]
+    dcol = _subi(col, fn.idx(sum(ns[:-1])))
+    for i in range(len(ns) - 2, -1, -1):
+        inside = arith.CmpIOp(
+            arith.CmpIPredicate.ult, tile, fn.idx(sum(ns[: i + 1]) // width)
+        ).result
+        dst = arith.SelectOp(inside, dsts[i], dst).result
+        dcol = arith.SelectOp(
+            inside, _subi(col, fn.idx(sum(ns[:i]))), dcol
+        ).result
+    return dst, dcol, col
+
+
 def _tiles(fn, ty, spec, a, xq, xs, ys, tw, tiles, threads, g0):
     """The parallel loop of the tiles of _matmul_fn (IME: of the pass from
     group g0 on)."""
@@ -2388,21 +2612,7 @@ def _tiles(fn, ty, spec, a, xq, xs, ys, tw, tiles, threads, g0):
         tl = scf.ForOp(lo, hi, fn.idx(1))
         with ir.InsertionPoint(tl.body):
             t = tl.induction_variable
-            col = _muli(t, fn.idx(tw))
-            dsts = [memref.CastOp(ty.mat, y).result for y in ys]
-            # multi: the output the tile belongs to, and its column there
-            dst = dsts[-1]
-            dcol = _subi(col, fn.idx(sum(ns[:-1])))
-            for i in range(len(ns) - 2, -1, -1):
-                inside = arith.CmpIOp(
-                    arith.CmpIPredicate.ult,
-                    t,
-                    fn.idx(sum(ns[: i + 1]) // tw),
-                ).result
-                dst = arith.SelectOp(inside, dsts[i], dst).result
-                dcol = arith.SelectOp(
-                    inside, _subi(col, fn.idx(sum(ns[:i]))), dcol
-                ).result
+            dst, dcol, col = _tile_output(fn, ty, ns, ys, t, tw)
             args = [a["w"], xq, xs, t, dst, dcol]
             if kind == "glu":
                 args.append(dst)
@@ -2429,15 +2639,26 @@ def bf16_bytes(w: numpy.ndarray) -> numpy.ndarray:
 
 
 def moe_spec(
-    m, k, inter, experts, topk, threads, shared=False, ime=False
+    m,
+    k,
+    inter,
+    experts,
+    topk,
+    threads,
+    shared=False,
+    ime=False,
+    few=False,
 ) -> dict:
     """A MoE block (buddy::moe_experts, frontend moe.py, with its routing):
     m rows of k, `topk` of `experts` experts each, of intermediate size
     `inter`. With `shared` (buddy::moe_experts_shared), also a gated shared
     expert of the same intermediate size: expert number `experts` of the
     packed weights, in one more slot of every row (_moe_slots). With `ime`,
-    on the matrix engine (_moe_ime, pack_moe_ime weights)."""
-    return {
+    on the matrix engine (_moe_ime, pack_moe_ime weights). The opt-in `few`
+    path uses one activation block shared by all experts for 2 to 8 rows."""
+    if few:
+        assert 2 <= m <= 8, m
+    spec = {
         "name": f"k3_moe_m{m}_k{k}_i{inter}_e{experts}_t{topk}"
         + ("_s" if shared else "")
         + ("_ime" if ime else ""),
@@ -2452,6 +2673,10 @@ def moe_spec(
         "threads": threads,
         "bias": False,
     }
+    if few:
+        spec["few"] = True
+        spec["name"] += "_few"
+    return spec
 
 
 def _moe_slots(spec) -> int:
@@ -2646,40 +2871,51 @@ def _moe_route(fn, ty, spec, x, wr, idx, wts):
     (number `experts`), weighted by sigmoid(x[r] . shared gate weight),
     the dot product computed with the logits."""
     m, k, ne, kk = spec["m"], spec["k"], spec["experts"], spec["topk"]
-    threads = spec["threads"]
+    # The number of routing partitions fixes the summation order. A few-row
+    # kernel can use fewer expert workers while retaining decode's partitions.
+    threads = spec.get("router_threads", spec["threads"])
     shared = bool(spec.get("shared"))
     wsg = fn.args[4] if shared else None
     ve = _vec(ne, ty.f32)
     f0 = fn.const(ty.f32, 0.0)
 
-    def dot(r, k0, k1):
-        """(the logits of x[r, k0:k1], its shared gate dot product or
-        None)."""
-        init = [fn.const(ve, 0.0)] + ([f0] if shared else [])
+    def dot(rows, k0, k1):
+        """Router logits and shared gate dot products for slices of x."""
+        nrows = len(rows)
+        init = [fn.const(ve, 0.0)] * nrows + ([f0] * nrows if shared else [])
         dl = scf.ForOp(k0, k1, fn.idx(1), init)
         with ir.InsertionPoint(dl.body):
             c = dl.induction_variable
-            xs = memref.LoadOp(x, [r, c]).result
-            if spec.get("router_bf16"):
-                raw = vector.LoadOp(
-                    _vec(2 * ne, ty.i8), wr, [_muli(c, fn.idx(2 * ne))]
-                ).result
-                bits = arith.ExtUIOp(
-                    _vec(ne, ty.i32),
-                    vector.BitCastOp(_vec(ne, ty.i16), raw).result,
-                ).result
-                wv = vector.BitCastOp(
-                    ve,
-                    arith.ShLIOp(bits, fn.const(_vec(ne, ty.i32), 16)).result,
-                ).result
-            else:
-                wv = _read(ve, wr, [c, fn.idx(0)], f0)
-            acc = [_fma(_bcast(ve, xs), wv, dl.inner_iter_args[0])]
-            if shared:
-                ws = memref.LoadOp(wsg, [c]).result
-                acc.append(_fma(xs, ws, dl.inner_iter_args[1]))
-            scf.YieldOp(acc)
-        return dl.results[0], (dl.results[1] if shared else None)
+            logits, gates = [], []
+            for i, row in enumerate(rows):
+                xs = memref.LoadOp(x, [row, c]).result
+                if i == 0:
+                    if spec.get("router_bf16"):
+                        raw = vector.LoadOp(
+                            _vec(2 * ne, ty.i8), wr, [_muli(c, fn.idx(2 * ne))]
+                        ).result
+                        bits = arith.ExtUIOp(
+                            _vec(ne, ty.i32),
+                            vector.BitCastOp(_vec(ne, ty.i16), raw).result,
+                        ).result
+                        wv = vector.BitCastOp(
+                            ve,
+                            arith.ShLIOp(
+                                bits, fn.const(_vec(ne, ty.i32), 16)
+                            ).result,
+                        ).result
+                    else:
+                        wv = _read(ve, wr, [c, fn.idx(0)], f0)
+                logits.append(_fma(_bcast(ve, xs), wv, dl.inner_iter_args[i]))
+                if shared:
+                    if i == 0:
+                        ws = memref.LoadOp(wsg, [c]).result
+                    gates.append(_fma(xs, ws, dl.inner_iter_args[nrows + i]))
+            scf.YieldOp(logits + gates)
+        return [
+            (dl.results[i], dl.results[nrows + i] if shared else None)
+            for i in range(nrows)
+        ]
 
     def select(r, logits, sg):
         iota = _const_vec(ve, [float(i) for i in range(ne)])
@@ -2715,10 +2951,42 @@ def _moe_route(fn, ty, spec, x, wr, idx, wts):
             memref.StoreOp(fn.idx(ne), idx, [r, fn.idx(kk)])
             memref.StoreOp(_divf(one, _addf(one, e)), wts, [r, fn.idx(kk)])
 
+    if spec.get("few"):
+        part = _alloc(_memref([threads, m, ne], ty.f32))
+        psg = _alloc(_memref([threads, m], ty.f32)) if shared else None
+        rows = [fn.idx(r) for r in range(m)]
+        body, (t,) = _parallel(fn, [fn.idx(threads)])
+        with ir.InsertionPoint(body):
+            nt = fn.idx(threads)
+            k0 = _divui(_muli(t, fn.idx(k)), nt)
+            k1 = _divui(_muli(_addi(t, fn.idx(1)), fn.idx(k)), nt)
+            for r, (lv, sv) in zip(rows, dot(rows, k0, k1)):
+                vector.StoreOp(lv, part, [t, r, fn.idx(0)])
+                if shared:
+                    memref.StoreOp(sv, psg, [t, r])
+            scf.ReduceOp([], 0)
+        body, (r,) = _parallel(fn, [fn.idx(m)])
+        with ir.InsertionPoint(body):
+            logits = fn.const(ve, 0.0)
+            sg = f0 if shared else None
+            for i in range(threads):
+                logits = _addf(
+                    logits,
+                    vector.LoadOp(ve, part, [fn.idx(i), r, fn.idx(0)]).result,
+                )
+                if shared:
+                    sg = _addf(sg, memref.LoadOp(psg, [fn.idx(i), r]).result)
+            select(r, logits, sg)
+            scf.ReduceOp([], 0)
+        if shared:
+            memref.DeallocOp(psg)
+        memref.DeallocOp(part)
+        return
+
     if m > 1:
         body, (r,) = _parallel(fn, [fn.idx(m)])
         with ir.InsertionPoint(body):
-            select(r, *dot(r, fn.idx(0), fn.idx(k)))
+            select(r, *dot([r], fn.idx(0), fn.idx(k))[0])
             scf.ReduceOp([], 0)
         return
     r0 = fn.idx(0)
@@ -2729,7 +2997,7 @@ def _moe_route(fn, ty, spec, x, wr, idx, wts):
         nt = fn.idx(threads)
         k0 = _divui(_muli(t, fn.idx(k)), nt)
         k1 = _divui(_muli(_addi(t, fn.idx(1)), fn.idx(k)), nt)
-        lv, sv = dot(r0, k0, k1)
+        ((lv, sv),) = dot([r0], k0, k1)
         vector.StoreOp(lv, part, [t, fn.idx(0)])
         if shared:
             memref.StoreOp(sv, psg, [t])
@@ -3318,8 +3586,8 @@ def _moe_ime(fn, ty, spec, bufs, wgu, wd, y):
                 acc,
                 c64(1),
                 c64(0) if pf is None else pf,
-                # one row: its sums only
-                c64(8 if m == 1 else -1),
+                # Keep only the sums of the active rows during decode.
+                c64(8 * m if m == 1 or spec.get("few") else -1),
             ],
         )
 
@@ -3389,7 +3657,16 @@ def _moe_ime(fn, ty, spec, bufs, wgu, wd, y):
     wgu_p, wd_p = ptr_of(wgu), ptr_of(wd)
 
     def gate_up_block(
-        e, t, as_p, sp, rows, h, hrow0, halves=None, prefetch=False
+        e,
+        t,
+        as_p,
+        sp,
+        rows,
+        h,
+        hrow0,
+        halves=None,
+        prefetch=False,
+        visit_row=None,
     ):
         """The 64 h columns of tile t of expert e for the rows of the row
         block at as_p: h[hrow0 + r, ...] for r in rows (a step's blocks:
@@ -3410,10 +3687,51 @@ def _moe_ime(fn, ty, spec, bufs, wgu, wd, y):
                     fn.idx(8 * (nsb // 2 * half + hb)),
                 )
                 for r in rows:
-                    hv = _silu_mul(
-                        fn, ty, sums(sp, 2 * hb, r), sums(sp, 2 * hb + 1, r), 8
-                    )
-                    vector.StoreOp(hv, h, [_addi(hrow0, fn.idx(r)), col])
+
+                    def put(r=r, hb=hb, col=col):
+                        hv = _silu_mul(
+                            fn,
+                            ty,
+                            sums(sp, 2 * hb, r),
+                            sums(sp, 2 * hb + 1, r),
+                            8,
+                        )
+                        vector.StoreOp(hv, h, [_addi(hrow0, fn.idx(r)), col])
+
+                    if visit_row is None:
+                        put()
+                    else:
+                        visit_row(r, put)
+
+    if spec.get("few"):
+
+        def down_step(e, t, half, a, sp):
+            tile = _addi(
+                _muli(as_i64(t), c64(MOE_TILE_BLOCKS // nsb)), c64(half)
+            )
+            b = _addi(
+                _addi(wd_p, _muli(as_i64(e), c64(dn_bytes))),
+                _muli(tile, c64(dn_tile)),
+            )
+            step(b, gi, dn_gstride, a, sp)
+
+        _moe_ime_few(
+            fn,
+            ty,
+            spec,
+            bufs,
+            y,
+            items=items,
+            ptr_of=ptr_of,
+            as_i64=as_i64,
+            store_row=store_row,
+            q8_of=q8_of,
+            gate_up_block=gate_up_block,
+            down_step=down_step,
+            sums=sums,
+        )
+        memref.DeallocOp(scratch)
+        return
 
     as_x = None
     if m == 1:
@@ -3702,6 +4020,167 @@ def _moe_ime(fn, ty, spec, bufs, wgu, wd, y):
         memref.DeallocOp(buf)
 
 
+def _moe_ime_few(
+    fn,
+    ty,
+    spec,
+    bufs,
+    y,
+    *,
+    items,
+    ptr_of,
+    as_i64,
+    store_row,
+    q8_of,
+    gate_up_block,
+    down_step,
+    sums,
+):
+    """Collect the active experts and share one block of input across them.
+
+    Record each expert's slot in every row, then merge its results in the
+    original slot order for that row.
+    """
+    m, k, inter, kk = spec["m"], spec["k"], spec["inter"], _moe_slots(spec)
+    idx, wts, xq, xs, _, _, _ = bufs
+    experts = _moe_packed_experts(spec)
+    max_union = min(m * kk, experts)
+    zero, one, missing = fn.idx(0), fn.idx(1), fn.idx(-1)
+    expert_to_union = _alloc(_memref([experts], ty.index))
+    union_to_expert = _alloc(_memref([max_union], ty.index))
+    slots = _alloc(_memref([max_union, m], ty.index))
+    init = scf.ForOp(zero, fn.idx(experts), one)
+    with ir.InsertionPoint(init.body):
+        memref.StoreOp(missing, expert_to_union, [init.induction_variable])
+        scf.YieldOp([])
+    collect = scf.ForOp(zero, fn.idx(m * kk), one, [zero])
+    with ir.InsertionPoint(collect.body):
+        pair, used = collect.induction_variable, collect.inner_iter_args[0]
+        row = _divui(pair, fn.idx(kk))
+        slot = arith.RemUIOp(pair, fn.idx(kk)).result
+        expert = memref.LoadOp(idx, [row, slot]).result
+        prev = memref.LoadOp(expert_to_union, [expert]).result
+        first = arith.CmpIOp(arith.CmpIPredicate.eq, prev, missing).result
+        insert = scf.IfOp(first, [ty.index, ty.index], has_else=True)
+        with ir.InsertionPoint(insert.then_block):
+            memref.StoreOp(used, expert_to_union, [expert])
+            memref.StoreOp(expert, union_to_expert, [used])
+            for r in range(m):
+                memref.StoreOp(missing, slots, [used, fn.idx(r)])
+            scf.YieldOp([used, _addi(used, one)])
+        with ir.InsertionPoint(insert.else_block):
+            scf.YieldOp([prev, used])
+        at, next_used = insert.results
+        memref.StoreOp(slot, slots, [at, row])
+        scf.YieldOp([next_used])
+    union_size = collect.results[0]
+
+    def with_slot(u, r, present, absent=None):
+        slot = memref.LoadOp(slots, [u, fn.idx(r)]).result
+        exists = arith.CmpIOp(arith.CmpIPredicate.ne, slot, missing).result
+        chosen = scf.IfOp(exists, has_else=absent is not None)
+        with ir.InsertionPoint(chosen.then_block):
+            present(slot)
+            scf.YieldOp([])
+        if absent is not None:
+            with ir.InsertionPoint(chosen.else_block):
+                absent()
+                scf.YieldOp([])
+
+    gk, gi = k // G, inter // G
+    th8, th16 = inter // 64, k // (8 * MOE_TILE_BLOCKS)
+    as_x = _alloc(_memref([gk * MOE_AS], ty.i8))
+    for r in range(m):
+        store_row(as_x, zero, r, gk, q=xq, s=xs, row=fn.idx(r))
+    for r in range(m, 8):
+        store_row(as_x, zero, r, gk)
+    as_x_p = ptr_of(as_x)
+    h = _alloc(_memref([max_union * m, inter], ty.f32))
+
+    def gate_up(it, scratch):
+        u = _divui(it, fn.idx(th8))
+        t = arith.RemUIOp(it, fn.idx(th8)).result
+        expert = memref.LoadOp(union_to_expert, [u]).result
+
+        def visit_row(r, put):
+            with_slot(u, r, lambda _slot: put())
+
+        gate_up_block(
+            as_i64(expert),
+            as_i64(t),
+            as_x_p,
+            scratch,
+            range(m),
+            h,
+            _muli(u, fn.idx(m)),
+            visit_row=visit_row,
+        )
+
+    items(_muli(union_size, fn.idx(th8)), gate_up)
+    as_h = _alloc(_memref([max_union * gi * MOE_AS], ty.i8))
+    quantize, (u,) = _parallel(fn, [union_size])
+    with ir.InsertionPoint(quantize):
+        at = _muli(u, fn.idx(gi * MOE_AS))
+        for r in range(8):
+
+            def empty(r=r):
+                store_row(as_h, at, r, gi)
+
+            if r < m:
+
+                def quantize_row(_slot, r=r):
+                    row = _addi(_muli(u, fn.idx(m)), fn.idx(r))
+                    store_row(as_h, at, r, gi, xi_of=q8_of(h, row))
+
+                with_slot(u, r, quantize_row, empty)
+            else:
+                empty()
+        scf.ReduceOp([], 0)
+    as_h_p = ptr_of(as_h)
+    z = _alloc(_memref([m * kk, k], ty.f32))
+
+    def down(it, scratch):
+        u = _divui(it, fn.idx(th16))
+        t = arith.RemUIOp(it, fn.idx(th16)).result
+        expert = memref.LoadOp(union_to_expert, [u]).result
+        offset = _muli(u, fn.idx(gi * MOE_AS))
+        activation = _addi(as_h_p, as_i64(offset))
+        for half in range(MOE_TILE_BLOCKS // MOE_STEP_BLOCKS):
+            down_step(expert, t, half, activation, scratch)
+            for r in range(m):
+
+                def put(slot, r=r, half=half):
+                    row = _addi(fn.idx(r * kk), slot)
+                    for c in range(MOE_STEP_BLOCKS):
+                        col = _addi(
+                            _muli(t, fn.idx(8 * MOE_TILE_BLOCKS)),
+                            fn.idx(8 * (MOE_STEP_BLOCKS * half + c)),
+                        )
+                        vector.StoreOp(sums(scratch, c, r), z, [row, col])
+
+                with_slot(u, r, put)
+
+    items(_muli(union_size, fn.idx(th16)), down)
+    vf, tiles = _vec(NB, ty.f32), fn.idx(k // NB)
+
+    def combine(it, _scratch):
+        r = _divui(it, tiles)
+        col = _muli(arith.RemUIOp(it, tiles).result, fn.idx(NB))
+        acc = fn.const(vf, 0.0)
+        for j in range(kk):
+            pair = _addi(_muli(r, fn.idx(kk)), fn.idx(j))
+            wj = _bcast(vf, memref.LoadOp(wts, [r, fn.idx(j)]).result)
+            acc = _fma(vector.LoadOp(vf, z, [pair, col]).result, wj, acc)
+        if spec.get("residual"):
+            f0 = fn.const(ty.f32, 0.0)
+            acc = _addf(_read(vf, fn.args[-1], [r, col], f0), acc)
+        vector.StoreOp(acc, y, [r, col])
+
+    items(m * (k // NB), combine)
+    for buf in (z, as_h, h, as_x, slots, union_to_expert, expert_to_union):
+        memref.DeallocOp(buf)
+
+
 def _attn_fn(ty, spec, q_norm=True, rope_rows=1):
     """The attention kernel's function, its arguments, and the prologue
     shared by decode and prefill: the outputs, the start position, cos / sin
@@ -3843,6 +4322,35 @@ def _attn_epilogue(fn, a, outs):
     kco = memref.CastOp(outs[2], a["kc"]).result
     vco = memref.CastOp(outs[3], a["vc"]).result
     func.ReturnOp([a["o"], a["lse"], kco, vco])
+
+
+def _kv_update_fn(ty, spec):
+    """Write each normalized K and projected V row into the given cache."""
+    rows, heads, context, dim = (spec[k] for k in ("m", "heads", "ctx", "dim"))
+    cache = _memref([1, heads, context, dim], ty.f32)
+    fn = _Fn(
+        spec["name"],
+        [ty.mat, ty.mat, ty.cache, ty.cache, ty.pos],
+        [cache, cache],
+    )
+    key, value, k_cache, v_cache, position = fn.args
+    lane = _vec(dim, ty.f32)
+    with ir.InsertionPoint(fn.entry):
+        body, (row, head) = _parallel(fn, [fn.idx(rows), fn.idx(heads)])
+        with ir.InsertionPoint(body):
+            src = [row, _muli(head, fn.idx(dim))]
+            pos = arith.IndexCastOp(
+                ty.index, memref.LoadOp(position, [row]).result
+            ).result
+            dst = [fn.idx(0), head, pos, fn.idx(0)]
+            for projected, stored in ((key, k_cache), (value, v_cache)):
+                vector.StoreOp(
+                    vector.LoadOp(lane, projected, src).result, stored, dst
+                )
+            scf.ReduceOp([], 0)
+        func.ReturnOp(
+            [memref.CastOp(cache, x).result for x in (k_cache, v_cache)]
+        )
 
 
 def _decode_heads_per_item(spec) -> int:
@@ -4064,7 +4572,9 @@ def _attn_decode_vir_fn(ty, spec, block=16):
     vir.shuffle requires it)."""
     m, h, kvh, d = spec["m"], spec["heads"], spec["kv_heads"], spec["dim"]
     hd, B = d // 2, block
-    G = _decode_heads_per_item(spec)
+    # The one-row head grouping keeps the same RVV reduction width. Fewer
+    # work items via wider head groups can change the score's rounding.
+    G = _decode_heads_per_item({**spec, "m": 1})
     fn, a, outs = _attn_fn(ty, spec, q_norm=False, rope_rows=2)
     qk_norm = spec.get("qk_norm_eps") is not None
     vb = _vec(B, ty.f32)
@@ -5347,11 +5857,11 @@ def _eps_name(eps: float) -> str:
     return repr(float(eps)).replace(".", "p").replace("-", "m").replace("+", "")
 
 
-def gdr_spec(m, hk, hv, dk, dv, threads, eps) -> dict:
+def gdr_spec(m, hk, hv, dk, dv, threads, eps, keep_state=False) -> dict:
     """The gated delta rule of a linear-attention layer and the gated
     RMSNorm of its output (buddy::gated_delta_rule, frontend
     linear_attention.py) over m tokens."""
-    return {
+    spec = {
         "name": f"k3_gdr_m{m}_hk{hk}_hv{hv}_dk{dk}_dv{dv}_e{_eps_name(eps)}",
         "kind": "gdr",
         "m": m,
@@ -5362,9 +5872,36 @@ def gdr_spec(m, hk, hv, dk, dv, threads, eps) -> dict:
         "eps": eps,
         "threads": threads,
     }
+    if keep_state:
+        spec["name"] += "_keep"
+        spec["keep_state"] = True
+    return spec
+
+
+def gdr_commit_spec(m, hk, hv, dk, dv, threads) -> dict:
+    """Update the recurrent state for the accepted prefix of m rows."""
+    return {
+        "name": f"k3_gdrc_m{m}_hk{hk}_hv{hv}_dk{dk}_dv{dv}",
+        "kind": "gdrc",
+        "m": m,
+        "hk": hk,
+        "hv": hv,
+        "dk": dk,
+        "dv": dv,
+        "threads": threads,
+    }
 
 
 def _gdr_fn(ty, spec):
+    _gdr_recurrence(ty, spec, commit=False)
+
+
+def _gdr_commit_fn(ty, spec):
+    """Apply accepted verification rows to the gated delta recurrent state."""
+    _gdr_recurrence(ty, spec, commit=True)
+
+
+def _gdr_recurrence(ty, spec, commit):
     """The gated delta rule (frontend linear_attention.py) with the state
     S [1, hv, dk, dv] updated in place:
 
@@ -5385,26 +5922,54 @@ def _gdr_fn(ty, spec):
     kn are kept per head in scratch rows (the current token's and the
     next's), read as scalars. The output
     o of each head is then RMS-normalized, scaled by the norm weight and by
-    sigmoid(z) (the gated RMSNorm of the layer)."""
+    sigmoid(z) (the gated RMSNorm of the layer).
+
+    Verification keeps the decay and updates in per-head scratch and only
+    returns o. Commit skips the output work and runs the accepted prefix."""
     m, hk, hv, dk, dv = (spec[x] for x in ("m", "hk", "hv", "dk", "dv"))
+    keep_state = spec.get("keep_state", False)
     rep = hv // hk
     assert hv % hk == 0 and dk % G == 0 and dv % G == 0, spec
     out = _memref([m, hv * dv], ty.f32)
     sres = _memref([1, hv, dk, dv], ty.f32)
-    fn = _Fn(
-        spec["name"],
-        [ty.mat, ty.mat, ty.mat, ty.mat, ty.mat, ty.cache, ty.mat, ty.row],
-        [out, sres],
-    )
-    q, k, v, g, beta, st, z, nw = fn.args
+    if commit:
+        count = _memref([ir.ShapedType.get_dynamic_size()], ty.i64)
+        fn = _Fn(spec["name"], [ty.mat] * 4 + [ty.cache, count], [])
+        k, v, g, beta, st, nv = fn.args
+    else:
+        fn = _Fn(
+            spec["name"],
+            [ty.mat, ty.mat, ty.mat, ty.mat, ty.mat, ty.cache, ty.mat, ty.row],
+            [out] if keep_state else [out, sres],
+        )
+        q, k, v, g, beta, st, z, nw = fn.args
     vk, vv = _vec(dk, ty.f32), _vec(dv, ty.f32)
     f0 = fn.const(ty.f32, 0.0)
-    with ir.InsertionPoint(fn.entry):
-        o = _alloc(out)
-        qs = _alloc(_memref([hv, 2, dk], ty.f32))
+    entry = fn.entry
+    if commit:
+        with ir.InsertionPoint(entry):
+            n0 = fn.const(ty.i64, 0)
+            n = memref.LoadOp(nv, [fn.idx(0)]).result
+            n = arith.MaxSIOp(n, n0).result
+            n = arith.MinSIOp(n, fn.const(ty.i64, m)).result
+            positive = arith.CmpIOp(arith.CmpIPredicate.sgt, n, n0).result
+            rows = arith.IndexCastOp(ty.index, n).result
+            entry = scf.IfOp(positive).then_block
+    with ir.InsertionPoint(entry):
+        if not commit:
+            o = _alloc(out)
+            qs = _alloc(_memref([hv, 2, dk], ty.f32))
         ks = _alloc(_memref([hv, 2, dk], ty.f32))
         body, (h,) = _parallel(fn, [fn.idx(hv)])
-        with ir.InsertionPoint(body):
+        head = body
+        if keep_state:
+            with ir.InsertionPoint(body):
+                head = memref.AllocaScopeOp([]).bodyRegion.blocks.append()
+        with ir.InsertionPoint(head):
+            if keep_state:
+                scratch = memref.AllocaOp(
+                    _memref([dk, dv], ty.f32), [], [], alignment=128
+                ).result
             kh = _divui(h, fn.idx(rep))
             kcol = _muli(kh, fn.idx(dk))
             vcol = _muli(h, fn.idx(dv))
@@ -5419,7 +5984,8 @@ def _gdr_fn(ty, spec):
 
             def prepare(t, slot):
                 """qn / kn of token t into scratch slot `slot`; its decay."""
-                vector.StoreOp(l2(q, t, dk**-0.5), qs, [h, slot, fn.idx(0)])
+                if not commit:
+                    vector.StoreOp(l2(q, t, dk**-0.5), qs, [h, slot, fn.idx(0)])
                 vector.StoreOp(l2(k, t, 1.0), ks, [h, slot, fn.idx(0)])
                 return _bcast(
                     vv, math.ExpOp(memref.LoadOp(g, [t, h]).result).result
@@ -5428,6 +5994,14 @@ def _gdr_fn(ty, spec):
             def kq(slot, i, src):
                 return _bcast(vv, memref.LoadOp(src, [h, slot, i]).result)
 
+            def state_at(i):
+                return [fn.idx(0), h, i, fn.idx(0)]
+
+            def work_at(i):
+                return [i, fn.idx(0)] if keep_state else state_at(i)
+
+            work = scratch if keep_state else st
+
             def pass1(slot, ev):
                 """S[i] = e S[i], u += kn[i] S[i]."""
                 p1 = scf.ForOp(
@@ -5435,9 +6009,8 @@ def _gdr_fn(ty, spec):
                 )
                 with ir.InsertionPoint(p1.body):
                     i = p1.induction_variable
-                    at = [fn.idx(0), h, i, fn.idx(0)]
-                    row = _mulf(_read(vv, st, at, f0), ev)
-                    _write(row, st, at)
+                    row = _mulf(_read(vv, st, state_at(i), f0), ev)
+                    _write(row, work, work_at(i))
                     scf.YieldOp(
                         [_fma(kq(slot, i, ks), row, p1.inner_iter_args[0])]
                     )
@@ -5470,7 +6043,8 @@ def _gdr_fn(ty, spec):
             # same arithmetic in the same order), the last token's pass 2
             # alone
             u0 = pass1(fn.idx(0), prepare(fn.idx(0), fn.idx(0)))
-            tl = scf.ForOp(fn.idx(0), fn.idx(m - 1), fn.idx(1), [u0])
+            last = _subi(rows, fn.idx(1)) if commit else fn.idx(m - 1)
+            tl = scf.ForOp(fn.idx(0), last, fn.idx(1), [u0])
             with ir.InsertionPoint(tl.body):
                 t = tl.induction_variable
                 cur = arith.RemUIOp(t, fn.idx(2)).result
@@ -5478,38 +6052,68 @@ def _gdr_fn(ty, spec):
                 delta = delta_of(t, tl.inner_iter_args[0])
                 ev = prepare(_addi(t, fn.idx(1)), nxt)
                 p2 = scf.ForOp(
-                    fn.idx(0), fn.idx(dk), fn.idx(1), [fn.const(vv, 0.0)] * 2
+                    fn.idx(0),
+                    fn.idx(dk),
+                    fn.idx(1),
+                    [fn.const(vv, 0.0)] * (1 if commit else 2),
                 )
                 with ir.InsertionPoint(p2.body):
                     i = p2.induction_variable
-                    at = [fn.idx(0), h, i, fn.idx(0)]
-                    row = _fma(kq(cur, i, ks), delta, _read(vv, st, at, f0))
-                    ov = _fma(kq(cur, i, qs), row, p2.inner_iter_args[0])
+                    at = work_at(i)
+                    row = _fma(kq(cur, i, ks), delta, _read(vv, work, at, f0))
+                    output = []
+                    if not commit:
+                        output.append(
+                            _fma(kq(cur, i, qs), row, p2.inner_iter_args[0])
+                        )
                     row = _mulf(row, ev)
-                    _write(row, st, at)
-                    un = _fma(kq(nxt, i, ks), row, p2.inner_iter_args[1])
-                    scf.YieldOp([ov, un])
-                finish(t, p2.results[0])
-                scf.YieldOp([p2.results[1]])
-            last = fn.idx(m - 1)
-            lslot = fn.idx((m - 1) % 2)
+                    _write(row, work, at)
+                    un = _fma(kq(nxt, i, ks), row, p2.inner_iter_args[-1])
+                    scf.YieldOp([*output, un])
+                if not commit:
+                    finish(t, p2.results[0])
+                scf.YieldOp([p2.results[-1]])
+            lslot = (
+                arith.RemUIOp(last, fn.idx(2)).result
+                if commit
+                else fn.idx((m - 1) % 2)
+            )
             delta = delta_of(last, tl.results[0])
             p2 = scf.ForOp(
-                fn.idx(0), fn.idx(dk), fn.idx(1), [fn.const(vv, 0.0)]
+                fn.idx(0),
+                fn.idx(dk),
+                fn.idx(1),
+                [] if commit else [fn.const(vv, 0.0)],
             )
             with ir.InsertionPoint(p2.body):
                 i = p2.induction_variable
-                at = [fn.idx(0), h, i, fn.idx(0)]
-                row = _fma(kq(lslot, i, ks), delta, _read(vv, st, at, f0))
-                _write(row, st, at)
-                scf.YieldOp(
-                    [_fma(kq(lslot, i, qs), row, p2.inner_iter_args[0])]
-                )
-            finish(last, p2.results[0])
+                at = work_at(i)
+                row = _fma(kq(lslot, i, ks), delta, _read(vv, work, at, f0))
+                if not keep_state:
+                    _write(row, work, at)
+                output = []
+                if not commit:
+                    output.append(
+                        _fma(kq(lslot, i, qs), row, p2.inner_iter_args[0])
+                    )
+                scf.YieldOp(output)
+            if not commit:
+                finish(last, p2.results[0])
+            if keep_state:
+                memref.AllocaScopeReturnOp([])
+        with ir.InsertionPoint(body):
             scf.ReduceOp([], 0)
         memref.DeallocOp(ks)
-        memref.DeallocOp(qs)
-        func.ReturnOp([o, memref.CastOp(sres, st).result])
+        if commit:
+            scf.YieldOp([])
+        else:
+            memref.DeallocOp(qs)
+            func.ReturnOp(
+                [o] if keep_state else [o, memref.CastOp(sres, st).result]
+            )
+    if commit:
+        with ir.InsertionPoint(fn.entry):
+            func.ReturnOp([])
 
 
 def _sigmoid(fn, ty, x, lanes):
@@ -6077,11 +6681,11 @@ def _qknr_fn(ty, spec):
         func.ReturnOp([q, gate, k])
 
 
-def conv_spec(m, c, taps, dilation, span, threads) -> dict:
+def conv_spec(m, c, taps, dilation, span, threads, keep_state=False) -> dict:
     """buddy::causal_conv1d (frontend hyper_connection.py): m rows of c
     channels, `taps` taps `dilation` rows apart, a state of `span` rows."""
     assert span == (taps - 1) * dilation, (taps, dilation, span)
-    return {
+    spec = {
         "name": f"k3_conv_m{m}_c{c}_k{taps}_d{dilation}",
         "kind": "conv",
         "m": m,
@@ -6091,6 +6695,10 @@ def conv_spec(m, c, taps, dilation, span, threads) -> dict:
         "span": span,
         "threads": threads,
     }
+    if keep_state:
+        spec["name"] += "_keep"
+        spec["keep_state"] = True
+    return spec
 
 
 CONV_VECS = 8  # vectors of HC_VW columns per convolution work item
@@ -6106,15 +6714,22 @@ def _conv_fn(ty, spec):
     The (row, chunk of CONV_VECS vectors of columns) pairs are spread over
     the threads, each reading its rows' inputs where they are (x, or S for
     the rows before x: rows, not columns, are contiguous); then the column
-    chunks write the new S (after every read of the old one)."""
+    chunks write the new S (after every read of the old one). Verification
+    omits n_valid and the state update and returns only out."""
     m, c, taps, d, span = (
         spec[x] for x in ("m", "c", "taps", "dilation", "span")
     )
     assert c % HC_VW == 0, spec
+    keep_state = spec.get("keep_state", False)
     out = _memref([m, c], ty.f32)
     sres = _memref([1, 1, span, c], ty.f32)
-    fn = _Fn(spec["name"], [ty.mat, ty.cache, ty.mat, ty.pos], [out, sres])
-    x, st, w, nv = fn.args
+    args = [ty.mat, ty.cache, ty.mat]
+    fn = _Fn(
+        spec["name"],
+        args if keep_state else [*args, ty.pos],
+        [out] if keep_state else [out, sres],
+    )
+    x, st, w = fn.args[:3]
     vf = _vec(HC_VW, ty.f32)
     f0 = fn.const(ty.f32, 0.0)
     z = fn.idx(0)
@@ -6135,10 +6750,11 @@ def _conv_fn(ty, spec):
     with ir.InsertionPoint(fn.entry):
         o = _alloc(out)
         # n_valid clamped to [0, m]: the state never reads past the rows
-        nraw = memref.LoadOp(nv, [fn.idx(0)]).result
-        nraw = arith.MaxSIOp(nraw, fn.const(ty.i64, 0)).result
-        nraw = arith.MinSIOp(nraw, fn.const(ty.i64, m)).result
-        nvalid = arith.IndexCastOp(ty.index, nraw).result
+        if not keep_state:
+            nraw = memref.LoadOp(fn.args[3], [fn.idx(0)]).result
+            nraw = arith.MaxSIOp(nraw, fn.const(ty.i64, 0)).result
+            nraw = arith.MinSIOp(nraw, fn.const(ty.i64, m)).result
+            nvalid = arith.IndexCastOp(ty.index, nraw).result
         body, (it,) = _parallel(fn, [fn.idx(m * chunks)])
         with ir.InsertionPoint(body):
             t = _divui(it, fn.idx(chunks))
@@ -6155,6 +6771,9 @@ def _conv_fn(ty, spec):
                     _mulf(acc, _sigmoid(fn, ty, acc, HC_VW)), o, [t, col]
                 )
             scf.ReduceOp([], 0)
+        if keep_state:
+            func.ReturnOp([o])
+            return
         # the new state: rows n_valid .. n_valid + span - 1 of [S; x], read
         # (all of them) before any is written: S rows move down
         body, (ch,) = _parallel(fn, [fn.idx(chunks)])
@@ -6227,6 +6846,8 @@ def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
                 _moe_fn(ty, s)
             elif s["kind"] == "gdr":
                 _gdr_fn(ty, s)
+            elif s["kind"] == "gdrc":
+                _gdr_commit_fn(ty, s)
             elif s["kind"] == "narrow":
                 _narrow_fn(ty, s)
             elif s["kind"] == "conv":
@@ -6241,8 +6862,10 @@ def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
                 _hcpg_fn(ty, s)
             elif s["kind"] == "qknr":
                 _qknr_fn(ty, s)
+            elif s["kind"] == "kv_update":
+                _kv_update_fn(ty, s)
             elif s["kind"] == "attn":
-                if s["m"] == 1:
+                if s["m"] <= 4 and not ime:
                     _attn_decode_vir_fn(ty, s)
                 elif ime:
                     _attn_prefill_ime_fn(ty, s)
@@ -6254,6 +6877,8 @@ def build_kernels(specs, part: str = "main", emulate_ime=False) -> ir.Module:
                     _ime_tile_fn(ty, s)
                 elif ime:
                     _declare(ty, f"{s['name']}__tile", _tile_types(ty, s))
+                elif 2 <= s["m"] <= 4 and _ksplit(s) > 1:
+                    _ksplit_part_fn(ty, s)
                 else:
                     _tile_fn(ty, s)
     if not module.operation.verify():

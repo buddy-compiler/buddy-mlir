@@ -1402,6 +1402,14 @@ class QKNormRopeOp(Op):
         self._op_type = OpType.ReduceType
 
 
+class CacheUpdateOp(Op):
+    """buddy::cache_update: write projected K/V rows into their caches."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._op_type = OpType.ReduceType
+
+
 class CumSumOp(Op):
     """
     Cumulative sum operation.

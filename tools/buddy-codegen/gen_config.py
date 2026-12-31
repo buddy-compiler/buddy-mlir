@@ -743,16 +743,19 @@ def derive_prefill_chunk(spec: dict, shape: dict, tiered: bool) -> int:
             f"prefill_chunk must be true/false or a non-negative integer, "
             f"got {raw!r}"
         )
-    if chunk == 0:
-        return 0
-    if chunk > shape["max_token_len"]:
+    if chunk and chunk > shape["max_token_len"]:
         raise ValueError(
             f"prefill_chunk ({chunk}) must not exceed max_token_len "
             f"({shape['max_token_len']})"
         )
-    if tiered:
+    if chunk and tiered:
         raise ValueError(
             "prefill_chunk and tiered_kv_cache are mutually exclusive"
+        )
+    if spec.get("mtp", False) and (not chunk or chunk % W4G32_IME_ROWS):
+        raise ValueError(
+            "MTP prefill needs a chunk that is a positive multiple of "
+            f"{W4G32_IME_ROWS}"
         )
     return chunk
 
@@ -1039,6 +1042,49 @@ def derive_attention_optimizations(hf: dict, spec: dict) -> dict:
     return result
 
 
+def derive_verify_rows(spec: dict) -> int | None:
+    """Validate the optional width of the Qwen4 K3 verification graph."""
+    if "verify_rows" not in spec:
+        return None
+    verify_rows = spec.get("verify_rows")
+    if type(verify_rows) is not int or verify_rows not in (2, 3, 4):
+        raise ValueError(f"verify_rows must be 2, 3 or 4, got {verify_rows!r}")
+    variant = spec["variant"]
+    if (
+        spec.get("model_family") != "qwen4_moe"
+        or variant != "w4g32"
+        or derive_kernels(spec, variant) != "k3"
+    ):
+        raise ValueError("verify_rows needs qwen4_moe with w4g32 K3 kernels")
+    return verify_rows
+
+
+def derive_mtp(
+    spec: dict, verify_rows: int | None, vocab: int
+) -> tuple[bool, int | None]:
+    """Validate MTP and derive the vocabulary prefix used by its head."""
+    mtp = spec.get("mtp", False)
+    if type(mtp) is not bool:
+        raise ValueError("mtp must be a boolean")
+    if not mtp and "mtp_vocab" not in spec:
+        return False, None
+    if verify_rows is None:
+        raise ValueError("mtp and mtp_vocab require verify_rows")
+    if not mtp:
+        raise ValueError("mtp_vocab requires mtp to be enabled")
+    mtp_vocab = spec.get("mtp_vocab", vocab)
+    if (
+        type(mtp_vocab) is not int
+        or not 0 < mtp_vocab <= vocab
+        or mtp_vocab % 128
+    ):
+        raise ValueError(
+            f"mtp_vocab must be a positive multiple of 128 up to {vocab}, "
+            f"got {mtp_vocab!r}"
+        )
+    return True, mtp_vocab
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Main entry
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1050,9 +1096,11 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
 
     variant = spec["variant"]
     model_family = spec.get("model_family", "unknown")
+    verify_rows = derive_verify_rows(spec)
     fp16_optimizations = derive_fp16_optimizations(spec, variant)
 
     shape = derive_shapes(hf, spec)
+    mtp, mtp_vocab = derive_mtp(spec, verify_rows, shape["vocab_size"])
     tokens = derive_tokens(hf, spec)
     for phase, options in derive_attention_optimizations(hf, spec).items():
         fp16_optimizations.setdefault(phase, {}).update(options)
@@ -1164,6 +1212,8 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
         ),
         # >0: forward_prefill takes this many prompt tokens per call
         "prefill_chunk": prefill_chunk,
+        **({"verify_rows": verify_rows} if verify_rows is not None else {}),
+        **({"mtp": True, "mtp_vocab": mtp_vocab} if mtp else {}),
         "cpp_types": {
             "kv": ELEMENT_TYPE_CPP[kv_type],
             "logits": ELEMENT_TYPE_CPP[precision["logits_type"]],
@@ -1189,7 +1239,8 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
                     {
                         "k3_kernels": (
                             "kernels_a100"
-                            if derive_prefill_ime(spec, variant, prefill_chunk)
+                            if mtp
+                            or derive_prefill_ime(spec, variant, prefill_chunk)
                             else "kernels"
                         )
                     }
@@ -1203,7 +1254,27 @@ def gen_config(spec: dict, hf_config_path: str | None = None) -> dict:
                 ),
                 **(
                     {"k3_kernels_ime": "kernels_ime"}
-                    if derive_prefill_ime(spec, variant, prefill_chunk)
+                    if mtp or derive_prefill_ime(spec, variant, prefill_chunk)
+                    else {}
+                ),
+                **(
+                    {
+                        "forward_verify": "standard",
+                        "subgraph_verify": "subgraph_decode",
+                    }
+                    if verify_rows is not None
+                    else {}
+                ),
+                **(
+                    {
+                        "forward_mtp_draft": "standard",
+                        "subgraph_mtp_draft": "subgraph_decode",
+                        "forward_mtp_kv": "standard",
+                        "subgraph_mtp_kv": "subgraph_decode",
+                        "forward_mtp_prefill": "standard",
+                        "subgraph_mtp_prefill": "subgraph",
+                    }
+                    if mtp
                     else {}
                 ),
             },

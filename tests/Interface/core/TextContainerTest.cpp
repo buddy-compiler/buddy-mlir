@@ -307,9 +307,27 @@ int main() {
   // Test the Qwen4 tokenizer.
   //===--------------------------------------------------------------------===//
   // A vocabulary of Qwen4's size (248070 ids) with the tokens of the prompt
-  // at their ids (byte-level BPE forms) and a few shorter alternatives the
-  // search must not prefer; the other ids are empty lines.
+  // at their ids (byte-level BPE forms) and the intermediate byte and
+  // merge tokens used by the fixture. The other ids are empty lines.
   std::vector<std::string> qwen4Vocab(248070);
+  for (char c : std::string("Reasonig"))
+    qwen4Vocab[c - '!'] = c;
+  qwen4Vocab[256] = "in";
+  qwen4Vocab[1004] = "Re";
+  qwen4Vocab[1005] = "Rea";
+  qwen4Vocab[1006] = "Reas";
+  qwen4Vocab[1007] = "Reaso";
+  // Bytes and merge intermediates for 世界 in the prefixed piece " 世界".
+  qwen4Vocab[160] = "\xC3\xA4";
+  qwen4Vocab[116] = "\xC2\xB8";
+  qwen4Vocab[244] = "\xC4\xB8";
+  qwen4Vocab[163] = "\xC3\xA7";
+  qwen4Vocab[243] = "\xC4\xB7";
+  qwen4Vocab[234] = "\xC4\xAE";
+  qwen4Vocab[1008] = "\xC3\xA4\xC2\xB8";
+  qwen4Vocab[1009] = "\xC3\xA4\xC2\xB8\xC4\xB8";
+  qwen4Vocab[1010] = "\xC3\xA4\xC2\xB8\xC4\xB8\xC3\xA7";
+  qwen4Vocab[1011] = "\xC3\xA4\xC2\xB8\xC4\xB8\xC3\xA7\xC4\xB7";
   const std::pair<size_t, const char *> qwen4Tokens[] = {
       {0, "!"},
       {10, "+"},

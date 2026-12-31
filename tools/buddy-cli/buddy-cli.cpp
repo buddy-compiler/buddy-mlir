@@ -197,9 +197,8 @@ makeBuiltinRunner(const std::string &modelName) {
 
 class RunnerHandle {
 public:
-  /// writesFile: the manifest says output = "file".
   RunnerHandle(const std::string &runnerPath, const std::string &modelName,
-               bool writesFile) {
+               bool writesFile, bool speculative) {
     if (runnerPath.empty())
       throw std::runtime_error(
           "buddy-cli: runner plugin not specified. Use a .rax with "
@@ -210,18 +209,29 @@ public:
       throw std::runtime_error(
           "buddy-cli: dlopen runner failed: " + runnerPath + ": " + dlerror());
 
-    // The two kinds of runners have different names, so that a buddy-cli
-    // without RunConfig::outputPath refuses a runner that reads it.
-    const std::string suffix =
-        writesFile ? "_file_output_runner_v1" : "_inference_runner_v1";
-    create = reinterpret_cast<buddy::runtime::CreateInferenceRunnerFn>(
-        lookup("buddy_create" + suffix));
-    destroy = reinterpret_cast<buddy::runtime::DestroyInferenceRunnerFn>(
-        lookup("buddy_destroy" + suffix));
-    runner = create();
-    if (!runner)
-      throw std::runtime_error("buddy-cli: runner plugin returned null for " +
-                               modelName);
+    try {
+      // Select the ABI before the runner can access its version of RunConfig.
+      const bool hasV2 =
+          !writesFile && (dlsym(handle, "buddy_create_inference_runner_v2") ||
+                          dlsym(handle, "buddy_destroy_inference_runner_v2"));
+      if (speculative && !hasV2)
+        throw std::runtime_error(
+            "--speculative requires a v2 inference runner");
+      const std::string suffix = writesFile ? "_file_output_runner_v1"
+                                 : hasV2    ? "_inference_runner_v2"
+                                            : "_inference_runner_v1";
+      auto create = reinterpret_cast<buddy::runtime::CreateInferenceRunnerFn>(
+          lookup("buddy_create" + suffix));
+      destroy = reinterpret_cast<buddy::runtime::DestroyInferenceRunnerFn>(
+          lookup("buddy_destroy" + suffix));
+      runner = create();
+      if (!runner)
+        throw std::runtime_error("buddy-cli: runner plugin returned null for " +
+                                 modelName);
+    } catch (...) {
+      dlclose(handle);
+      throw;
+    }
   }
 
   ~RunnerHandle() {
@@ -247,7 +257,6 @@ private:
   }
 
   void *handle = nullptr;
-  buddy::runtime::CreateInferenceRunnerFn create = nullptr;
   buddy::runtime::DestroyInferenceRunnerFn destroy = nullptr;
   buddy::runtime::InferenceRunner *runner = nullptr;
 };
@@ -280,6 +289,7 @@ int main(int argc, char **argv) {
   std::string imagePath;
   int maxTokens = 4096;
   int batchSize = 0;
+  bool speculative = false;
 
   // Sampling args
   float temperature = 0.0f;
@@ -348,6 +358,9 @@ int main(int argc, char **argv) {
       ->capture_default_str();
   app.add_option("--batch-size", batchSize,
                  "Batch size override for fixed-batch packages")
+      ->group("Inference");
+  app.add_flag("--speculative", speculative,
+               "Enable the package's speculative decoding")
       ->group("Inference");
 
   app.add_option("--temperature", temperature,
@@ -426,6 +439,11 @@ int main(int argc, char **argv) {
   } catch (const CLI::ParseError &e) {
     return app.exit(e);
   }
+  if (speculative && !perplexityIdsPath.empty()) {
+    std::cerr << "\033[31;1m[Error]\033[0m "
+                 "--speculative cannot be combined with --perplexity\n";
+    return 1;
+  }
 
   // ── Apply NUMA / affinity settings BEFORE any memory allocation ──────────
   // Order: interleave first (affects future allocations), then cpubind /
@@ -494,6 +512,8 @@ int main(int argc, char **argv) {
         throw std::runtime_error("this model needs --output <file>");
       if (!writesFile && !outputPath.empty())
         throw std::runtime_error("this model does not support --output");
+      if (writesFile && speculative)
+        throw std::runtime_error("this model does not support --speculative");
       if (writesFile)
         for (const char *option : {"--audio", "--interactive", "--perplexity"})
           if (app.count(option))
@@ -563,6 +583,7 @@ int main(int argc, char **argv) {
   cfg.perplexityContext = perplexityContext;
   cfg.perplexityChunks = perplexityChunks;
   cfg.outputPath = outputPath;
+  cfg.speculative = speculative;
 
   try {
     std::unique_ptr<buddy::runtime::RaxDependenciesHandle> raxDependencies;
@@ -571,9 +592,12 @@ int main(int argc, char **argv) {
           manifest.dependentSoPaths, "buddy-cli");
 
     if (!runnerSoPath.empty()) {
-      RunnerHandle runner(runnerSoPath, modelName, writesFile);
+      RunnerHandle runner(runnerSoPath, modelName, writesFile, speculative);
       runner.get().run(cfg);
     } else {
+      if (speculative)
+        throw std::runtime_error(
+            "--speculative requires a v2 inference runner");
       auto runner = makeBuiltinRunner(modelName);
       runner->run(cfg);
     }

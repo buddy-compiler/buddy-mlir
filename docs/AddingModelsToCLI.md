@@ -53,6 +53,11 @@ There is **no** universal “change one JSON and everything works” path yet; s
    extern "C" void
    buddy_destroy_inference_runner_v1(buddy::runtime::InferenceRunner *);
    ```
+   A runner that reads `RunConfig::speculative` exports
+   `buddy_create_inference_runner_v2` and
+   `buddy_destroy_inference_runner_v2` with the same signatures.
+   `buddy-cli` looks for v2 before v1. Add new fields at the end of
+   `RunConfig` and version the symbols of any runner that reads them.
    The runner of a package with `output = "file"` exports
    `buddy_create_file_output_runner_v1` and
    `buddy_destroy_file_output_runner_v1` instead (same signatures): only these
@@ -114,8 +119,8 @@ For a **new family**, define a **custom spec schema** and teach **`gen_config`**
 ## 5. Checklist before shipping a new model family
 
 - [ ] **`InferenceRunner` subclass** implemented; **`run()`** paths match the manifest.
-- [ ] Runner plugin exports **`buddy_create_inference_runner_v1`** and
-  **`buddy_destroy_inference_runner_v1`** (with
+- [ ] Runner plugin exports the inference runner pair for **v1** or **v2**
+  (with
   `output = "file"`: **`buddy_create_file_output_runner_v1`** and
   **`buddy_destroy_file_output_runner_v1`**).
 - [ ] **`.rax` `runner_library`** points to the plugin.

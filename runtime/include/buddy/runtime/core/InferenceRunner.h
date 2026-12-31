@@ -111,6 +111,10 @@ struct RunConfig {
   /// only passes it to packages whose manifest says `output = "file"`.
   /// Only for file output runners (see CreateInferenceRunnerFn).
   std::string outputPath;
+
+  /// Enable the package's speculative decoding. The package sets the draft
+  /// count. Only inference runners using the v2 interface read this field.
+  bool speculative = false;
 };
 
 /// Abstract base class for model inference runners.
@@ -129,6 +133,7 @@ public:
 
 /// Functions a runner plugin exports, by the kind of its package:
 ///   buddy_{create,destroy}_inference_runner_v1
+///   buddy_{create,destroy}_inference_runner_v2    (supports speculative)
 ///   buddy_{create,destroy}_file_output_runner_v1   (output = "file")
 ///
 /// Plugins and buddy-cli are built separately. A buddy-cli that is older than
