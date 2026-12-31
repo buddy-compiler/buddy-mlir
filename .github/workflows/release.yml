@@ -1,23 +1,21 @@
 name: build-manylinux
 
 on:
-  # A pull request builds the wheels to prove the release packaging still
-  # works, and publishes nothing (like triton-riscv's Release Wheels job).
+  # A pull request only validates the release wheel when packaging,
+  # dependency, release-script, or workflow files change.  The scheduled
+  # build remains the full canary for torch/container drift.
   pull_request:
-    # A release build also runs check-buddy and uses the CI actions/patches,
-    # so only documentation/benchmark/example-only changes can be skipped.
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "benchmarks/**"
-      - "examples/**"
-      - ".agents/**"
-      - ".claude/**"
-      - "flake.nix"
-      - "flake.lock"
-      - "nix/**"
-      - "CODEOWNERS"
-      - "LICENSE"
+    paths:
+      - "requirements.txt"
+      - "pyproject.toml"
+      - "setup.py"
+      - "patches/**"
+      - "scripts/release.sh"
+      - "scripts/_release_llvm.sh"
+      - "scripts/_apply_llvm_patches.sh"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/_release_llvm.yml"
+      - ".github/actions/checkout-llvm/**"
   workflow_dispatch:
     inputs:
       bump:
@@ -212,15 +210,6 @@ jobs:
           export HOST_BUILD_DIR="${{ steps.vars.outputs.host_build_dir }}"
           mkdir -p "$HOST_BUILD_DIR"
           ./scripts/release.sh "${{ steps.vars.outputs.py_tag }}" "${{ needs.prepare_release.outputs.version }}" "${{ matrix.target_arch }}"
-
-      - name: Upload wheel artifact
-        if: ${{ github.event_name == 'pull_request' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: buddy-mlir-wheel-${{ matrix.arch }}-py${{ matrix.python }}
-          path: "${{ steps.vars.outputs.host_build_dir }}/${{ matrix.target_arch }}/buddy/${{ steps.vars.outputs.py_wheel_tag }}/${{ steps.vars.outputs.buddy_hash }}/target/buddy-*.whl"
-          if-no-files-found: error
-          retention-days: 14
 
       - name: Upload release assets
         if: ${{ github.event_name != 'pull_request' }}
