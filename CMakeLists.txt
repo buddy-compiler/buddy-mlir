@@ -156,6 +156,9 @@ option(BUDDY_BUILD_PROTEINGLM_MODEL
 option(BUDDY_BUILD_PADDLEOCR_MODEL
   "Build models/paddleocr (PaddleOCR-VL runner and .rax package)"
   OFF)
+option(BUDDY_BUILD_LTX_VIDEO_MODEL
+  "Build models/ltx_video (LTX-Video text and image to video .so/.rax package)"
+  OFF)
 option(BUDDY_BUILD_YOLOV8_MODEL
   "Build models/yolov8 (object detection single-forward .so/.rax package)"
   OFF)

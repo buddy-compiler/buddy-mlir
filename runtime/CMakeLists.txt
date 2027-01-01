@@ -45,3 +45,4 @@ install(TARGETS buddy_runtime_core
 
 # LLM runtime utilities (text generation, interactive REPL).
 add_subdirectory(llm)
+add_subdirectory(server)

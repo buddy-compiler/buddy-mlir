@@ -94,8 +94,7 @@ def main() -> int:
         help="Local HuggingFace-format model directory for PyTorch import. "
         "For deepseek_r1, this sets BUDDY_DSR1_LOCAL_MODEL and may provide "
         "config.json. For qwen3_vl and bge_m3, this is required and sets "
-        "BUDDY_QWEN3_VL_MODEL_PATH / BUDDY_BGE_M3_MODEL_PATH. "
-        "For mms, it sets BUDDY_MMS_MODEL_PATH.",
+        "BUDDY_QWEN3_VL_MODEL_PATH / BUDDY_BGE_M3_MODEL_PATH.",
     )
     ap.add_argument(
         "--no-configure",
@@ -203,12 +202,14 @@ def main() -> int:
         "proteinglm",
         "paddleocr",
         "yolov8",
+        "ltx_video",
         "mms",
     }:
         print(
             "error: unsupported model_family in spec: "
             f"{model_family!r} (supported: deepseek_r1, qwen3, whisper, qwen3_vl, "
-            "qwen3_vl_moe, qwen4_moe, bge_m3, proteinglm, paddleocr, yolov8, mms)",
+            "qwen3_vl_moe, qwen4_moe, bge_m3, proteinglm, paddleocr, yolov8, "
+            "ltx_video, mms)",
             file=sys.stderr,
         )
         return 1
@@ -467,6 +468,21 @@ def main() -> int:
             print(
                 "error: model_family=yolov8 takes the checkpoint through "
                 "--cmake-args=-DBUDDY_YOLOV8_CHECKPOINT=/path/to/yolov8n.pt",
+                file=sys.stderr,
+            )
+            return 1
+
+    elif model_family == "ltx_video":
+        cmake_args.extend(
+            [
+                f"-DBUDDY_LTX_VIDEO_SPEC={spec}",
+                "-DBUDDY_BUILD_LTX_VIDEO_MODEL=ON",
+            ]
+        )
+        if args.local_model is not None:
+            print(
+                "error: model_family=ltx_video takes its inputs through "
+                "--cmake-args (see models/ltx_video/README.md)",
                 file=sys.stderr,
             )
             return 1

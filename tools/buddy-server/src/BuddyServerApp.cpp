@@ -19,6 +19,7 @@
 #include "JsonCodec.h"
 #include "ServerModelPluginHandle.h"
 #include "ServerModelRequest.h"
+#include "ServerModelV2.h"
 #include "SimpleHttpServer.h"
 
 #include "buddy/runtime/core/ModelManifest.h"
@@ -160,6 +161,53 @@ void unsupported(ResponseWriter &writer, const char *endpoint) {
   sendError(writer, 400,
             std::string(endpoint) + " is not supported by the selected backend",
             "unsupported_endpoint");
+}
+
+void requireV2UTF8(const std::string &value, const char *field) {
+  if (!buddy::runtime::v2::json::isUTF8(value))
+    throw std::invalid_argument(std::string("invalid UTF-8 in ") + field);
+}
+
+// Validate external strings before loading dependencies or creating JSON.
+// LLVM JSON asserts on invalid UTF-8 in both object keys and string values.
+void validateV2Manifest(const buddy::runtime::ModelManifest &manifest) {
+  requireV2UTF8(manifest.modelLibraryPath, "model_library");
+  requireV2UTF8(manifest.soPath, "model_so_path");
+  requireV2UTF8(manifest.vocabPath, "vocab_path");
+  for (const auto &path : manifest.dependentSoPaths)
+    requireV2UTF8(path, "dependency path");
+  for (const auto &path : manifest.weightPaths)
+    requireV2UTF8(path, "weight_paths");
+  for (const auto &pair : manifest.moduleAttrs) {
+    requireV2UTF8(pair.first, "attribute key");
+    requireV2UTF8(pair.second, "attribute value");
+  }
+  requireV2UTF8(manifest.modelName, "model_name");
+}
+
+// V2 is deployment validation only until a separate HTTP integration.
+void inspectV2(const buddy::runtime::ModelManifest &manifest,
+               const buddy::server::BuddyServerOptions &options,
+               const std::string &modelName) {
+  namespace v2 = buddy::runtime::v2;
+  v2::json::Object attributes;
+  for (const auto &pair : manifest.moduleAttrs)
+    attributes[pair.first] = pair.second;
+  v2::json::Array weights;
+  for (const auto &path : manifest.weightPaths)
+    weights.push_back(path);
+  auto config = v2::serialize(
+      v2::json::Object{{"rax_path", options.modelPath},
+                       {"model_name", modelName},
+                       {"model_so_path", manifest.soPath},
+                       {"weight_paths", std::move(weights)},
+                       {"vocab_path", manifest.vocabPath},
+                       {"chat_template_path", options.chatTemplatePath},
+                       {"attributes", std::move(attributes)}});
+  BuddyPayloadV2 payload{
+      sizeof(payload), {config.data(), config.size()}, nullptr, 0};
+  buddy::server::ServerModelV2 model(manifest.modelLibraryPath, payload);
+  std::cout << model.description() << "\n";
 }
 
 struct LoadArgsStorage {
@@ -639,13 +687,26 @@ int buddy::server::BuddyServerApp::run() {
   std::unique_ptr<ServerModelPluginHandle> model;
 
   try {
+    if (options.abiVersion == 2) {
+      requireV2UTF8(options.modelPath, "--model");
+      requireV2UTF8(options.modelType, "--model-type");
+      requireV2UTF8(options.chatTemplatePath, "--chat-template");
+    }
     manifest = buddy::runtime::ModelManifest::loadFromRax(options.modelPath);
+    if (options.abiVersion == 2)
+      validateV2Manifest(manifest);
     if (manifest.modelLibraryPath.empty())
       throw std::runtime_error("model manifest is missing model_library");
     modelName =
         options.modelType.empty() ? manifest.modelName : options.modelType;
     raxDependencies = std::make_unique<buddy::runtime::RaxDependenciesHandle>(
         manifest.dependentSoPaths, "buddy-server");
+    if (options.abiVersion == 2) {
+      inspectV2(manifest, options, modelName);
+      return 0;
+    }
+    if (options.abiVersion != 1)
+      throw std::invalid_argument("unsupported model ABI version");
     model =
         std::make_unique<ServerModelPluginHandle>(manifest.modelLibraryPath);
     if (modelName.empty())

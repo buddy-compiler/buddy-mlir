@@ -39,7 +39,7 @@ import re
 import sys
 import time
 import types
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 # Resolve the sibling by filename: this module is also loaded through importlib
 # without buddy-codegen on sys.path. Avoid unrelated global gen_config modules.
@@ -1056,10 +1056,62 @@ def pack_decode_weights(graph_decode, decode_pack: dict) -> None:
     )
     print(
         f"[import] packed {len(packed)} decode matmul weights into panel "
-        f"layout (vector_size={decode_pack['vector_size']}); prefill's weights "
-        "stay plain.",
+        f"layout (vector_size={decode_pack['vector_size']}).",
         file=sys.stderr,
     )
+
+
+def prepare_prefill_weight_packing(graph, params, shapes):
+    """Bind each selected weight to one supported matmul and its packed type."""
+    from buddy.compiler.graph.type import TensorDType
+
+    users = {}
+    for node in graph.body:
+        for parent in set(node._parents):
+            users.setdefault(parent, []).append(node)
+
+    plan = {}
+    for i, (param, weight) in enumerate(zip(graph.params, params, strict=True)):
+        uses = users.get(param.name, [])
+        if len(uses) != 1 or type(uses[0]) is not MatmulOp:
+            continue
+        matmul = uses[0]
+        lhs, rhs = map(str, matmul.args)
+        if rhs != param.name or lhs == rhs:
+            continue
+        if weight.ndim != 2 or weight.dtype != torch.float16:
+            continue
+        k, n = map(int, weight.shape)
+        if (
+            k <= 0
+            or n <= 0
+            or f"{k}x{n}" not in shapes
+            or k % 8
+            or n % 32
+            or tuple(param.tensor_meta["shape"]) != (k, n)
+            or param.tensor_meta["dtype"] != TensorDType.Float16
+        ):
+            continue
+        lhs_meta = graph.node_table[lhs].tensor_meta
+        lhs_shape = lhs_meta["shape"]
+        if (
+            len(lhs_shape) != 2
+            or lhs_shape[0] < 8
+            or lhs_shape[0] % 8
+            or lhs_shape[1] != k
+            or lhs_meta["dtype"] != TensorDType.Float16
+            or matmul.tensor_meta["dtype"] != TensorDType.Float16
+        ):
+            continue
+        matmul._ime_prefill_packed_b = (k, n)
+        param.tensor_meta["shape"] = (n // 32, k // 8, 32, 8)
+        plan[i] = (k, n)
+
+    if not plan:
+        raise ValueError(
+            "ime_prefill_offline_pack found no eligible frozen weights"
+        )
+    return plan
 
 
 def apply_pre_transforms(graph_prefill, graph_decode):
@@ -1538,15 +1590,17 @@ def plain_weight_dtype(config: dict):
 
 
 def export_plain_weights_direct(
-    params: list, config: dict, output_dir: str, file_key: str = "file"
+    params: list,
+    config: dict,
+    output_dir: str,
+    file_key: str = "file",
+    prefill_pack: dict | None = None,
 ) -> dict:
     """Write non-quantized weights directly without a giant concatenate.
 
     Only handles the primary "params" bucket. `file_key` selects which of its
-    file names to write: "file" for the plain weights, "decode_file" for the
-    panel-packed copy that decode is handed when decode_pack is on. Both hold the
-    same parameters at the same offsets -- packing only permutes the bytes
-    inside each matmul weight -- so the same writer serves for both.
+    file names to write: "file" for Prefill weights, "decode_file" for a
+    separate Decode copy. Both hold the same parameters at the same offsets.
     """
     weight = next((w for w in config["weights"] if w["tag"] == "params"), None)
     if weight is None:
@@ -1572,10 +1626,19 @@ def export_plain_weights_direct(
     mm = numpy.memmap(path, dtype=dtype, mode="w+", shape=(total_elements,))
     offset = 0
     activation = config["precision"]["activation_type"]
-    for p in params:
+    for i, p in enumerate(params):
         count = p.numel()
         tensor = p.detach()
-        if activation == "bf16":
+        if prefill_pack and i in prefill_pack:
+            k, n = prefill_pack[i]
+            # Split the two axes as views, including for transposed nn.Linear
+            # weights. Copy bits straight into the destination panel order.
+            src = tensor.numpy().view(numpy.uint16)
+            dst = mm[offset : offset + count].view(numpy.uint16)
+            dst.reshape(n // 32, k // 8, 32, 8)[...] = src.reshape(
+                k // 8, 8, n // 32, 32
+            ).transpose(2, 0, 3, 1)
+        elif activation == "bf16":
             param_f32 = tensor.float().numpy().reshape([-1])
             part = numpy.frombuffer(
                 param_f32.astype(numpy.float32).tobytes(), dtype=numpy.uint16
@@ -1882,6 +1945,12 @@ def weights_manifest_payload(config: dict, output_dir: str) -> dict:
         import qwen4_moe
 
         payload["qwen4_step"] = qwen4_moe.QWEN4_STEP_VERSION
+    prefill = config.get("compilation", {}).get("prefill", {})
+    if prefill.get("offline_pack"):
+        payload["prefill_pack"] = {
+            "layout": "a100-n32-k8-v1",
+            "params": prefill["offline_pack_params"],
+        }
     return payload
 
 
@@ -1894,6 +1963,9 @@ def write_weights_manifest(config: dict, output_dir: str) -> None:
 
 
 def can_reuse_existing_weights(config: dict, output_dir: str) -> bool:
+    prefill = config.get("compilation", {}).get("prefill", {})
+    if prefill.get("offline_pack") and not prefill.get("offline_pack_params"):
+        return False  # The graph has not yet identified the packed weights.
     manifest_file = weights_manifest_path(output_dir)
     if not os.path.exists(manifest_file):
         return False
@@ -2060,6 +2132,10 @@ def import_model(
         with timed_import_step("pack_decode_weights"):
             pack_decode_weights(graphs_decode[0], decode_pack)
 
+    prefill_pack = None
+    prefill = config.get("compilation", {}).get("prefill", {})
+    offline_prefill = prefill.get("offline_pack", False)
+
     # 4. Quantization (if applicable)
     if variant == "w4g32":
         with timed_import_step("k3_w4"):
@@ -2072,7 +2148,11 @@ def import_model(
     reused_weights = False
     direct_weight_export = False
     with timed_import_step("extract_weights"):
-        if reuse_existing_weights and can_reuse_existing_weights(
+        if offline_prefill:
+            # Plan the packed operands after fusion settles their consumers.
+            weight_buckets = {}
+            direct_weight_export = True
+        elif reuse_existing_weights and can_reuse_existing_weights(
             config, output_dir
         ):
             weight_buckets = {}
@@ -2107,6 +2187,24 @@ def import_model(
         graphs_decode[0], config, "decode", config["shape"]["max_token_len"]
     )
 
+    if offline_prefill:
+        with timed_import_step("prepare_prefill_weight_packing"):
+            prefill_pack = prepare_prefill_weight_packing(
+                graphs_prefill[0], original_params, prefill["ime_shapes"]
+            )
+            prefill["offline_pack_params"] = [
+                [i, *shape] for i, shape in prefill_pack.items()
+            ]
+            if reuse_existing_weights and can_reuse_existing_weights(
+                config, output_dir
+            ):
+                reused_weights = True
+                direct_weight_export = False
+            elif skip_weights:
+                raise ValueError(
+                    "ime_prefill_offline_pack requires exporting or reusing packed weights"
+                )
+
     if export_layer_partitioned:
         with timed_import_step("export_layer_partitioned_mlir"):
             export_layer_partitioned_mlir(
@@ -2140,23 +2238,27 @@ def import_model(
     if qwen4:
         write_qwen4_vocab(config, output_dir)
 
-    # 8. Export weights.
+    # 8. Export weights. Invalidate the previous manifest before truncating
+    # the primary file in either direction (plain <-> offline packed).
+    if variant == "f16" and (direct_weight_export or weight_buckets):
+        with suppress(FileNotFoundError):
+            os.unlink(weights_manifest_path(output_dir))
     if direct_weight_export:
         with timed_import_step("export_weights_direct"):
             actual_sizes = export_plain_weights_direct(
-                original_params, config, output_dir
+                original_params, config, output_dir, prefill_pack=prefill_pack
             )
             if decode_pack.get("enabled"):
-                # The same parameters again, now with every matmul weight in
-                # panel layout -- decode reads this file, prefill the plain one.
-                # graphs_decode[0]._params_ref is decode's own list, which
-                # pack_decode_matmul_weights rebound in step 3b; prefill's is a
-                # separate list and still holds the plain tensors.
+                # Export Decode's own list of layout-specific parameters.
                 export_plain_weights_direct(
                     graphs_decode[0]._params_ref,
                     config,
                     output_dir,
                     file_key="decode_file",
+                )
+            elif prefill_pack:
+                export_plain_weights_direct(
+                    original_params, config, output_dir, file_key="decode_file"
                 )
             update_config(config, actual_sizes, output_dir)
             write_weights_manifest(config, output_dir)

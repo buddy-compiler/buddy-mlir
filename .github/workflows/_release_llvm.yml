@@ -1,0 +1,94 @@
+name: release llvm
+
+# Reusable workflow that builds the manylinux LLVM toolchain once per
+# architecture and caches the slim install archive. Callers depend on this job
+# and restore the same cache for their Buddy build.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      llvm_commit: ${{ steps.vars.outputs.llvm_commit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: 'false'
+          fetch-depth: 1
+
+      - name: Read LLVM commit
+        id: vars
+        run: |
+          set -euo pipefail
+          llvm_commit="$(git ls-tree HEAD llvm | awk '{print $3}')"
+          echo "llvm_commit=${llvm_commit}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    name: LLVM (${{ matrix.arch }})
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target_arch: x86_64
+            py_key: py312
+            runner: [self-hosted-docker, x64]
+          - arch: riscv64
+            target_arch: riscv64
+            py_key: py312
+            runner: [rva23, xlarge]
+
+    runs-on: ${{ matrix.runner }}
+    concurrency:
+      group: release-llvm-${{ github.ref }}-${{ matrix.arch }}-${{ matrix.py_key }}-${{ needs.prepare.outputs.llvm_commit }}
+      cancel-in-progress: false
+      queue: max
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: 'false'
+          fetch-depth: 1
+
+      - name: Compute LLVM cache key
+        id: cache-key
+        run: |
+          set -euo pipefail
+          echo "key=release-llvm-v2-${{ matrix.arch }}-${{ matrix.py_key }}-${{ needs.prepare.outputs.llvm_commit }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore LLVM cache
+        id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/llvm.tar.zst
+          key: ${{ steps.cache-key.outputs.key }}
+
+      - name: Checkout LLVM source
+        if: steps.restore.outputs.cache-hit != 'true'
+        uses: ./.github/actions/checkout-llvm
+
+      - name: Build LLVM
+        if: steps.restore.outputs.cache-hit != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LLVM_TAR: ${{ github.workspace }}/.cache/llvm.tar.zst
+          HOST_BUILD_DIR: ${{ runner.temp }}/buddy-mlir-release-llvm
+        run: |
+          set -euo pipefail
+          export HOST_LLVM_SRC="${GITHUB_WORKSPACE}/llvm"
+          mkdir -p "$HOST_BUILD_DIR" "$(dirname "$LLVM_TAR")"
+          ./scripts/_release_llvm.sh "${{ matrix.target_arch }}"
+
+      - name: Save LLVM cache
+        if: steps.restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/llvm.tar.zst
+          key: ${{ steps.cache-key.outputs.key }}

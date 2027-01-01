@@ -66,6 +66,10 @@ extern "C" void
 buddy_destroy_inference_runner_v1(buddy::runtime::InferenceRunner *);
 ```
 
+A runner whose result is a file (`output = "file"` in the manifest) exports
+`buddy_create_file_output_runner_v1` and `buddy_destroy_file_output_runner_v1`
+instead, with the same signatures.
+
 To add a model, implement an `InferenceRunner` subclass under
 `models/<new_model>/`, build a runner plugin that exports this ABI, and emit
 `runner_library = "file:<new_model>_runner.so"` in the RHAL manifest.
