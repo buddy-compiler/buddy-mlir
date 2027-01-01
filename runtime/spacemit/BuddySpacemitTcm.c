@@ -179,9 +179,12 @@ API int64_t _mlir_ciface_buddy_spacemit_tcm_pair(int64_t region,
   if (region < 0 || region >= numRegions || region >= regions ||
       (size_t)bytes > regionBytes[region])
     return 0;
-  int expected = 0;
-  if (!atomic_compare_exchange_strong(&regionUse[region], &expected, -1) &&
-      expected != -1)
+  // Legacy reservations never expire. Repeated tile lookups need only
+  // observe ownership, not publish or synchronize the activation data.
+  int use = atomic_load_explicit(&regionUse[region], memory_order_relaxed);
+  if (use == 0)
+    atomic_compare_exchange_strong(&regionUse[region], &use, -1);
+  if (use > 0)
     return 0;
   return (int64_t)(intptr_t)regionBase[region];
 }

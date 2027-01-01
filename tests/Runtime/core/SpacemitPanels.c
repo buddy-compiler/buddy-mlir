@@ -58,6 +58,9 @@ int main(void) {
   // A persistent activation copy reserves the entire second region.
   assert(_mlir_ciface_buddy_spacemit_tcm_pair(1, 2, 256) == (intptr_t)legacy);
   testCpu = 1;
+  assert(_mlir_ciface_buddy_spacemit_tcm_here(2, 128) == (intptr_t)legacy);
+  assert(!_mlir_ciface_buddy_spacemit_tcm_pair(1, 1, 128));
+  assert(!_mlir_ciface_buddy_spacemit_tcm_here(2, 257));
   ByteBuffer fallback = acquire(64);
   assert(fallback.allocated != legacy && fallback.allocated != legacy + 128);
   _mlir_ciface_buddy_spacemit_release_panels(&fallback);
