@@ -48,7 +48,8 @@ typedef enum BuddyServerServiceKindV1 {
   BUDDY_SERVER_SERVICE_EMBEDDING = 2,
   BUDDY_SERVER_SERVICE_MASKED_LM = 3,
   BUDDY_SERVER_SERVICE_TRANSCRIPTION = 4,
-  BUDDY_SERVER_SERVICE_VOCODER = 5
+  BUDDY_SERVER_SERVICE_VOCODER = 5,
+  BUDDY_SERVER_SERVICE_SPEECH = 6
 } BuddyServerServiceKindV1;
 
 typedef enum BuddyServerOperationV1 {
@@ -58,7 +59,8 @@ typedef enum BuddyServerOperationV1 {
   BUDDY_SERVER_OPERATION_EMBEDDING = 4,
   BUDDY_SERVER_OPERATION_MASKED_LM = 5,
   BUDDY_SERVER_OPERATION_TRANSCRIPTION = 6,
-  BUDDY_SERVER_OPERATION_VOCODER = 7
+  BUDDY_SERVER_OPERATION_VOCODER = 7,
+  BUDDY_SERVER_OPERATION_SPEECH = 8
 } BuddyServerOperationV1;
 
 typedef enum BuddyServerModalityV1 {
@@ -200,6 +202,13 @@ typedef struct BuddyServerVocoderRequestV1 {
   uint64_t latentCount;
 } BuddyServerVocoderRequestV1;
 
+/// Text-to-speech request. Seed zero selects fresh randomness.
+typedef struct BuddyServerSpeechRequestV1 {
+  BuddyServerStringViewV1 model;
+  BuddyServerStringViewV1 input;
+  uint64_t seed;
+} BuddyServerSpeechRequestV1;
+
 typedef struct BuddyServerRequestV1 {
   uint32_t structSize;
   uint32_t operation;
@@ -212,6 +221,7 @@ typedef struct BuddyServerRequestV1 {
     BuddyServerMaskedLMRequestV1 maskedLM;
     BuddyServerTranscriptionRequestV1 transcription;
     BuddyServerVocoderRequestV1 vocoder;
+    BuddyServerSpeechRequestV1 speech;
   };
 } BuddyServerRequestV1;
 
@@ -329,7 +339,7 @@ typedef struct BuddyServerTranscriptionResultV1 {
   BuddyServerTimingsV1 timings;
 } BuddyServerTranscriptionResultV1;
 
-/// Mono float32 waveform. Sample storage is valid only during emit.
+/// Mono float32 waveform for speech and vocoder. Valid only during emit.
 typedef struct BuddyServerVocoderResultV1 {
   BuddyServerStringViewV1 model;
   const float *samples;

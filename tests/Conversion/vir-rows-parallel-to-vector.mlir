@@ -42,18 +42,18 @@ func.func @global() -> memref<2x8xf32> {
 // CHECK-LABEL: func.func @global
 // CHECK: scf.parallel
 
-// A scalar read and written once per row, at the same address in every row.
+// A scalar read and written once per row, at the same address in every row
+// (an accumulator of all the rows).
 func.func @shared_scalar(%a: memref<2x8xf32>, %s: memref<f32>)
     -> memref<2x8xf32> {
   %vl = arith.constant 8 : index
-  %one = arith.constant 1.0 : f32
   %o = memref.alloc() : memref<2x8xf32>
   %t = memref.alloc() : memref<f32>
   vir.set_vl %vl : index {
     %x = vir.load %a[] : memref<2x8xf32> -> !vir.vec<2x?xf32>
     vir.store %x, %o[] : !vir.vec<2x?xf32> -> memref<2x8xf32>
     %n = memref.load %t[] : memref<f32>
-    %m = arith.addf %n, %one : f32
+    %m = vir.reduce %x, %n {kind = "add"} : !vir.vec<2x?xf32>, f32 -> f32
     memref.store %m, %t[] : memref<f32>
     vector.yield
   }
@@ -122,3 +122,20 @@ func.func @call_alias() -> memref<3x8xf32> {
 
 // CHECK-NOT: scf.parallel
 // CHECK: affine.for %{{.*}} = #map(%{{.*}}) to #map(%c2{{.*}})
+
+// Each row reads the result of a call before the allocation of %o.
+func.func @call_before() -> memref<3x8xf32> {
+  %vl = arith.constant 8 : index
+  %a = memref.alloc() : memref<3x8xf32>
+  %v = call @identity(%a) : (memref<3x8xf32>) -> memref<3x8xf32>
+  %o = memref.alloc() : memref<3x8xf32>
+  vir.set_vl %vl : index {
+    %x = vir.load %v[] : memref<3x8xf32> -> !vir.vec<3x?xf32>
+    vir.store %x, %o[] : !vir.vec<3x?xf32> -> memref<3x8xf32>
+    vector.yield
+  }
+  return %o : memref<3x8xf32>
+}
+
+// CHECK-LABEL: func.func @call_before
+// CHECK: scf.parallel

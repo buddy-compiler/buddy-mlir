@@ -69,6 +69,20 @@ computed for its rows only. The
 dense layers and the attention of prefill run on the matrix engine
 (`prefill_ime`), as for DeepSeek R1.
 
+With `"moe_ime": true` in the spec (it needs `prefill_ime`), the MoE blocks
+of prefill and decode run on the matrix engine too (`k3_w4._moe_ime`). The
+experts are packed once in the IME layout (`pack_moe_ime`, the same bytes per
+weight); the rows of a call are grouped per expert in blocks of 8 (decode:
+its one row in a block), the gate / up work items cover 64 columns of `h`,
+the down ones 128 output columns, and a step multiplies a row block by 4
+column blocks of an expert's int4 weights, so that the weights read once
+serve all the rows of a block. The IME sums each group of 32 products in
+f16 (`smt.vmadot.hp`) before the f32 accumulation: in the tests the outputs
+are within 1e-2 of the largest value of a float64 reference. The kernel
+needs an intermediate size that is a multiple of 64 and a hidden size that
+is a multiple of 128. The Qwen3-VL spec leaves it off: it has not been
+measured on this model.
+
 Decode is bound by DRAM: 1.75 GB per token (the attention weights, the 8
 experts of each layer, the LM head). The kernels stream at 24 to 27 GB/s.
 With `BUDDY_THREAD_POOL_PROFILE` ([ModelThreadPool.md](ModelThreadPool.md)),

@@ -1,4 +1,4 @@
-//===- MMSServerModelPlugin.cpp - Resident MMS vocoder service ------------===//
+//===- MMSServerModelPlugin.cpp - Resident MMS speech service ------------===//
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -62,7 +62,7 @@ BuddyServerStatusCodeV1 load(void *value, const BuddyServerLoadArgsV1 *args,
     if (config.raxPath.empty())
       throw std::invalid_argument("MMS server requires a .rax package");
     auto runner = std::make_unique<MMSRunner>();
-    runner->load(config);
+    runner->load(config, /*requireSpeech=*/true);
     model.runner = std::move(runner);
     model.status.state = ModelLoadState::Ready;
     model.status.message.clear();
@@ -101,9 +101,10 @@ BuddyServerStatusCodeV1 invoke(void *value, const BuddyServerCallV1 *call,
       call->request->structSize < sizeof(*call->request) || !emit)
     return setError(error, BUDDY_SERVER_STATUS_INVALID_ARGUMENT,
                     "MMS: invalid invoke arguments");
-  if (call->request->operation != BUDDY_SERVER_OPERATION_VOCODER)
+  const bool speech = call->request->operation == BUDDY_SERVER_OPERATION_SPEECH;
+  if (!speech && call->request->operation != BUDDY_SERVER_OPERATION_VOCODER)
     return setError(error, BUDDY_SERVER_STATUS_NOT_SUPPORTED,
-                    "MMS serves vocoder latents only");
+                    "MMS supports speech and vocoder requests");
   auto &model = *static_cast<MMSModel *>(value);
   if (!model.runner)
     return setError(error, BUDDY_SERVER_STATUS_MODEL_NOT_READY,
@@ -113,14 +114,18 @@ BuddyServerStatusCodeV1 invoke(void *value, const BuddyServerCallV1 *call,
   if (deadlineExceeded(*call))
     return BUDDY_SERVER_STATUS_DEADLINE_EXCEEDED;
   try {
-    const auto &request = call->request->vocoder;
-    const auto requestedModel = copy(request.model);
+    const auto &request = *call->request;
+    const auto requestedModel =
+        copy(speech ? request.speech.model : request.vocoder.model);
     if (!requestedModel.empty() && requestedModel != model.status.modelName)
       throw std::invalid_argument(
           "MMS: requested model does not match loaded model");
     const auto start = std::chrono::steady_clock::now();
     const auto samples =
-        model.runner->synthesize(request.latents, request.latentCount);
+        speech ? model.runner->synthesize(copy(request.speech.input),
+                                          request.speech.seed)
+               : model.runner->synthesize(request.vocoder.latents,
+                                          request.vocoder.latentCount);
     const double elapsed = std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - start)
                                .count();
@@ -131,7 +136,7 @@ BuddyServerStatusCodeV1 invoke(void *value, const BuddyServerCallV1 *call,
     BuddyServerEventV1 event{};
     event.structSize = sizeof(event);
     event.kind = BUDDY_SERVER_EVENT_FINAL;
-    event.operation = BUDDY_SERVER_OPERATION_VOCODER;
+    event.operation = request.operation;
     event.vocoder = {view(model.status.modelName), samples.data(),
                      samples.size(), model.runner->sampleRate(), elapsed};
     switch (emit(data, &event)) {
@@ -162,10 +167,11 @@ const BuddyServerModelOpsV1 operations = {sizeof(BuddyServerModelOpsV1),
 const BuddyServerModelDescriptorV1 descriptor = {
     sizeof(BuddyServerModelDescriptorV1),
     BUDDY_SERVER_MODEL_ABI_VERSION_V1,
-    BUDDY_SERVER_SERVICE_VOCODER,
-    uint64_t{1} << BUDDY_SERVER_OPERATION_VOCODER,
+    BUDDY_SERVER_SERVICE_SPEECH,
+    (uint64_t{1} << BUDDY_SERVER_OPERATION_VOCODER) |
+        (uint64_t{1} << BUDDY_SERVER_OPERATION_SPEECH),
     0,
-    BUDDY_SERVER_MODALITY_TENSOR,
+    BUDDY_SERVER_MODALITY_TENSOR | BUDDY_SERVER_MODALITY_TEXT,
     BUDDY_SERVER_RESULT_AUDIO,
     1,
     "facebook/mms-tts-eng",

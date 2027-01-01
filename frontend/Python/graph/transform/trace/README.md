@@ -15,7 +15,7 @@ The aim of this framework is to be designed to be sufficiently extensible, so th
 
 ### 1. Run in no-trace mode and read generated buddy graph
 
-For [example](https://github.com/buddy-compiler/buddy-examples/blob/main/models/models/LeNet/buddy-lenet-import.py), disable trace and enable verbose lowering:
+For example, disable trace and enable verbose lowering:
 
 ```python
 dynamo_compiler = DynamoCompiler(
@@ -77,7 +77,7 @@ Notes: Tensor-trace affects the cycle-trace statistics (due to the addition of e
 
 ### 5. (Optional) Visualize trace results
 
-An example visualization script is [perfetto.py](https://github.com/buddy-compiler/buddy-examples/blob/main/models/scripts/perfetto.py)
+An example visualization script is `perfetto.py`.
 
 Convert the trace output into Perfetto JSON:
 
@@ -89,4 +89,6 @@ The default output is `perfetto.json`. You can view it on this [website](https:/
 
 ![demo](./img/trace-demo.png)
 
-> Multi-level trace is an extended feature; for details on how to use it, please refer to [this](https://github.com/buddy-compiler/buddy-examples/blob/buckyball/models/models/LeNet/trace/trace-linalg-buckyball.toml)
+> Multi-level trace is an extended feature; for details on how to use it, please
+> refer to the `trace-linalg-buckyball.toml` files in the buddy-examples
+> buckyball tree.

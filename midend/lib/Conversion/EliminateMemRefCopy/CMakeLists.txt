@@ -7,5 +7,7 @@ add_mlir_library(EliminateMemRefCopyPass
     MLIRIR
     MLIRMemRefDialect
     MLIRPass
+    MLIRSideEffectInterfaces
+    MLIRViewLikeInterface
     MLIRTransformUtils
 )

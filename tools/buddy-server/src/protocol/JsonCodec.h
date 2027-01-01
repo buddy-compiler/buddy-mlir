@@ -36,8 +36,10 @@ public:
       : std::runtime_error(message) {}
 };
 
-struct VocoderRequest {
+struct AudioGenerationRequest {
   std::string model;
+  std::string input;
+  uint64_t seed = 0;
   std::vector<float> latents;
 };
 
@@ -48,7 +50,8 @@ struct VocoderResult {
   double inferenceMs = 0;
 };
 
-VocoderRequest parseVocoderRequest(const std::string &body);
+AudioGenerationRequest parseAudioGenerationRequest(const std::string &body,
+                                                   bool speech);
 std::string toJson(const VocoderResult &result);
 
 struct DecodedAudioTranscriptionRequest {

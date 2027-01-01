@@ -51,15 +51,44 @@ static.
 Packing permutes the bytes inside each weight. It does not change the weight's
 shape, its offset, or the size of the parameter buffer, so the decode MLIR is
 unchanged: the same function signature and the same subviews. The packing
-produces a second parameter file, `arg0-decode.data`, alongside the plain
-`arg0.data`. Prefill is handed the plain file and decode the packed one; that is
-the whole of the difference.
+produces a second parameter file, `arg0-decode.data`, alongside the primary
+parameter file. By default Prefill reads the plain file and Decode reads
+the packed one. A100 FP16 Prefill can also use its own packed layout as
+described below.
 
-Prefill keeps the plain weights because the two phases want opposite layouts.
+The default Prefill and Decode kernels want different layouts.
 Prefill is compute-bound at `m = 1024` -- its `matmul-vectorization-blis` kernel
 reuses each resident tile of `B` across many rows of `A` -- and it reads
 row-major `B`. Handing it packed bytes does not fail loudly: it reads them as
 row-major and produces fluent but wrong output.
+
+## K3 A100 FP16 Decode
+
+The K3 spec selects IME GEMV projections by their logical `[K, N]` weight
+shape. Each rule also specifies the physical order of its FP16 elements:
+
+```json
+{
+  "decode_pack_vector_size": 32,
+  "ime_decode_packing": [
+    {"weight_shape": [1536, 8960], "packed_shape": [560, 192, 2, 8, 8]}
+  ]
+}
+```
+
+The axes are `[N / tile_n, K / 8, tile_n / 8, output lane, K lane]`.
+The last two axes each have eight lanes. One to four native tiles fit in
+the kernel's register allocation, giving 8, 16, 24, or 32 outputs per block.
+The example generates 16 outputs per block. The compiler parallelizes over
+output blocks and keeps their FP32 sums in registers across the K loop.
+Unlisted projections use the RVV panel width. Regenerate both the Decode
+weight file and compiled model after changing a rule.
+
+GEMV accepts contiguous views with arbitrary base offsets. For dynamic
+strides the compiler checks the descriptor before entering the tile loop.
+The normal pipeline omits the hardware dot-product self-test. To diagnose
+a board, pass `verify-fp16=true` to `lower-linalg-to-ime` to run the check
+once per invocation of a function containing a selected matmul.
 
 ## Default Build Integration
 
@@ -190,3 +219,50 @@ These numbers are machine-dependent. Note also that end-to-end decode tokens/s
 is a poor measure here: on the test machine it varied by about 65% run to run
 for the same binary, so the per-operator figures above were taken from
 instrumented per-region timings averaged over a full generation.
+
+## Qwen3 A100 Prefill packing declaration
+
+The Qwen3 K3 spec uses `ime_prefill_packing` rules with `weight_shape: [K, N]`
+and `packed_shape: [N/32, K/8, 4, 8, 8]`. The final two axes are N8 and K8.
+Each rule selects a GEMM weight shape and declares its logical panel layout.
+Only 32-column panels are supported by the current Prefill kernel. Invalid
+dimensions, duplicate shapes, alternative panel widths, and simultaneous
+`ime_prefill_shapes` and `ime_prefill_packing` declarations are rejected.
+
+The generated Prefill configuration carries the selected shapes and panel
+widths to `lower-linalg-to-ime` through `gemm-panel-width=32`. GEMM lowering
+uses this width for the output-column loop and its K-by-32 scratch allocation;
+the pass rejects other widths because the packing and GEMM microkernels
+support 32 columns only. Existing `ime_prefill_shapes` specs continue to
+select the same default 32-column kernel.
+
+By default Prefill reads the plain weights and packs one 32-column B panel at
+runtime, reusing that panel across its 8-row output tiles. Decode loads its
+own weight layout when Decode packing is enabled.
+
+### Offline FP16 Prefill packing
+
+Set `"ime_prefill_offline_pack": true` in a K3 FP16 spec with
+`prefill_rvv_vlen_bits` set to 1024 and rebuild the model. The option is off
+by default and supports full Prefill only. Select weights with either
+`ime_prefill_shapes` or `ime_prefill_packing`.
+
+The importer packs a frozen FP16 weight only when it is the right operand
+of a single selected `MatmulOp` with complete tiles (M and K divisible by
+8, N divisible by 32). Shared weights and other operands keep their usual
+layout. Import fails if no weights qualify.
+
+For a packed weight, `B[k, n]` is stored at
+`[n / 32, k / 8, n % 32, k % 8]` using integer division. The IR combines the
+two N axes of the logical panel into one axis of length 32. A marked
+`linalg.unpack` restores the logical matrix type for matmul. A100 lowering
+checks the layout and replaces the unpack with a direct panel view that
+includes the weight's offset. An incompatible marked unpack is an error.
+Only the FP16 storage order changes. The A100 GEMM arithmetic is unchanged.
+
+Prefill reads `arg0-f16.data`. Decode keeps its own `arg0-decode.data` when
+Decode packing is enabled. Otherwise the exporter writes a second full
+parameter file, `arg0-decode-plain.data`, for Decode. Both files use the same
+parameter offsets. The weight reuse manifest records the Prefill layout
+and the indices and shapes of packed parameters to distinguish layouts of
+the same size.

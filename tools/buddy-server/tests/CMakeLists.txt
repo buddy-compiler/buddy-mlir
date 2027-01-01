@@ -95,11 +95,13 @@ add_dependencies(buddy-server-model-plugin-handle-test
   buddy-server-legacy-model-plugin)
 
 include(${CMAKE_CURRENT_LIST_DIR}/Fixtures.cmake)
+add_subdirectory(v2)
 
 add_custom_target(check-buddy-server
   COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure -R ^buddy-server
   DEPENDS
     buddy-server
+    buddy-server-v2-tests
     buddy-server-json-codec-test
     buddy-server-model-plugin-handle-test
     ${BUDDY_SERVER_FIXTURE_TARGETS}

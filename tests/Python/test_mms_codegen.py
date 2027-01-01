@@ -1,6 +1,6 @@
 # RUN: %PYTHON %s
 
-"""Exercise the MMS build entry point and the packaged vocoder ABI."""
+"""Exercise the MMS build entry point and the packaged MMS synthesis ABI."""
 
 import importlib.util
 import json
@@ -33,6 +33,15 @@ with tempfile.TemporaryDirectory() as directory:
     )
     assert "-DBUDDY_BUILD_MMS_MODEL=ON" in result.stderr
     assert f"-DBUDDY_MMS_SPEC={spec_path}" in result.stderr
+    assert "-DBUDDY_MMS_MODEL_PATH=" in result.stderr.split()
+    local = subprocess.run(
+        [*result.args, "--local-model", str(spec_path.parent)],
+        cwd=directory,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert f"-DBUDDY_MMS_MODEL_PATH={spec_path.parent}" in local.stderr
     assert f"--build {directory}/build --target mms_rax" in result.stderr
 
 module_spec = importlib.util.spec_from_file_location(
@@ -52,6 +61,14 @@ for attribute, value in (
     assert f'{attribute} = "{value}"' in manifest, attribute
 assert "tensor<1x192x30xf32>" in manifest
 assert "tensor<1x7680xf32>" in manifest
+assert 'vocab_uri = "file:vocab.json"' in manifest
+assert 'uri = "file:text.data"' in manifest
+assert "tensor<13945627xf32>" in manifest
+for stage in ("encoder", "duration", "flow", "speech"):
+    assert f"rhal.func @mms_{stage} " in manifest
+assert "tensor<1x2x512xi64>" in manifest
+assert "tensor<1x193x96xf32>" in manifest
+assert "tensor<1x24576xf32>" in manifest
 assert 'runner_library = "file:mms_runner.so"' in manifest
 with_dependencies = generator.gen_manifest(
     spec,
@@ -104,15 +121,24 @@ server_cli = subprocess.run(
 assert server_cli.stdout == server_manifest
 
 # A second input length must change both the runtime metadata and the ABI.
-short_spec = dict(spec, max_seq_len=7)
+short_spec = dict(spec, max_seq_len=7, max_tokens=3)
 short_manifest = generator.gen_manifest(short_spec, "mms_runner.so")
 assert 'max_seq_len = "7"' in short_manifest
 assert 'audio_buffer_size = "1792"' in short_manifest
+assert "tensor<1x2x3xi64>" in short_manifest
 assert "tensor<1x192x7xf32>" in short_manifest
 assert "tensor<1x1792xf32>" in short_manifest
 
 for changes in (
     {"max_seq_len": 0},
+    {"max_tokens": 0},
+    {"max_tokens": 2},
+    {"max_tokens": 4097},
+    {"speech_window": 4097},
+    {"flow_window": 4097},
+    {"speech_window": 26},
+    {"flow_window": 64},
+    {"duration_params": -1},
     {"flow_size": -1},
     {"params_size": 0},
     {"sample_rate": 22050},

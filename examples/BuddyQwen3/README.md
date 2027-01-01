@@ -67,10 +67,10 @@ $ export PYTHONPATH=${BUDDY_MLIR_BUILD_DIR}/python_packages:${PYTHONPATH}
 3. Set model environment variable.
 
 ```bash
-$ export Qwen3_0_6B_MODEL_PATH=/path-to-qwen3-model/
+$ export QWEN3_0_6B_MODEL_PATH=/path-to-qwen3-model/
 
 // For example:
-$ export QWEN3_0_6B_MODEL_PATH=/home/xxx/QWEN3_0_6B_MODEL
+$ export QWEN3_0_6B_MODEL_PATH=/home/xxx/Qwen3-0.6B
 ```
 Alternatively, you can leave the path blank, and import_qwen3.py will automatically download the model for you.
 

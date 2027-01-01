@@ -26,6 +26,12 @@
 // body. This is the contract of the pass, as of the other vectorizing passes
 // of buddy-mlir (-conv-nhwc-fhwc-optimize, the matmul optimizations).
 //
+// Specify target-vector-bits and target-vector-regs to enable matmul
+// register blocking. For scalable vectors, set use-scalable and provide
+// the minimum RVV VLEN as target-vector-bits. The loop step uses vscale
+// at runtime. The vector budget sets the number of accumulator rows and
+// column vectors held across the ordered reduction.
+//
 //===----------------------------------------------------------------------===//
 
 #include "mlir/Analysis/SliceAnalysis.h"
@@ -48,6 +54,9 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/Support/MathExtras.h"
+
+#include <array>
 
 #include "VIR/VIRDialect.h"
 #include "VIR/VIROps.h"
@@ -315,9 +324,63 @@ static LogicalResult computeShapeAndVL(linalg::LinalgOp linalgOp,
 static buddy::vir::SetVLOp createSetVLRegion(PatternRewriter &rewriter,
                                              Location loc, Value vlVal);
 
-enum class SupportedReduceCombinerKind { AddF, MaxNumF };
+/// Whether vir.reduce reduces vectors of `type`: integers (not index) and
+/// f16, f32, f64. (bf16 and f8 sums would be computed by LLVM in another
+/// precision.)
+static bool isReducibleElementType(Type type) {
+  return isa<IntegerType>(type) || type.isF16() || type.isF32() || type.isF64();
+}
 
-static FailureOr<SupportedReduceCombinerKind>
+/// Whether `op` (arith.truncf, arith.addf, ...) asks for a rounding mode. VIR
+/// ops have none: such an op stays a scalar op, which keeps it.
+static bool hasRoundingMode(Operation *op) {
+  auto rounding = dyn_cast<arith::ArithRoundingModeInterface>(op);
+  return rounding && rounding.getRoundingModeAttr();
+}
+
+/// The vir.reduce kind (a vector::CombiningKind) of a binary arith op, which
+/// is commutative.
+static FailureOr<StringRef> getCombinerKind(Operation *combiner) {
+  if (hasRoundingMode(combiner))
+    return failure();
+  return llvm::TypeSwitch<Operation *, FailureOr<StringRef>>(combiner)
+      .Case<arith::AddFOp, arith::AddIOp>(
+          [](auto) -> FailureOr<StringRef> { return StringRef("add"); })
+      .Case<arith::MulFOp, arith::MulIOp>(
+          [](auto) -> FailureOr<StringRef> { return StringRef("mul"); })
+      .Case<arith::MaxNumFOp>(
+          [](auto) -> FailureOr<StringRef> { return StringRef("maxnumf"); })
+      .Case<arith::MinNumFOp>(
+          [](auto) -> FailureOr<StringRef> { return StringRef("minnumf"); })
+      .Case<arith::MaximumFOp>(
+          [](auto) -> FailureOr<StringRef> { return StringRef("maximumf"); })
+      .Case<arith::MinimumFOp>(
+          [](auto) -> FailureOr<StringRef> { return StringRef("minimumf"); })
+      .Case<arith::MaximumNumFOp>(
+          [](auto) -> FailureOr<StringRef> { return StringRef("maximumnumf"); })
+      .Case<arith::MinimumNumFOp>(
+          [](auto) -> FailureOr<StringRef> { return StringRef("minimumnumf"); })
+      .Case<arith::MaxSIOp>(
+          [](auto) -> FailureOr<StringRef> { return StringRef("maxsi"); })
+      .Case<arith::MinSIOp>(
+          [](auto) -> FailureOr<StringRef> { return StringRef("minsi"); })
+      .Case<arith::MaxUIOp>(
+          [](auto) -> FailureOr<StringRef> { return StringRef("maxui"); })
+      .Case<arith::MinUIOp>(
+          [](auto) -> FailureOr<StringRef> { return StringRef("minui"); })
+      .Case<arith::AndIOp>(
+          [](auto) -> FailureOr<StringRef> { return StringRef("and"); })
+      .Case<arith::OrIOp>(
+          [](auto) -> FailureOr<StringRef> { return StringRef("or"); })
+      .Case<arith::XOrIOp>(
+          [](auto) -> FailureOr<StringRef> { return StringRef("xor"); })
+      .Default([](Operation *) -> FailureOr<StringRef> { return failure(); });
+}
+
+/// The vir.reduce kind (a vector::CombiningKind) of the combiner of
+/// `reduceOp`: one binary arith op of its two block arguments, in either
+/// order (the ops are commutative), yielded.
+static FailureOr<StringRef>
 getSupportedReduceCombinerKind(linalg::ReduceOp reduceOp,
                                PatternRewriter &rewriter) {
   Block *body = reduceOp.getBody();
@@ -334,21 +397,23 @@ getSupportedReduceCombinerKind(linalg::ReduceOp reduceOp,
       return failure();
     combiner = &inner;
   }
-  if (!combiner || yield.getOperand(0) != combiner->getResult(0))
+  if (!combiner || yield.getOperand(0) != combiner->getResult(0) ||
+      combiner->getNumOperands() != 2)
+    return failure();
+  Value a = body->getArgument(0), b = body->getArgument(1);
+  Value x = combiner->getOperand(0), y = combiner->getOperand(1);
+  if (!((x == a && y == b) || (x == b && y == a)))
     return failure();
 
-  if (isa<arith::AddFOp>(combiner))
-    return SupportedReduceCombinerKind::AddF;
-  if (isa<arith::MaxNumFOp>(combiner))
-    return SupportedReduceCombinerKind::MaxNumF;
-  return failure();
+  return getCombinerKind(combiner);
 }
 
 static Value dimOrConstant(OpBuilder &builder, Location loc, Value memref,
                            int64_t dim);
 
-/// Whether lowerReduceToScalarLoop lowers `reduceOp`: f32, an addf or
-/// maxnumf combiner, and rank-1 -> rank-0 dimensions=[0], rank-2 -> rank-1
+/// Whether lowerReduceToScalarLoop lowers `reduceOp`: an element type of
+/// isReducibleElementType, a combiner of getSupportedReduceCombinerKind,
+/// and rank-1 -> rank-0 dimensions=[0], rank-2 -> rank-1
 /// dimensions=[1], or with static shapes rank-2 -> rank-1 or rank-3 ->
 /// rank-2 dimensions=[0]. The other reductions that keep the last dim go to
 /// lowerReduceKeepingLastDim.
@@ -359,8 +424,8 @@ static bool hasScalarLoopReduceCase(linalg::ReduceOp reduceOp,
     return false;
   auto inTy = dyn_cast<MemRefType>((*reduceOp.getInputs().begin()).getType());
   auto outTy = dyn_cast<MemRefType>((*reduceOp.getInits().begin()).getType());
-  if (!inTy || !outTy || !inTy.getElementType().isF32() ||
-      !outTy.getElementType().isF32() ||
+  if (!inTy || !outTy || inTy.getElementType() != outTy.getElementType() ||
+      !isReducibleElementType(inTy.getElementType()) ||
       failed(getSupportedReduceCombinerKind(reduceOp, rewriter)))
     return false;
   ArrayRef<int64_t> dims = reduceOp.getDimensions();
@@ -385,9 +450,9 @@ static bool hasScalarLoopReduceCase(linalg::ReduceOp reduceOp,
 /// A linalg.reduce that keeps the last dim (the reduced dims before it),
 /// e.g. tensor<1x16x4x2100xf32> dimensions = [1]: vectorized along the last
 /// dim, each output vector the elementwise combination (the combiner of the
-/// body: one floating-point binary op) of the input vectors along the
-/// reduced dims, in their order. Every access is contiguous and no reduction
-/// crosses lanes.
+/// body: one binary op of getSupportedReduceCombinerKind) of the input
+/// vectors along the reduced dims, in their order. Every access is
+/// contiguous and no reduction crosses lanes.
 static LogicalResult lowerReduceKeepingLastDim(linalg::ReduceOp reduceOp,
                                                PatternRewriter &rewriter) {
   if (!reduceOp.hasPureBufferSemantics())
@@ -400,10 +465,12 @@ static LogicalResult lowerReduceKeepingLastDim(linalg::ReduceOp reduceOp,
   Value init = *reduceOp.getInits().begin();
   auto inTy = dyn_cast<MemRefType>(input.getType());
   auto outTy = dyn_cast<MemRefType>(init.getType());
-  if (!inTy || !outTy || !isa<FloatType>(inTy.getElementType()) ||
+  if (!inTy || !outTy ||
+      !(isa<FloatType>(inTy.getElementType()) ||
+        isa<IntegerType>(inTy.getElementType())) ||
       inTy.getElementType() != outTy.getElementType())
     return rewriter.notifyMatchFailure(
-        reduceOp, "expected floating-point memrefs of one element type");
+        reduceOp, "expected integer or float memrefs of one element type");
   int64_t rank = inTy.getRank();
   ArrayRef<int64_t> dims = reduceOp.getDimensions();
   if (rank < 2 || llvm::is_contained(dims, rank - 1))
@@ -415,11 +482,9 @@ static LogicalResult lowerReduceKeepingLastDim(linalg::ReduceOp reduceOp,
                             ? yield.getOperand(0).getDefiningOp()
                             : nullptr;
   if (!combiner || combiner->getBlock() != body ||
-      body->getOperations().size() != 2 ||
-      !isa<arith::AddFOp, arith::MulFOp, arith::MaxNumFOp, arith::MinNumFOp,
-           arith::MaximumFOp, arith::MinimumFOp>(combiner))
+      failed(getSupportedReduceCombinerKind(reduceOp, rewriter)))
     return rewriter.notifyMatchFailure(
-        reduceOp, "expected a combiner of one floating-point binary op");
+        reduceOp, "expected a combiner of one binary op of the arguments");
   bool inputFirst = combiner->getOperand(0) == body->getArgument(0);
   if (!(inputFirst ? combiner->getOperand(1) == body->getArgument(1)
                    : combiner->getOperand(0) == body->getArgument(1) &&
@@ -495,6 +560,27 @@ static LogicalResult lowerReduceKeepingLastDim(linalg::ReduceOp reduceOp,
   return success();
 }
 
+/// `reassoc` for the vir.reduce of `reduceOp` when its combiner (the one op
+/// of its body, getSupportedReduceCombinerKind) has the reassoc fast-math
+/// flag: the source allows its lanes to be combined in any order (an
+/// unordered horizontal reduction, vfredusum on RVV, instead of an ordered
+/// one, vfredosum). None otherwise: the reduction stays ordered.
+static UnitAttr reassocOf(Operation *combiner, PatternRewriter &rewriter) {
+  auto fm = dyn_cast<arith::ArithFastMathInterface>(combiner);
+  if (!fm || !arith::bitEnumContainsAll(fm.getFastMathFlagsAttr().getValue(),
+                                        arith::FastMathFlags::reassoc))
+    return nullptr;
+  return rewriter.getUnitAttr();
+}
+
+static UnitAttr reassocOf(linalg::ReduceOp reduceOp,
+                          PatternRewriter &rewriter) {
+  Block *body = reduceOp.getBody();
+  if (!body || body->without_terminator().empty())
+    return nullptr;
+  return reassocOf(&body->front(), rewriter);
+}
+
 static LogicalResult lowerReduceToScalarLoop(linalg::ReduceOp reduceOp,
                                              PatternRewriter &rewriter) {
   if (!reduceOp.hasPureBufferSemantics())
@@ -510,16 +596,16 @@ static LogicalResult lowerReduceToScalarLoop(linalg::ReduceOp reduceOp,
   auto outTy = dyn_cast<MemRefType>(init.getType());
   if (!inTy || !outTy)
     return rewriter.notifyMatchFailure(reduceOp, "expected memref operands");
-  if (!inTy.getElementType().isF32() || !outTy.getElementType().isF32())
-    return rewriter.notifyMatchFailure(reduceOp,
-                                       "only f32 reduction supported");
+  if (inTy.getElementType() != outTy.getElementType() ||
+      !isReducibleElementType(inTy.getElementType()))
+    return rewriter.notifyMatchFailure(
+        reduceOp, "expected an integer or f16/f32/f64 element type");
 
   auto combinerKind = getSupportedReduceCombinerKind(reduceOp, rewriter);
   if (failed(combinerKind))
     return rewriter.notifyMatchFailure(
-        reduceOp,
-        "unsupported reduce combiner (expected single-op addf/maxnumf with "
-        "linalg.yield)");
+        reduceOp, "expected a combiner of one binary arith op of the "
+                  "arguments, yielded");
 
   ArrayRef<int64_t> dims = reduceOp.getDimensions();
 
@@ -527,16 +613,6 @@ static LogicalResult lowerReduceToScalarLoop(linalg::ReduceOp reduceOp,
   rewriter.setInsertionPoint(reduceOp);
   Value lower = arith::ConstantIndexOp::create(rewriter, loc, 0);
   Value step = arith::ConstantIndexOp::create(rewriter, loc, 1);
-
-  auto kindToString = [&](SupportedReduceCombinerKind k) -> StringRef {
-    switch (k) {
-    case SupportedReduceCombinerKind::AddF:
-      return "add";
-    case SupportedReduceCombinerKind::MaxNumF:
-      return "maxnum";
-    }
-    llvm_unreachable("unknown reduce combiner");
-  };
 
   // Case A: rank-1 -> rank-0, dimensions = [0].
   // Reduce the full 1D buffer into a scalar accumulator.
@@ -560,10 +636,11 @@ static LogicalResult lowerReduceToScalarLoop(linalg::ReduceOp reduceOp,
         buddy::vir::LoadOp::create(rewriter, loc, vecTy, input, ValueRange{c0})
             .getResult();
     Value acc = memref::LoadOp::create(rewriter, loc, accBuf, ValueRange{});
-    Value reduced = buddy::vir::ReduceOp::create(
-                        rewriter, loc, elemTy, loaded, acc,
-                        rewriter.getStringAttr(kindToString(*combinerKind)))
-                        .getResult();
+    Value reduced =
+        buddy::vir::ReduceOp::create(rewriter, loc, elemTy, loaded, acc,
+                                     rewriter.getStringAttr(*combinerKind),
+                                     reassocOf(reduceOp, rewriter))
+            .getResult();
     memref::StoreOp::create(rewriter, loc, reduced, accBuf, ValueRange{});
     vector::YieldOp::create(rewriter, loc);
 
@@ -597,12 +674,14 @@ static LogicalResult lowerReduceToScalarLoop(linalg::ReduceOp reduceOp,
 
       Value upperM = memref::DimOp::create(rewriter, loc, input, 0);
       Value upperN = memref::DimOp::create(rewriter, loc, input, 1);
-      auto outerLoop = scf::ForOp::create(rewriter, loc, lower, upperM, step);
+      // (a parallel iterator of the op: each row has an output of its own)
+      auto outerLoop =
+          scf::ParallelOp::create(rewriter, loc, lower, upperM, step);
 
       {
         OpBuilder::InsertionGuard g(rewriter);
         rewriter.setInsertionPointToStart(outerLoop.getBody());
-        Value i = outerLoop.getInductionVar();
+        Value i = outerLoop.getInductionVars()[0];
         auto accBufTy = MemRefType::get({}, elemTy);
         Value accBuf = memref::AllocaOp::create(rewriter, loc, accBufTy);
         Value initVal =
@@ -622,10 +701,11 @@ static LogicalResult lowerReduceToScalarLoop(linalg::ReduceOp reduceOp,
                                                ValueRange{i, c0})
                         .getResult();
         Value acc = memref::LoadOp::create(rewriter, loc, accBuf, ValueRange{});
-        Value reduced = buddy::vir::ReduceOp::create(
-                            rewriter, loc, elemTy, row, acc,
-                            rewriter.getStringAttr(kindToString(*combinerKind)))
-                            .getResult();
+        Value reduced =
+            buddy::vir::ReduceOp::create(rewriter, loc, elemTy, row, acc,
+                                         rewriter.getStringAttr(*combinerKind),
+                                         reassocOf(reduceOp, rewriter))
+                .getResult();
         memref::StoreOp::create(rewriter, loc, reduced, accBuf, ValueRange{});
         vector::YieldOp::create(rewriter, loc);
 
@@ -693,10 +773,11 @@ static LogicalResult lowerReduceToScalarLoop(linalg::ReduceOp reduceOp,
                                                ValueRange{j, c0})
                         .getResult();
         Value acc = memref::LoadOp::create(rewriter, loc, accBuf, ValueRange{});
-        Value reduced = buddy::vir::ReduceOp::create(
-                            rewriter, loc, elemTy, col, acc,
-                            rewriter.getStringAttr(kindToString(*combinerKind)))
-                            .getResult();
+        Value reduced =
+            buddy::vir::ReduceOp::create(rewriter, loc, elemTy, col, acc,
+                                         rewriter.getStringAttr(*combinerKind),
+                                         reassocOf(reduceOp, rewriter))
+                .getResult();
         memref::StoreOp::create(rewriter, loc, reduced, accBuf, ValueRange{});
         vector::YieldOp::create(rewriter, loc);
 
@@ -787,10 +868,11 @@ static LogicalResult lowerReduceToScalarLoop(linalg::ReduceOp reduceOp,
                                                  ValueRange{j, k, c0})
                           .getResult();
         Value acc = memref::LoadOp::create(rewriter, loc, accBuf, ValueRange{});
-        Value reduced = buddy::vir::ReduceOp::create(
-                            rewriter, loc, elemTy, slice, acc,
-                            rewriter.getStringAttr(kindToString(*combinerKind)))
-                            .getResult();
+        Value reduced =
+            buddy::vir::ReduceOp::create(rewriter, loc, elemTy, slice, acc,
+                                         rewriter.getStringAttr(*combinerKind),
+                                         reassocOf(reduceOp, rewriter))
+                .getResult();
         memref::StoreOp::create(rewriter, loc, reduced, accBuf, ValueRange{});
         vector::YieldOp::create(rewriter, loc);
 
@@ -906,7 +988,7 @@ static bool isScalarCastOp(Operation &op) {
 }
 
 static bool isVectorizableFloatCastOp(Operation &op) {
-  return isa<arith::ExtFOp, arith::TruncFOp>(op);
+  return isa<arith::ExtFOp, arith::TruncFOp>(op) && !hasRoundingMode(&op);
 }
 
 static LogicalResult
@@ -998,6 +1080,8 @@ lowerSimpleCastGenericToScalarLoop(linalg::LinalgOp linalgOp,
 }
 
 static bool isSupportedGenericBodyOp(Operation &inner) {
+  if (hasRoundingMode(&inner))
+    return false;
   return isa<arith::ConstantOp, arith::AddFOp, arith::AddIOp, arith::SubFOp,
              arith::SubIOp, arith::MulFOp, arith::MulIOp, arith::DivFOp,
              arith::DivSIOp, arith::DivUIOp, arith::RemSIOp, arith::RemUIOp,
@@ -1040,24 +1124,34 @@ static LogicalResult lowerMatmulToVIR(linalg::MatmulOp matmulOp,
   if (aTy.getRank() != 2 || bTy.getRank() != 2 || cTy.getRank() != 2)
     return rewriter.notifyMatchFailure(matmulOp, "expected rank-2 memrefs");
 
-  Type elemTy = aTy.getElementType();
-  if (elemTy != bTy.getElementType() || elemTy != cTy.getElementType())
-    return rewriter.notifyMatchFailure(matmulOp, "element types must match");
-  if (!isa<FloatType>(elemTy))
+  // Floats: one element type, multiply-adds with one rounding (vir.fma).
+  // Integers: A and B of one type, extended to the type of C, as wide or
+  // wider (the cast of the matmul: sign- or zero-extended), then multiplied
+  // and added (exact), e.g. i8 x i8 -> i32; for an i1 C, and-ed and or-ed,
+  // as linalg.matmul does booleans.
+  Type elemTy = cTy.getElementType();
+  Type inElemTy = aTy.getElementType();
+  if (inElemTy != bTy.getElementType())
     return rewriter.notifyMatchFailure(matmulOp,
-                                       "only floating-point matmul supported");
+                                       "A and B element types must match");
+  bool isInt = isa<IntegerType>(elemTy);
+  if (isInt) {
+    if (!isa<IntegerType>(inElemTy) ||
+        inElemTy.getIntOrFloatBitWidth() > elemTy.getIntOrFloatBitWidth())
+      return rewriter.notifyMatchFailure(
+          matmulOp, "expected integer inputs no wider than the output");
+  } else if (!isa<FloatType>(elemTy) || inElemTy != elemTy) {
+    return rewriter.notifyMatchFailure(
+        matmulOp, "expected floats of one element type or integers");
+  }
+  bool zeroExtend = matmulOp.getCast() == linalg::TypeFn::cast_unsigned;
 
   // Vectorize along N (the last dimension of B/C).
   Value n = memref::DimOp::create(rewriter, loc, c, 1);
 
-  // Create vir.set_vl region to host vector code.
-  buddy::vir::SetVLOp setVl = createSetVLRegion(rewriter, loc, n);
-
-  // Constants used inside the region.
-  Value c0 = arith::ConstantIndexOp::create(rewriter, loc, 0);
-
-  // Determine M/K. Prefer static when available, otherwise take dim from
-  // memref.
+  // Determine M/K, before the region (lower-vir-to-vector lowers the ops of
+  // the region, a memref.dim there too, which the loop bounds then used).
+  // Prefer static when available, otherwise take dim from memref.
   Value mVal;
   if (!ShapedType::isDynamic(cTy.getShape()[0])) {
     mVal = arith::ConstantIndexOp::create(rewriter, loc, cTy.getShape()[0]);
@@ -1072,8 +1166,28 @@ static LogicalResult lowerMatmulToVIR(linalg::MatmulOp matmulOp,
     kVal = memref::DimOp::create(rewriter, loc, a, 1);
   }
 
+  // Create vir.set_vl region to host vector code.
+  buddy::vir::SetVLOp setVl = createSetVLRegion(rewriter, loc, n);
+
+  // Constants used inside the region.
+  Value c0 = arith::ConstantIndexOp::create(rewriter, loc, 0);
+
   auto vecTy =
       buddy::vir::DynamicVectorType::get({ShapedType::kDynamic}, elemTy);
+  auto inVecTy =
+      buddy::vir::DynamicVectorType::get({ShapedType::kDynamic}, inElemTy);
+  // an integer (or a dynamic vector of them) of the input type extended to
+  // the output type
+  auto extend = [&](OpBuilder &bld, Location l, Type to, Value v) -> Value {
+    if (v.getType() == to)
+      return v;
+    if (isa<buddy::vir::DynamicVectorType>(to))
+      return zeroExtend ? Value(buddy::vir::ExtUIOp::create(bld, l, to, v))
+                        : Value(buddy::vir::ExtSIOp::create(bld, l, to, v));
+    if (zeroExtend)
+      return arith::ExtUIOp::create(bld, l, to, v);
+    return arith::ExtSIOp::create(bld, l, to, v);
+  };
 
   auto loopM = affine::AffineForOp::create(
       rewriter, loc, ValueRange{c0}, rewriter.getDimIdentityMap(),
@@ -1096,18 +1210,31 @@ static LogicalResult lowerMatmulToVIR(linalg::MatmulOp matmulOp,
               // aScalar = A[i, k]
               Value aScalar =
                   memref::LoadOp::create(builderK, kLoc, a, ValueRange{i, k});
+              aScalar = extend(builderK, kLoc, elemTy, aScalar);
               // aVec = broadcast(aScalar)
               Value aVec = buddy::vir::BroadcastOp::create(builderK, kLoc,
                                                            vecTy, aScalar)
                                .getResult();
               // bVec = load(B[k, 0:]) as a vector along N.
-              Value bVec = buddy::vir::LoadOp::create(builderK, kLoc, vecTy, b,
-                                                      ValueRange{k, c0})
+              Value bVec = buddy::vir::LoadOp::create(builderK, kLoc, inVecTy,
+                                                      b, ValueRange{k, c0})
                                .getResult();
-              // accOut = fma(aVec, bVec, accIn)
-              Value accOut = buddy::vir::FMAOp::create(builderK, kLoc, vecTy,
-                                                       aVec, bVec, accIn)
-                                 .getResult();
+              bVec = extend(builderK, kLoc, vecTy, bVec);
+              // accOut = fma(aVec, bVec, accIn); for integers
+              // accIn + aVec * bVec, for i1 accIn | (aVec & bVec), as
+              // linalg.matmul computes booleans (its add and mul of i1)
+              Value accOut;
+              if (elemTy.isInteger(1))
+                accOut = arith::OrIOp::create(
+                    builderK, kLoc, accIn,
+                    arith::AndIOp::create(builderK, kLoc, aVec, bVec));
+              else if (isInt)
+                accOut = arith::AddIOp::create(
+                    builderK, kLoc, accIn,
+                    arith::MulIOp::create(builderK, kLoc, aVec, bVec));
+              else
+                accOut = buddy::vir::FMAOp::create(builderK, kLoc, vecTy, aVec,
+                                                   bVec, accIn);
               affine::AffineYieldOp::create(builderK, kLoc, accOut);
             });
         Value finalAcc = loopK.getResult(0);
@@ -2394,9 +2521,154 @@ struct LinalgTransposeToVectorPattern : public RewritePattern {
   }
 };
 
+/// A linalg.generic that reduces its innermost loop, the only reduction, into
+/// one output indexed by the other loops:
+///
+///   out[i, j] = combine(out[i, j], f(a[i, j, k], b[i, k], c[j], ...))
+///
+/// f has elementwise ops only, combine is a kind of vir.reduce. The outer loops
+/// are parallel, the innermost one is a vir.set_vl: f on vectors, then a
+/// vir.reduce. This is the sum of squares of a layer norm after the fusion of
+/// the producer, for example.
+static LogicalResult lowerInnermostReductionToVIR(linalg::GenericOp op,
+                                                  PatternRewriter &rewriter) {
+  auto iterators = op.getIteratorTypesArray();
+  unsigned loops = op.getNumLoops();
+  if (loops == 0 || op.getNumDpsInits() != 1 || op.hasDynamicShape() ||
+      !linalg::isReductionIterator(iterators.back()) ||
+      llvm::any_of(ArrayRef(iterators).drop_back(),
+                   linalg::isReductionIterator))
+    return failure();
+  OpOperand *init = op.getDpsInitOperand(0);
+  AffineMap outMap = op.getMatchingIndexingMap(init);
+  auto outTy = dyn_cast<MemRefType>(init->get().getType());
+  if (!outTy || !isReducibleElementType(outTy.getElementType()) ||
+      !outMap.isProjectedPermutation() || outMap.getNumResults() != loops - 1)
+    return failure();
+
+  // The combiner: the yielded op, the only use of the accumulator.
+  Block *body = op.getBody();
+  Value acc = body->getArguments().back();
+  auto yield = cast<linalg::YieldOp>(body->getTerminator());
+  Operation *combiner = yield.getOperand(0).getDefiningOp();
+  if (!combiner || combiner->getBlock() != body || !acc.hasOneUse() ||
+      !combiner->getResult(0).hasOneUse() || combiner->getNumOperands() != 2 ||
+      *acc.getUsers().begin() != combiner)
+    return failure();
+  auto kind = getCombinerKind(combiner);
+  if (failed(kind))
+    return failure();
+  Value reducedValue = combiner->getOperand(combiner->getOperand(0) == acc);
+  for (Operation &inner : body->without_terminator())
+    if (&inner != combiner &&
+        (!isSupportedGenericBodyOp(inner) && !isVectorizableFloatCastOp(inner)))
+      return failure();
+
+  // Inputs: vectors along their last dim, or one element per reduction.
+  unsigned last = loops - 1;
+  SmallVector<bool> isVector;
+  for (OpOperand *input : op.getDpsInputOperands()) {
+    if (op.isScalar(input)) {
+      isVector.push_back(false);
+      continue;
+    }
+    AffineMap map = op.getMatchingIndexingMap(input);
+    if (!map.isProjectedPermutation())
+      return failure();
+    auto position =
+        map.getResultPosition(getAffineDimExpr(last, op.getContext()));
+    if (position && *position != map.getNumResults() - 1)
+      return failure();
+    isVector.push_back(position.has_value());
+  }
+
+  Location loc = op.getLoc();
+  SmallVector<int64_t> sizes = op.getStaticLoopRanges();
+  Value c0 = arith::ConstantIndexOp::create(rewriter, loc, 0);
+  Value c1 = arith::ConstantIndexOp::create(rewriter, loc, 1);
+  Value length = arith::ConstantIndexOp::create(rewriter, loc, sizes[last]);
+  Type elemTy = outTy.getElementType();
+  auto emitRow = [&](ValueRange outer) {
+    SmallVector<Value> ivs(outer);
+    ivs.push_back(c0);
+    auto indices = [&](OpOperand *operand) {
+      return llvm::map_to_vector(
+          op.getMatchingIndexingMap(operand).getResults(), [&](AffineExpr e) {
+            return ivs[cast<AffineDimExpr>(e).getPosition()];
+          });
+    };
+    SmallVector<Value> outIndices = indices(init);
+    Value accBuf =
+        memref::AllocaOp::create(rewriter, loc, MemRefType::get({}, elemTy));
+    Value first =
+        memref::LoadOp::create(rewriter, loc, init->get(), outIndices);
+    memref::StoreOp::create(rewriter, loc, first, accBuf, ValueRange{});
+    DenseMap<Value, Value> vm;
+    for (auto [input, vector] : llvm::zip(op.getDpsInputOperands(), isVector))
+      if (!vector)
+        vm[op.getMatchingBlockArgument(input)] =
+            op.isScalar(input)
+                ? input->get()
+                : memref::LoadOp::create(rewriter, loc, input->get(),
+                                         indices(input))
+                      .getResult();
+
+    auto setVl = createSetVLRegion(rewriter, loc, length);
+    SmallVector<int64_t> shape{ShapedType::kDynamic};
+    for (auto [input, vector] : llvm::zip(op.getDpsInputOperands(), isVector)) {
+      if (!vector)
+        continue;
+      auto type = buddy::vir::DynamicVectorType::get(
+          shape, cast<MemRefType>(input->get().getType()).getElementType());
+      vm[op.getMatchingBlockArgument(input)] = buddy::vir::LoadOp::create(
+          rewriter, loc, type, input->get(), indices(input));
+    }
+    for (Operation &inner : body->without_terminator()) {
+      if (&inner == combiner)
+        continue;
+      if (auto constant = dyn_cast<arith::ConstantOp>(inner)) {
+        vm[constant] = rewriter.clone(inner)->getResult(0);
+        continue;
+      }
+      vm[inner.getResult(0)] =
+          createGenericElementwiseVIR(&inner, rewriter, shape, vm)
+              ->getResult(0);
+    }
+    auto vecTy = buddy::vir::DynamicVectorType::get(shape, elemTy);
+    Value value = vm.contains(reducedValue) ? vm[reducedValue] : reducedValue;
+    if (!isa<buddy::vir::DynamicVectorType>(value.getType()))
+      value = buddy::vir::BroadcastOp::create(rewriter, loc, vecTy, value);
+    Value old = memref::LoadOp::create(rewriter, loc, accBuf, ValueRange{});
+    Value reduced = buddy::vir::ReduceOp::create(
+        rewriter, loc, elemTy, value, old, rewriter.getStringAttr(*kind),
+        reassocOf(combiner, rewriter));
+    memref::StoreOp::create(rewriter, loc, reduced, accBuf, ValueRange{});
+    vector::YieldOp::create(rewriter, loc);
+    rewriter.setInsertionPointAfter(setVl);
+    Value result = memref::LoadOp::create(rewriter, loc, accBuf, ValueRange{});
+    memref::StoreOp::create(rewriter, loc, result, init->get(), outIndices);
+  };
+  if (last == 0) {
+    emitRow({});
+  } else {
+    SmallVector<Value> lower(last, c0), upper, step(last, c1);
+    for (int64_t size : ArrayRef(sizes).take_front(last))
+      upper.push_back(arith::ConstantIndexOp::create(rewriter, loc, size));
+    auto rows = scf::ParallelOp::create(rewriter, loc, lower, upper, step);
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(rows.getBody());
+    emitRow(rows.getInductionVars());
+  }
+  rewriter.eraseOp(op);
+  return success();
+}
+
 struct LinalgGenericToVIRPattern : public RewritePattern {
-  LinalgGenericToVIRPattern(MLIRContext *ctx)
-      : RewritePattern(MatchAnyOpTypeTag(), /*benefit=*/1, ctx) {}
+  LinalgGenericToVIRPattern(MLIRContext *ctx, bool expOnly = false)
+      : RewritePattern(MatchAnyOpTypeTag(), /*benefit=*/1, ctx),
+        expOnly(expOnly) {}
+
+  bool expOnly;
 
   LogicalResult matchAndRewrite(Operation *op,
                                 PatternRewriter &rewriter) const override {
@@ -2407,12 +2679,24 @@ struct LinalgGenericToVIRPattern : public RewritePattern {
     if (!linalgOp.hasPureBufferSemantics()) {
       return rewriter.notifyMatchFailure(op, "expected pure buffer semantics");
     }
+    if (expOnly) {
+      if (!isa<linalg::GenericOp>(op))
+        return failure();
+      bool hasExp = false;
+      op->walk([&](math::ExpOp) { hasExp = true; });
+      if (!hasExp || llvm::any_of(linalgOp.getIteratorTypesArray(),
+                                  linalg::isReductionIterator))
+        return failure();
+    }
     // Guardrail: current VIR lowering handles elementwise/matmul-like patterns.
     // Reject reduction/index-based forms early to avoid partial rewrites.
     for (auto itTy : linalgOp.getIteratorTypesArray()) {
       if (linalg::isReductionIterator(itTy)) {
-        if (auto genericOp = dyn_cast<linalg::GenericOp>(op))
+        if (auto genericOp = dyn_cast<linalg::GenericOp>(op)) {
+          if (succeeded(lowerInnermostReductionToVIR(genericOp, rewriter)))
+            return success();
           return lowerGenericToScalarLoopsWithVIRMarker(genericOp, rewriter);
+        }
         return rewriter.notifyMatchFailure(linalgOp,
                                            "reduction iterators not supported");
       }
@@ -2522,6 +2806,32 @@ struct LinalgGenericToVIRPattern : public RewritePattern {
   }
 };
 
+/// A linalg.fill of a rank-0 memref (the accumulator of a reduction, most
+/// often): one scalar store, nothing to vectorize; the store the loops
+/// would make of it.
+struct LinalgFillRank0Pattern : public OpRewritePattern<linalg::FillOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(linalg::FillOp fillOp,
+                                PatternRewriter &rewriter) const override {
+    if (!fillOp.hasPureBufferSemantics())
+      return rewriter.notifyMatchFailure(fillOp,
+                                         "expected pure buffer semantics");
+    Value out = fillOp.getOutputs()[0];
+    auto outTy = dyn_cast<MemRefType>(out.getType());
+    if (!outTy || outTy.getRank() != 0)
+      return rewriter.notifyMatchFailure(fillOp, "expected a rank-0 memref");
+    Value value = fillOp.getInputs()[0];
+    if (value.getType() != outTy.getElementType())
+      return rewriter.notifyMatchFailure(
+          fillOp, "expected a value of the element type");
+    memref::StoreOp::create(rewriter, fillOp.getLoc(), value, out,
+                            ValueRange{});
+    rewriter.eraseOp(fillOp);
+    return success();
+  }
+};
+
 struct LinalgReduceToVIRPattern : public RewritePattern {
   LinalgReduceToVIRPattern(MLIRContext *ctx)
       : RewritePattern(MatchAnyOpTypeTag(), /*benefit=*/3, ctx) {}
@@ -2531,20 +2841,407 @@ struct LinalgReduceToVIRPattern : public RewritePattern {
     auto reduceOp = dyn_cast<linalg::ReduceOp>(op);
     if (!reduceOp)
       return rewriter.notifyMatchFailure(op, "expected linalg.reduce");
-    if (!hasScalarLoopReduceCase(reduceOp, rewriter) &&
-        succeeded(lowerReduceKeepingLastDim(reduceOp, rewriter)))
+    // (each lowering checks the form before it changes the IR: a pattern
+    // that fails after a change does not let the greedy driver converge)
+    if (hasScalarLoopReduceCase(reduceOp, rewriter))
+      return lowerReduceToScalarLoop(reduceOp, rewriter);
+    if (succeeded(lowerReduceKeepingLastDim(reduceOp, rewriter)))
       return success();
-    if (succeeded(lowerReduceToScalarLoop(reduceOp, rewriter)))
-      return success();
-    reduceOp.emitError(
+    // left to the other passes (loops)
+    return rewriter.notifyMatchFailure(
+        reduceOp,
         "unsupported linalg.reduce for -lower-linalg-to-vir; supported forms "
         "are rank-1->rank-0 dimensions=[0], rank-2->rank-1 dimensions=[1], "
         "static-shape rank-2->rank-1 dimensions=[0], and static-shape "
-        "rank-3->rank-2 dimensions=[0], all with f32 addf/maxnumf combiner, "
-        "and the reductions that keep the last dim with a floating-point "
-        "binary combiner");
-    return failure();
+        "rank-3->rank-2 dimensions=[0], with integers or f16/f32/f64, and the "
+        "reductions that keep the last dim, each with one binary arith "
+        "combiner");
   }
+};
+
+static bool isNamedMatmul(Operation *op) {
+  return isa<linalg::MatmulOp, linalg::MatmulTransposeAOp,
+             linalg::MatmulTransposeBOp, linalg::BatchMatmulOp,
+             linalg::BatchMatmulTransposeAOp, linalg::BatchMatmulTransposeBOp,
+             linalg::BatchReduceMatmulOp>(op);
+}
+
+enum class MatmulExtension { None, Float, Signed, Unsigned };
+
+static FailureOr<std::array<MatmulExtension, 2>>
+matchMatmulBody(linalg::LinalgOp op, Type accTy) {
+  Block &body = op->getRegion(0).front();
+  auto yield = dyn_cast<linalg::YieldOp>(body.getTerminator());
+  if (body.getNumArguments() != 3 || !yield || yield.getNumOperands() != 1)
+    return failure();
+  Operation *add = yield.getOperand(0).getDefiningOp();
+  bool isFloat = isa<FloatType>(accTy);
+  if (!add || (isFloat ? !isa<arith::AddFOp>(add) : !isa<arith::AddIOp>(add)))
+    return failure();
+  auto acc = body.getArgument(2);
+  if (add->getOperand(0) != acc && add->getOperand(1) != acc)
+    return failure();
+  Value product = add->getOperand(add->getOperand(0) == acc ? 1 : 0);
+  Operation *mul = product.getDefiningOp();
+  if (!mul || (isFloat ? !isa<arith::MulFOp>(mul) : !isa<arith::MulIOp>(mul)))
+    return failure();
+  if (hasRoundingMode(add) || hasRoundingMode(mul))
+    return failure();
+  if (!isFloat && (cast<arith::AddIOp>(add).getOverflowFlags() !=
+                       arith::IntegerOverflowFlags::none ||
+                   cast<arith::MulIOp>(mul).getOverflowFlags() !=
+                       arith::IntegerOverflowFlags::none))
+    return failure();
+
+  std::array<MatmulExtension, 2> extensions{};
+  unsigned seen = 0;
+  unsigned expectedOps = 3;
+  for (Value operand : mul->getOperands()) {
+    if (operand.getType() != accTy)
+      return failure();
+    MatmulExtension extension = MatmulExtension::None;
+    if (Operation *convert = operand.getDefiningOp()) {
+      if (isFloat && isa<arith::ExtFOp>(convert))
+        extension = MatmulExtension::Float;
+      else if (!isFloat && isa<arith::ExtSIOp>(convert))
+        extension = MatmulExtension::Signed;
+      else if (!isFloat && isa<arith::ExtUIOp>(convert))
+        extension = MatmulExtension::Unsigned;
+      else
+        return failure();
+      operand = convert->getOperand(0);
+      ++expectedOps;
+    }
+    auto arg = dyn_cast<BlockArgument>(operand);
+    if (!arg || arg.getOwner() != &body || arg.getArgNumber() >= 2 ||
+        (seen & (1u << arg.getArgNumber())))
+      return failure();
+    seen |= 1u << arg.getArgNumber();
+    extensions[arg.getArgNumber()] = extension;
+  }
+  if (body.getOperations().size() != expectedOps)
+    return failure();
+  return extensions;
+}
+
+struct LinalgTiledMatmulToVIRPattern : public RewritePattern {
+  LinalgTiledMatmulToVIRPattern(MLIRContext *ctx, int bits, int regs,
+                                bool scalable)
+      : RewritePattern(MatchAnyOpTypeTag(), /*benefit=*/4, ctx), bits(bits),
+        regs(regs), scalable(scalable) {}
+
+  LogicalResult matchAndRewrite(Operation *op,
+                                PatternRewriter &rewriter) const override {
+    if (!isNamedMatmul(op) && !isa<linalg::GenericOp>(op))
+      return failure();
+    auto matmul = cast<linalg::LinalgOp>(op);
+    const unsigned rank = matmul.getNumLoops();
+    if (rank < 3 || rank > 4 || !matmul.hasPureBufferSemantics() ||
+        matmul.getNumDpsInputs() != 2 || matmul.getNumDpsInits() != 1)
+      return failure();
+    auto maps = matmul.getIndexingMapsArray();
+    auto iterators = matmul.getIteratorTypesArray();
+    std::array<Value, 3> operands{matmul.getDpsInputOperand(0)->get(),
+                                  matmul.getDpsInputOperand(1)->get(),
+                                  matmul.getDpsInitOperand(0)->get()};
+    std::array<SmallVector<unsigned>, 3> dims;
+    SmallVector<unsigned> uses(rank, 0);
+    for (unsigned operand : llvm::seq(3u)) {
+      auto memref = dyn_cast<MemRefType>(operands[operand].getType());
+      auto map = maps[operand];
+      if (!memref || !map.isProjectedPermutation() ||
+          map.getNumResults() != memref.getRank())
+        return failure();
+      for (AffineExpr expr : map.getResults()) {
+        unsigned dim = cast<AffineDimExpr>(expr).getPosition();
+        uses[dim] |= 1u << operand;
+        dims[operand].push_back(dim);
+      }
+    }
+    // Classify loop axes by the operands they index. The bit positions
+    // correspond to the left input, right input and accumulator.
+    constexpr unsigned left = 1u << 0;
+    constexpr unsigned right = 1u << 1;
+    constexpr unsigned output = 1u << 2;
+    std::optional<unsigned> mDim, nDim, bDim;
+    SmallVector<unsigned> reductions;
+    for (unsigned dim : llvm::seq(rank)) {
+      bool reduction = linalg::isReductionIterator(iterators[dim]);
+      if (uses[dim] == (left | output) && !reduction && !mDim)
+        mDim = dim;
+      else if (uses[dim] == (right | output) && !reduction && !nDim)
+        nDim = dim;
+      else if (uses[dim] == (left | right | output) && !reduction && !bDim)
+        bDim = dim;
+      else if (uses[dim] == (left | right) && reduction)
+        reductions.push_back(dim);
+      else
+        return failure();
+    }
+    if (!mDim || !nDim || reductions.empty() ||
+        (reductions.size() > 1 && !isa<linalg::BatchReduceMatmulOp>(op)))
+      return failure();
+
+    Type accTy = cast<MemRefType>(operands[2].getType()).getElementType();
+    if (!accTy.isF16() && !accTy.isF32() && !accTy.isF64() &&
+        !accTy.isSignlessInteger(8) && !accTy.isSignlessInteger(16) &&
+        !accTy.isSignlessInteger(32) && !accTy.isSignlessInteger(64))
+      return rewriter.notifyMatchFailure(op, "unsupported matmul accumulator");
+    auto extensions = matchMatmulBody(matmul, accTy);
+    if (failed(extensions))
+      return rewriter.notifyMatchFailure(op,
+                                         "not an ordered multiply-add body");
+    for (Value source : ArrayRef(operands).take_front(2)) {
+      Type elem = cast<MemRefType>(source.getType()).getElementType();
+      if (!elem.isF16() && !elem.isF32() && !elem.isF64() &&
+          !(elem.isBF16() && accTy.isF32()) && !elem.isSignlessInteger(8) &&
+          !elem.isSignlessInteger(16) && !elem.isSignlessInteger(32) &&
+          !elem.isSignlessInteger(64))
+        return rewriter.notifyMatchFailure(op, "unsupported matmul input");
+    }
+    auto bTy = cast<MemRefType>(operands[1].getType());
+    // Scalable bf16 memory lowering needs a unit stride along N.
+    if (scalable && bTy.getElementType().isBF16()) {
+      SmallVector<int64_t> strides;
+      int64_t offset;
+      if (failed(bTy.getStridesAndOffset(strides, offset)) ||
+          strides[llvm::find(dims[1], *nDim) - dims[1].begin()] != 1)
+        return rewriter.notifyMatchFailure(op, "strided scalable bf16 input");
+    }
+
+    Location loc = op->getLoc();
+    auto index = [&](OpBuilder &builder, int64_t value) -> Value {
+      return arith::ConstantIndexOp::create(builder, loc, value);
+    };
+    auto staticShape = matmul.getStaticLoopRanges();
+    SmallVector<Value> bounds(rank);
+    for (unsigned dim : llvm::seq(rank)) {
+      if (!ShapedType::isDynamic(staticShape[dim])) {
+        bounds[dim] = index(rewriter, staticShape[dim]);
+        continue;
+      }
+      for (unsigned operand : {2u, 0u, 1u}) {
+        auto found = llvm::find(dims[operand], dim);
+        if (found == dims[operand].end())
+          continue;
+        bounds[dim] = dimOrConstant(rewriter, loc, operands[operand],
+                                    found - dims[operand].begin());
+        break;
+      }
+    }
+    for (unsigned operand : {1u, 2u}) {
+      auto &order = dims[operand];
+      auto column = llvm::find(order, *nDim);
+      if (column == order.end() - 1)
+        continue;
+      SmallVector<int64_t> permutation;
+      for (unsigned axis : llvm::seq(unsigned(order.size())))
+        if (order[axis] != *nDim)
+          permutation.push_back(axis);
+      permutation.push_back(column - order.begin());
+      auto map = AffineMap::getPermutationMap(permutation, getContext());
+      operands[operand] = memref::TransposeOp::create(
+          rewriter, loc, operands[operand], AffineMapAttr::get(map));
+      order.erase(column);
+      order.push_back(*nDim);
+    }
+
+    // Budget registers for the accumulators, operands and temporaries.
+    int sew = accTy.getIntOrFloatBitWidth();
+    int lmul = scalable && regs >= 16 ? 2 : 1;
+    int width = std::max(1, (scalable ? 64 * lmul : bits) / sew);
+    int64_t knownN = staticShape[*nDim];
+    if (knownN > 0) {
+      int64_t cap = scalable ? knownN / (bits / 64) : knownN;
+      width = std::min<int64_t>(
+          width, llvm::bit_floor(uint64_t(std::max<int64_t>(1, cap))));
+    }
+    int groups = regs / (scalable ? std::max(1, width * sew / 64) : 1);
+    int nr = groups >= 12 ? 2 : 1;
+    if (knownN >= 0 && knownN < nr * width * (scalable ? bits / 64 : 1))
+      nr = 1;
+    int mr = std::clamp((groups - nr - 3) / nr, 1, 8);
+    mr = int(llvm::bit_floor(unsigned(mr)));
+    int64_t knownM = staticShape[*mDim];
+    if (knownM > 0)
+      mr = std::min<int64_t>(mr, knownM);
+
+    Value zero = index(rewriter, 0);
+    Value one = index(rewriter, 1);
+    Value widthVal = index(rewriter, width);
+    if (scalable)
+      widthVal =
+          arith::MulIOp::create(rewriter, loc, widthVal,
+                                vector::VectorScaleOp::create(rewriter, loc));
+    auto add = [&](OpBuilder &builder, Value origin, Value delta) -> Value {
+      return arith::AddIOp::create(builder, loc, origin, delta);
+    };
+    auto fullEnd = [&](OpBuilder &builder, Value extent, Value step) -> Value {
+      Value remain = arith::RemUIOp::create(builder, loc, extent, step);
+      return arith::SubIOp::create(builder, loc, extent, remain);
+    };
+    Value mStep = index(rewriter, mr);
+    Value mEnd = fullEnd(rewriter, bounds[*mDim], mStep);
+    Value nStep = nr == 1 ? widthVal
+                          : arith::MulIOp::create(rewriter, loc, widthVal,
+                                                  index(rewriter, nr))
+                                .getResult();
+    Value nEnd = fullEnd(rewriter, bounds[*nDim], nStep);
+    auto vectorOf = [](Type elem) {
+      return buddy::vir::DynamicVectorType::get({ShapedType::kDynamic}, elem);
+    };
+    auto accVecTy = vectorOf(accTy);
+    SmallVector<Value> ivs(rank);
+    auto indices = [&](unsigned operand) {
+      return llvm::map_to_vector(dims[operand],
+                                 [&](unsigned dim) { return ivs[dim]; });
+    };
+    auto scalarExtend = [&](OpBuilder &builder, Value scalar) -> Value {
+      switch ((*extensions)[0]) {
+      case MatmulExtension::None:
+        return scalar;
+      case MatmulExtension::Float:
+        return arith::ExtFOp::create(builder, loc, accTy, scalar,
+                                     arith::ExtFOp::Properties{});
+      case MatmulExtension::Signed:
+        return arith::ExtSIOp::create(builder, loc, accTy, scalar);
+      case MatmulExtension::Unsigned:
+        return arith::ExtUIOp::create(builder, loc, accTy, scalar);
+      }
+      llvm_unreachable("invalid matmul extension");
+    };
+
+    auto tile = [&](OpBuilder &builder, Value row, Value column, Value vl,
+                    int rows, int cols) {
+      OpBuilder::InsertionGuard guard(builder);
+      auto setVl = buddy::vir::SetVLOp::create(builder, loc, TypeRange{},
+                                               ValueRange{vl});
+      setVl->setAttr("vir.matmul_width", builder.getI64IntegerAttr(width));
+      if (scalable)
+        setVl->setAttr("vir.matmul_scalable", builder.getUnitAttr());
+      builder.setInsertionPointToStart(&setVl.getRegion().emplaceBlock());
+      SmallVector<Value> rowIndices{row}, columnIndices{column};
+      for (int offset = 1; offset < rows; ++offset)
+        rowIndices.push_back(add(builder, row, index(builder, offset)));
+      for (int offset = 1; offset < cols; ++offset)
+        columnIndices.push_back(
+            add(builder, column,
+                arith::MulIOp::create(builder, loc, widthVal,
+                                      index(builder, offset))));
+      SmallVector<Value> acc;
+      for (Value rowIndex : rowIndices) {
+        ivs[*mDim] = rowIndex;
+        for (Value columnIndex : columnIndices) {
+          ivs[*nDim] = columnIndex;
+          acc.push_back(buddy::vir::LoadOp::create(builder, loc, accVecTy,
+                                                   operands[2], indices(2)));
+        }
+      }
+      auto reduce = [&](auto &self, OpBuilder &at, unsigned depth,
+                        ValueRange carry) -> SmallVector<Value> {
+        if (depth < reductions.size()) {
+          unsigned dim = reductions[depth];
+          auto loop = scf::ForOp::create(
+              at, loc, zero, bounds[dim], one, carry,
+              [&](OpBuilder &body, Location, Value iv, ValueRange args) {
+                ivs[dim] = iv;
+                auto next = self(self, body, depth + 1, args);
+                scf::YieldOp::create(body, loc, next);
+              });
+          return llvm::map_to_vector(loop.getResults(),
+                                     [](Value value) { return value; });
+        }
+        SmallVector<Value> right, next;
+        for (Value columnIndex : columnIndices) {
+          ivs[*nDim] = columnIndex;
+          Value val = buddy::vir::LoadOp::create(
+              at, loc, vectorOf(bTy.getElementType()), operands[1], indices(1));
+          if ((*extensions)[1] == MatmulExtension::Float)
+            val = buddy::vir::ExtFOp::create(at, loc, accVecTy, val);
+          else if ((*extensions)[1] != MatmulExtension::None)
+            val =
+                (*extensions)[1] == MatmulExtension::Unsigned
+                    ? Value(buddy::vir::ExtUIOp::create(at, loc, accVecTy, val))
+                    : Value(
+                          buddy::vir::ExtSIOp::create(at, loc, accVecTy, val));
+          right.push_back(val);
+        }
+        for (Value rowIndex : rowIndices) {
+          ivs[*mDim] = rowIndex;
+          Value scalar =
+              memref::LoadOp::create(at, loc, operands[0], indices(0));
+          Value left = buddy::vir::BroadcastOp::create(
+              at, loc, accVecTy, scalarExtend(at, scalar));
+          for (Value rhs : right) {
+            Value old = carry[next.size()];
+            if (isa<FloatType>(accTy)) {
+              next.push_back(
+                  buddy::vir::FMAOp::create(at, loc, accVecTy, left, rhs, old));
+            } else {
+              Value product = arith::MulIOp::create(at, loc, left, rhs);
+              next.push_back(arith::AddIOp::create(at, loc, old, product));
+            }
+          }
+        }
+        return next;
+      };
+      auto finalAcc = reduce(reduce, builder, 0, acc);
+      unsigned position = 0;
+      for (Value rowIndex : rowIndices) {
+        ivs[*mDim] = rowIndex;
+        for (Value columnIndex : columnIndices) {
+          ivs[*nDim] = columnIndex;
+          buddy::vir::StoreOp::create(builder, loc, finalAcc[position++],
+                                      operands[2], indices(2));
+        }
+      }
+      vector::YieldOp::create(builder, loc);
+    };
+    auto columns = [&](OpBuilder &builder, Value row, int rows) {
+      scf::ForOp::create(builder, loc, zero, nEnd, nStep, ValueRange{},
+                         [&](OpBuilder &body, Location, Value col, ValueRange) {
+                           tile(body, row, col, widthVal, rows, nr);
+                           scf::YieldOp::create(body, loc);
+                         });
+      Value remaining =
+          arith::SubIOp::create(builder, loc, bounds[*nDim], nEnd);
+      tile(builder, row, nEnd, remaining, rows, 1);
+    };
+    auto rows = [&](OpBuilder &builder) {
+      scf::ForOp::create(builder, loc, zero, mEnd, mStep, ValueRange{},
+                         [&](OpBuilder &body, Location, Value row, ValueRange) {
+                           columns(body, row, mr);
+                           scf::YieldOp::create(body, loc);
+                         });
+      if (knownM >= 0) {
+        if (int tail = knownM % mr)
+          columns(builder, mEnd, tail);
+      } else if (mr > 1) {
+        scf::ForOp::create(
+            builder, loc, mEnd, bounds[*mDim], one, ValueRange{},
+            [&](OpBuilder &body, Location, Value row, ValueRange) {
+              columns(body, row, 1);
+              scf::YieldOp::create(body, loc);
+            });
+      }
+    };
+    if (bDim) {
+      scf::ForOp::create(
+          rewriter, loc, zero, bounds[*bDim], one, ValueRange{},
+          [&](OpBuilder &body, Location, Value batch, ValueRange) {
+            ivs[*bDim] = batch;
+            rows(body);
+            scf::YieldOp::create(body, loc);
+          });
+    } else {
+      rows(rewriter);
+    }
+    rewriter.eraseOp(op);
+    return success();
+  }
+
+  int bits, regs;
+  bool scalable;
 };
 
 struct LinalgMatmulToVIRPattern : public RewritePattern {
@@ -2787,7 +3484,26 @@ class LinalgToVIRPass
 public:
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LinalgToVIRPass)
   LinalgToVIRPass() = default;
-  LinalgToVIRPass(const LinalgToVIRPass &) {}
+  LinalgToVIRPass(const LinalgToVIRPass &other) : PassWrapper(other) {}
+
+  Option<int> targetVectorBits{
+      *this, "target-vector-bits",
+      llvm::cl::desc("Vector register width in bits for matmul blocking"),
+      llvm::cl::init(0)};
+  Option<int> targetVectorRegs{
+      *this, "target-vector-regs",
+      llvm::cl::desc("Vector register count for matmul blocking"),
+      llvm::cl::init(0)};
+  Option<bool> useScalable{
+      *this, "use-scalable",
+      llvm::cl::desc(
+          "Use runtime vscale to size matmul tiles for an RVV target"),
+      llvm::cl::init(false)};
+
+  Option<bool> expOnly{
+      *this, "exp-only",
+      llvm::cl::desc("Only vectorize parallel generic kernels containing exp"),
+      llvm::cl::init(false)};
 
   StringRef getArgument() const final { return "lower-linalg-to-vir"; }
   StringRef getDescription() const final {
@@ -2797,11 +3513,28 @@ public:
   void runOnOperation() override {
     MLIRContext *ctx = &getContext();
     RewritePatternSet patterns(ctx);
-    patterns.add<LinalgReduceToVIRPattern>(ctx);
-    patterns.add<LinalgContractionNamedToVIRPattern>(ctx);
-    patterns.add<LinalgConvToVIRPattern>(ctx);
-    patterns.add<LinalgMatmulToVIRPattern>(ctx);
-    patterns.add<LinalgGenericToVIRPattern>(ctx);
+    if (!expOnly) {
+      patterns.add<LinalgFillRank0Pattern>(ctx);
+      patterns.add<LinalgReduceToVIRPattern>(ctx);
+      patterns.add<LinalgContractionNamedToVIRPattern>(ctx);
+      patterns.add<LinalgConvToVIRPattern>(ctx);
+      bool hasRegisterBudget = targetVectorBits.getNumOccurrences() > 0 ||
+                               targetVectorRegs.getNumOccurrences() > 0;
+      if ((hasRegisterBudget &&
+           (targetVectorBits < (useScalable ? 64 : 8) ||
+            !llvm::isPowerOf2_32(targetVectorBits) || targetVectorRegs <= 0)) ||
+          (useScalable && !hasRegisterBudget)) {
+        getOperation().emitError(
+            "matmul blocking requires a power-of-two target-vector-bits "
+            "and a positive target-vector-regs");
+        return signalPassFailure();
+      }
+      if (hasRegisterBudget)
+        patterns.add<LinalgTiledMatmulToVIRPattern>(
+            ctx, targetVectorBits, targetVectorRegs, useScalable);
+      patterns.add<LinalgMatmulToVIRPattern>(ctx);
+    }
+    patterns.add<LinalgGenericToVIRPattern>(ctx, expOnly);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       signalPassFailure();
     }

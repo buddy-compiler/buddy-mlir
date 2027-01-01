@@ -19,6 +19,7 @@
 #include "JsonCodec.h"
 #include "ServerModelPluginHandle.h"
 #include "ServerModelRequest.h"
+#include "ServerModelV2.h"
 #include "SimpleHttpServer.h"
 
 #include "buddy/runtime/core/ModelManifest.h"
@@ -160,6 +161,53 @@ void unsupported(ResponseWriter &writer, const char *endpoint) {
   sendError(writer, 400,
             std::string(endpoint) + " is not supported by the selected backend",
             "unsupported_endpoint");
+}
+
+void requireV2UTF8(const std::string &value, const char *field) {
+  if (!buddy::runtime::v2::json::isUTF8(value))
+    throw std::invalid_argument(std::string("invalid UTF-8 in ") + field);
+}
+
+// Validate external strings before loading dependencies or creating JSON.
+// LLVM JSON asserts on invalid UTF-8 in both object keys and string values.
+void validateV2Manifest(const buddy::runtime::ModelManifest &manifest) {
+  requireV2UTF8(manifest.modelLibraryPath, "model_library");
+  requireV2UTF8(manifest.soPath, "model_so_path");
+  requireV2UTF8(manifest.vocabPath, "vocab_path");
+  for (const auto &path : manifest.dependentSoPaths)
+    requireV2UTF8(path, "dependency path");
+  for (const auto &path : manifest.weightPaths)
+    requireV2UTF8(path, "weight_paths");
+  for (const auto &pair : manifest.moduleAttrs) {
+    requireV2UTF8(pair.first, "attribute key");
+    requireV2UTF8(pair.second, "attribute value");
+  }
+  requireV2UTF8(manifest.modelName, "model_name");
+}
+
+// V2 is deployment validation only until a separate HTTP integration.
+void inspectV2(const buddy::runtime::ModelManifest &manifest,
+               const buddy::server::BuddyServerOptions &options,
+               const std::string &modelName) {
+  namespace v2 = buddy::runtime::v2;
+  v2::json::Object attributes;
+  for (const auto &pair : manifest.moduleAttrs)
+    attributes[pair.first] = pair.second;
+  v2::json::Array weights;
+  for (const auto &path : manifest.weightPaths)
+    weights.push_back(path);
+  auto config = v2::serialize(
+      v2::json::Object{{"rax_path", options.modelPath},
+                       {"model_name", modelName},
+                       {"model_so_path", manifest.soPath},
+                       {"weight_paths", std::move(weights)},
+                       {"vocab_path", manifest.vocabPath},
+                       {"chat_template_path", options.chatTemplatePath},
+                       {"attributes", std::move(attributes)}});
+  BuddyPayloadV2 payload{
+      sizeof(payload), {config.data(), config.size()}, nullptr, 0};
+  buddy::server::ServerModelV2 model(manifest.modelLibraryPath, payload);
+  std::cout << model.description() << "\n";
 }
 
 struct LoadArgsStorage {
@@ -366,6 +414,7 @@ BuddyServerEmitResultV1 emitTranscription(void *userData,
 }
 
 struct VocoderEmitContext {
+  uint32_t operation;
   buddy::server::VocoderResult result;
   bool gotResult = false;
 };
@@ -375,7 +424,7 @@ BuddyServerEmitResultV1 emitVocoder(void *data,
   auto &context = *static_cast<VocoderEmitContext *>(data);
   if (!event || event->structSize < sizeof(*event) ||
       event->kind != BUDDY_SERVER_EVENT_FINAL ||
-      event->operation != BUDDY_SERVER_OPERATION_VOCODER || context.gotResult ||
+      event->operation != context.operation || context.gotResult ||
       !event->vocoder.samples || !event->vocoder.sampleCount ||
       event->vocoder.sampleCount > 16777216 || !event->vocoder.sampleRate)
     return BUDDY_SERVER_EMIT_ERROR;
@@ -583,17 +632,20 @@ void handleTranscription(ServerModelPluginHandle &model,
   });
 }
 
-void handleVocoder(ServerModelPluginHandle &model,
-                   const std::atomic<int> &state, const HttpRequest &request,
-                   ResponseWriter &writer, std::atomic<uint64_t> &requestIds) {
+void handleAudioGeneration(uint32_t operation, ServerModelPluginHandle &model,
+                           const std::atomic<int> &state,
+                           const HttpRequest &request, ResponseWriter &writer,
+                           std::atomic<uint64_t> &requestIds) {
   if (!requireReady(state, writer))
     return;
   withJsonErrors(writer, [&] {
-    if (!supports(model, BUDDY_SERVER_OPERATION_VOCODER)) {
-      unsupported(writer, "/v1/audio/vocoder");
+    const bool speech = operation == BUDDY_SERVER_OPERATION_SPEECH;
+    if (!supports(model, operation)) {
+      unsupported(writer, speech ? "/v1/audio/speech" : "/v1/audio/vocoder");
       return;
     }
-    const auto decoded = buddy::server::parseVocoderRequest(request.body);
+    const auto decoded =
+        buddy::server::parseAudioGenerationRequest(request.body, speech);
     const auto status = model.status();
     if (!decoded.model.empty() && decoded.model != status.modelName) {
       sendError(writer, 400, "requested model does not match loaded model",
@@ -602,19 +654,22 @@ void handleVocoder(ServerModelPluginHandle &model,
     }
     BuddyServerRequestV1 input{};
     input.structSize = sizeof(input);
-    input.operation = BUDDY_SERVER_OPERATION_VOCODER;
+    input.operation = operation;
     input.requestId = requestIds.fetch_add(1);
-    input.vocoder = {{decoded.model.data(), decoded.model.size()},
-                     decoded.latents.data(),
-                     decoded.latents.size()};
+    BuddyServerStringViewV1 name{decoded.model.data(), decoded.model.size()};
+    if (speech)
+      input.speech = {
+          name, {decoded.input.data(), decoded.input.size()}, decoded.seed};
+    else
+      input.vocoder = {name, decoded.latents.data(), decoded.latents.size()};
     BuddyServerCallV1 call{};
     call.structSize = sizeof(call);
     call.requestId = input.requestId;
     call.request = &input;
-    VocoderEmitContext context;
+    VocoderEmitContext context{operation, {}};
     model.invoke(call, &emitVocoder, &context);
     if (!context.gotResult)
-      throw std::runtime_error("server model returned no vocoder result");
+      throw std::runtime_error("server model returned no audio result");
     writer.sendResponse(buddy::server::jsonResponse(
         200, buddy::server::toJson(context.result)));
   });
@@ -632,13 +687,26 @@ int buddy::server::BuddyServerApp::run() {
   std::unique_ptr<ServerModelPluginHandle> model;
 
   try {
+    if (options.abiVersion == 2) {
+      requireV2UTF8(options.modelPath, "--model");
+      requireV2UTF8(options.modelType, "--model-type");
+      requireV2UTF8(options.chatTemplatePath, "--chat-template");
+    }
     manifest = buddy::runtime::ModelManifest::loadFromRax(options.modelPath);
+    if (options.abiVersion == 2)
+      validateV2Manifest(manifest);
     if (manifest.modelLibraryPath.empty())
       throw std::runtime_error("model manifest is missing model_library");
     modelName =
         options.modelType.empty() ? manifest.modelName : options.modelType;
     raxDependencies = std::make_unique<buddy::runtime::RaxDependenciesHandle>(
         manifest.dependentSoPaths, "buddy-server");
+    if (options.abiVersion == 2) {
+      inspectV2(manifest, options, modelName);
+      return 0;
+    }
+    if (options.abiVersion != 1)
+      throw std::invalid_argument("unsupported model ABI version");
     model =
         std::make_unique<ServerModelPluginHandle>(manifest.modelLibraryPath);
     if (modelName.empty())
@@ -724,7 +792,13 @@ int buddy::server::BuddyServerApp::run() {
 
   server.post("/v1/audio/vocoder",
               [&](const HttpRequest &request, ResponseWriter &writer) {
-                handleVocoder(*model, loadState, request, writer, requestIds);
+                handleAudioGeneration(BUDDY_SERVER_OPERATION_VOCODER, *model,
+                                      loadState, request, writer, requestIds);
+              });
+  server.post("/v1/audio/speech",
+              [&](const HttpRequest &request, ResponseWriter &writer) {
+                handleAudioGeneration(BUDDY_SERVER_OPERATION_SPEECH, *model,
+                                      loadState, request, writer, requestIds);
               });
 
   std::thread loadThread([&] {

@@ -3448,6 +3448,94 @@ def maxpool2d_op(node: MaxPool2dOp, symbol_table):
     return op
 
 
+def _conv1d(
+    x, weight, out_shape, stride, padding, dilation, transposed, groups
+):
+    """Lower NCW convolutions, including the polyphase form of ConvTranspose1d."""
+    batch, channels, width = ir.RankedTensorType(x.type).shape
+    filters, _, kernel = ir.RankedTensorType(weight.type).shape
+    element = ir.RankedTensorType(x.type).element_type
+
+    def tensor_type(shape):
+        return ir.RankedTensorType.get(shape, element)
+
+    def reshape(value, shape):
+        return tosa.ReshapeOp(value, _create_shape_operand(shape)).result
+
+    def pad(value, left, right):
+        if not (left or right):
+            return value
+        # Concatenating zero slices keeps padding independent of the
+        # accumulator when loop fusion runs after bufferization.
+        a, b, _ = ir.RankedTensorType(value.type).shape
+        parts = [value]
+        if left:
+            parts.insert(0, _create_zero_tensor(tensor_type([a, b, left])))
+        if right:
+            parts.append(_create_zero_tensor(tensor_type([a, b, right])))
+        return tosa.ConcatOp(parts, 2).result
+
+    def conv(op, inputs, weights, shape, step):
+        return op(
+            inputs,
+            weights,
+            outs=[_create_zero_tensor(tensor_type(shape))],
+            strides=ir._denseI64ArrayAttr([step], None),
+            dilations=ir._denseI64ArrayAttr([dilation], None),
+        )
+
+    if transposed:
+        if groups != 1 or dilation != 1:
+            raise NotImplementedError("grouped or dilated ConvTranspose1d")
+        # Tap k contributes to phase k % stride. Compute all phases as
+        # output channels of one stride-one convolution, then interleave.
+        filters = out_shape[1]
+        taps = (kernel + stride - 1) // stride
+        weight = pad(weight, 0, taps * stride - kernel)
+        weight = reshape(weight, [channels, filters, taps, stride])
+        weight = tosa.ReverseOp(weight.type, weight, 2).result
+        weight = tosa.TransposeOp(
+            tensor_type([filters, stride, channels, taps]),
+            weight,
+            [1, 3, 0, 2],
+        ).result
+        weight = reshape(weight, [filters * stride, channels, taps])
+        length = width + taps - 1
+        phases = conv(
+            linalg.conv_1d_ncw_fcw,
+            pad(x, taps - 1, taps - 1),
+            weight,
+            [batch, filters * stride, length],
+            1,
+        )
+        phases = reshape(phases, [batch, filters, stride, length])
+        result = tosa.TransposeOp(
+            tensor_type([batch, filters, length, stride]), phases, [0, 1, 3, 2]
+        ).result
+        result = reshape(result, [batch, filters, length * stride])
+        # output_padding can extend beyond the last nonzero tap.
+        result = pad(
+            result, 0, max(0, padding + out_shape[2] - length * stride)
+        )
+        result = tosa.SliceOp(
+            tensor_type(out_shape),
+            result,
+            _create_shape_operand([0, 0, padding]),
+            _create_shape_operand(out_shape),
+        ).result
+    else:
+        x = pad(x, padding, padding)
+        if groups == 1:
+            op = linalg.conv_1d_ncw_fcw
+        elif groups == channels == filters:
+            op = linalg.depthwise_conv_1d_ncw_cw
+            weight = reshape(weight, [channels, kernel])
+        else:
+            raise NotImplementedError("grouped Conv1d with channel multiplier")
+        result = conv(op, x, weight, out_shape, stride)
+    return result
+
+
 # TODO: Rename convolution2d_op -> convolution_op
 def convolution2d_op(node: Conv2dOp, symbol_table):
     """
@@ -3705,36 +3793,16 @@ def convolution2d_op(node: Conv2dOp, symbol_table):
             op = tosa.TransposeOp(permute_result_type, op.result, perms_attr)
     # Convolution 1D
     elif len(weight_shape) == 3:
-        # Prepare input with padding.
-        if input_padding[0] != 0:
-            input_shape = list(ir.RankedTensorType(input_val.type).shape)
-            padded_type = ir.RankedTensorType.get(
-                [
-                    input_shape[0],
-                    input_shape[1],
-                    input_shape[2] + 2 * input_padding[0],
-                ],
-                result_element_type,
-            )
-
-            pad_constant = _create_shape_operand(
-                [0, 0, 0, 0, input_padding[0], input_padding[0]]
-            )
-            ty = ir.Type.parse("tensor<1xf32>")
-            pad_zp = tosa.ConstOp(
-                ir.DenseElementsAttr.get_splat(ty, ir.FloatAttr.get_f32(0.0))
-            ).result
-            input_val = tosa.PadOp(padded_type, input_val, pad_constant, pad_zp)
         output_type = ir.RankedTensorType.get(out_shape, result_element_type)
-        output_conv = _create_zero_tensor(output_type)
-        assert groups == 1, "only support one group"
-        # Con1D Operation Without Bias
-        conv_op = linalg.conv_1d_ncw_fcw(
+        conv_op = _conv1d(
             input_val,
             weight_val,
-            outs=[output_conv],
-            strides=stride_attr,
-            dilations=dilation_attr,
+            list(out_shape),
+            stride[0],
+            input_padding[0],
+            dilation[0],
+            is_kernel_transposed,
+            groups,
         )
         output = tensor.EmptyOp(list(out_shape), result_element_type)
         generic_map = ir.AffineMap.get_permutation(
@@ -3928,10 +3996,14 @@ def mean_op(node: MeanOp, symbol_table):
         return tosa.MulOp(result_type, input1, input2, shift)
 
     input_tensor = symbol_table.get((str(node.args[0]), 0))
-    keepdim = node.args[2]
-    dims = [x for x in node.args[1]]
-    if isinstance(dims, int):
-        dims = [dims]
+    # aten.mean.dim(x, dim, keepdim=False)
+    keepdim = (
+        node.args[2]
+        if len(node.args) > 2
+        else node.kwargs.get("keepdim", False)
+    )
+    dims = node.args[1]
+    dims = [dims] if isinstance(dims, int) else list(dims)
 
     for dim_item_idx, _ in enumerate(dims):
         if dims[dim_item_idx] < 0:
@@ -3964,8 +4036,8 @@ def mean_op(node: MeanOp, symbol_table):
     )
 
     if not keepdim:
-        result_shp = ir.RankedTensorType(ret.results[0].type).shape
-        result_shp = [siz for siz in result_shp if siz != 1]
+        # the reduced dimensions dropped (only those: others may be 1 too)
+        result_shp = list(node.tensor_meta["shape"])
         reshape_operand = _create_shape_operand(result_shp)
         ret = tosa.ReshapeOp(ret.results[0], reshape_operand)
 
@@ -4129,14 +4201,11 @@ def scaled_dot_product_flash_attention_for_cpu_op(
     key = symbol_table.get((str(node.args[1]), 0), node.args[1])
     value = symbol_table.get((str(node.args[2]), 0), node.args[2])
 
-    if len(node.args) == 4:
-        dropout_p = node.args[3]
-        assert dropout_p == 0.0
-    if len(node.args) == 5:
-        dropout_p = node.args[3]
-        is_causal = node.args[4]
-        assert dropout_p == 0.0
-        assert is_causal == True
+    dropout_p = node.args[3] if len(node.args) > 3 else 0.0
+    is_causal = bool(
+        node.args[4] if len(node.args) > 4 else node.kwargs.get("is_causal")
+    )
+    assert dropout_p == 0.0
 
     attn_mask = node.kwargs.get("attn_mask", None)
     scale = node.kwargs.get("scale", None)
@@ -4144,6 +4213,14 @@ def scaled_dot_product_flash_attention_for_cpu_op(
     query_shape = query.type.shape
     key_shape = key.type.shape
     value_shape = value.type.shape
+    # One key / value head per query head: grouped heads (SDPA's enable_gqa)
+    # are not lowered here (the importer has transformers repeat them).
+    if key_shape[1] != query_shape[1] or value_shape[1] != query_shape[1]:
+        raise NotImplementedError(
+            "scaled_dot_product_attention: needs as many key / value heads as "
+            f"query heads, got q {list(query_shape)}, k {list(key_shape)}, "
+            f"v {list(value_shape)}"
+        )
     output_shape = list(node.tensor_meta["shape"])
     L, S = query_shape[-2], key_shape[-2]
     scale_factor = (
@@ -4187,6 +4264,18 @@ def scaled_dot_product_flash_attention_for_cpu_op(
                 )
                 attn_mask = tosa.ReshapeOp(attn_mask, attn_mask_operand)
             attn_bias = tosa.AddOp(attn_bias.type, attn_bias, attn_mask).result
+    if is_causal:
+        # is_causal: row i attends to columns 0 .. i (upper-left aligned)
+        causal = numpy.where(
+            numpy.tril(numpy.ones((L, S), dtype=bool)), 0.0, -numpy.inf
+        ).astype(numpy.float32)
+        causal_type = ir.RankedTensorType.get([L, S], ir.F32Type.get())
+        causal_bias = tosa.ConstOp(
+            ir.DenseElementsAttr.get(causal, type=causal_type)
+        ).result
+        if mlir_dtype != ir.F32Type.get():
+            causal_bias = tosa.CastOp(attn_bias.type, causal_bias).result
+        attn_bias = tosa.AddOp(attn_bias.type, attn_bias, causal_bias).result
 
     # Matrix multiplication of query and key
     query_reshape_operand = _create_shape_operand(
@@ -4337,7 +4426,7 @@ def flash_attention_for_cpu_prefill_op(
     # Use f32 for all intermediate computation (numerical stability)
     dtype = f32
     need_cast = dtype_qkv != dtype
-    vector_width = 16
+    vector_width = node.kwargs.get("vector_width", 16)
     v16 = ir.VectorType.get([vector_width], dtype)
     v16_qkv = ir.VectorType.get([vector_width], dtype_qkv)
     vec_len = arith.ConstantOp(index, vector_width, loc=loc)
@@ -4365,6 +4454,10 @@ def flash_attention_for_cpu_prefill_op(
 
     c0 = arith.ConstantOp(index, 0, loc=loc)
     query_shape = query.type.shape
+    if vector_width <= 0 or query_shape[-1] % vector_width:
+        raise ValueError(
+            "Prefill attention vector width must divide the head dimension"
+        )
     key_shape = key.type.shape
     value_shape = value.type.shape
     output_shape = list(query_shape)
@@ -13949,12 +14042,19 @@ def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
     need_cast = mlir_dtype != compute_dtype
 
     # I/O vector type (matches tensor element type for TransferRead/Write)
-    v16_io = ir.VectorType.get([16], mlir_dtype)
+    vector_width = node.kwargs.get("vector_width", 16)
+    v16_io = ir.VectorType.get([vector_width], mlir_dtype)
     # Compute vector type (f32 for numerical stability)
-    v16_compute = ir.VectorType.get([16], compute_dtype)
+    v16_compute = ir.VectorType.get([vector_width], compute_dtype)
+    # The 16-key softmax score block is independent of the head-vector width.
+    score_type = ir.VectorType.get([16], compute_dtype)
 
     # ========= shape =========
     query_shape = query.type.shape
+    if vector_width not in (16, 32, 64, 128) or query_shape[-1] % vector_width:
+        raise ValueError(
+            "Decode attention vector width must divide the head dimension"
+        )
     key_shape = k_cache.type.shape
     value_shape = v_cache.type.shape
 
@@ -13968,6 +14068,7 @@ def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
     zero_compute = arith.ConstantOp(compute_dtype, 0.0, loc=loc).result
     one = arith.ConstantOp(compute_dtype, 1.0, loc=loc).result
     zero_vec = vector.BroadcastOp(v16_compute, zero_compute, loc=loc).result
+    zero_scores = vector.BroadcastOp(score_type, zero_compute, loc=loc).result
 
     # Padding value for TransferReadOp must match tensor element type
     if need_cast:
@@ -13983,7 +14084,7 @@ def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
     q_dim2 = arith.ConstantOp(index, query_shape[2], loc=loc).result
     q_dim3 = arith.ConstantOp(index, query_shape[3], loc=loc).result
     k_dim2 = arith.ConstantOp(index, key_shape[2], loc=loc).result
-    vec_len = arith.ConstantOp(index, 16, loc=loc).result
+    vec_len = arith.ConstantOp(index, vector_width, loc=loc).result
     group_size = query_shape[1] // key_shape[1]
 
     # ========= mask preprocess =========
@@ -14080,7 +14181,9 @@ def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
     # (6.5%), and 1.9% of FMA peak -- it is latency-bound on that (m, l, acc)
     # chain. Splitting k both fills the idle cores *and* shortens each chain
     # from 64 blocks to 64/num_splits, so the two effects compound.
-    num_splits = 4
+    num_splits = node.kwargs.get("kv_splits", 4)
+    if num_splits not in (1, 2, 4, 8):
+        raise ValueError("Decode KV splits must be 1, 2, 4 or 8")
     if key_shape[2] % (num_splits * 16) != 0:
         num_splits = 1
     split_len_num = key_shape[2] // num_splits
@@ -14246,9 +14349,9 @@ def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
                 #   p[j]     = exp(score[j] - new_m)           # 1 vector exp
                 #   l        = l*alpha   + sum_j p[j]
                 #   acc      = acc*alpha + sum_j p[j]*V[base+j]
-                num_acc_chunks = query_shape[3] // 16
+                num_acc_chunks = query_shape[3] // vector_width
                 d_consts = [
-                    arith.ConstantOp(index, i * 16, loc=loc).result
+                    arith.ConstantOp(index, i * vector_width, loc=loc).result
                     for i in range(num_acc_chunks)
                 ]
 
@@ -14283,7 +14386,7 @@ def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
                     # score[j] = scale*dot(Q[b,h,q,:], K[b,h_kv,base+j,:])
                     #            + mask[base+j]
                     score_loop = scf.ForOp(
-                        c0, block_size, c1, iter_args=[zero_vec], loc=loc
+                        c0, block_size, c1, iter_args=[zero_scores], loc=loc
                     )
                     with ir.InsertionPoint(score_loop.body):
                         j = score_loop.induction_variable
@@ -14367,7 +14470,7 @@ def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
                         arith.SubFOp(m_prev, new_m, loc=loc).result, loc=loc
                     ).result
                     new_m_vec = vector.BroadcastOp(
-                        v16_compute, new_m, loc=loc
+                        score_type, new_m, loc=loc
                     ).result
                     p_vec = math.ExpOp(
                         arith.SubFOp(scores_vec, new_m_vec, loc=loc).result,
@@ -14486,9 +14589,9 @@ def gqa_attention_fused_op(node: GQAAttentionFusedOp, symbol_table):
             with ir.InsertionPoint(combine_q_loop.body):
                 qc = combine_q_loop.induction_variable
 
-                num_acc_chunks_c = query_shape[3] // 16
+                num_acc_chunks_c = query_shape[3] // vector_width
                 d_consts_c = [
-                    arith.ConstantOp(index, i * 16, loc=loc).result
+                    arith.ConstantOp(index, i * vector_width, loc=loc).result
                     for i in range(num_acc_chunks_c)
                 ]
                 num_splits_v = arith.ConstantOp(

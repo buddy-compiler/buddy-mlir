@@ -54,7 +54,7 @@ $ ninja check-buddy
 Set the `PYTHONPATH` environment variable. Make sure that the `PYTHONPATH` variable includes the directory of LLVM/MLIR python bindings and the directory of Buddy MLIR python packages.
 
 ```bash
-$ export PYTHONPATH=/path-to-buddy-mlir/llvm/build/tools/mlir/python_packages/mlir_core:/path-to-buddy-mlir/build/python_packages:${PYTHONPATH}
+$ export PYTHONPATH=/path-to-buddy-mlir/build/python_packages:${PYTHONPATH}
 
 // For example:
 // Navigate to your buddy-mlir/build directory
@@ -89,14 +89,13 @@ $ ./examples/BuddyTensorParallel/mpich-install/bin/mpiexec.hydra \
     -outfile-pattern "output-%r.txt" \
     ./bin/buddy-deepseek-r1-distributed
 ```
-This launches three MPI ranks on the same machine and simulates inter-process communication locally
+This launches two MPI ranks on the same machine and simulates inter-process communication locally.
 This generates:
 
 - `output-0.txt`
 - `output-1.txt`
-- `output-2.txt`
 
-These files correspond to the outputs from rank 0, rank 1, and rank 2 respectively.
+These files correspond to the outputs from rank 0 and rank 1 respectively.
 
 The final inference result is written to `output-0.txt`.
 
@@ -105,7 +104,7 @@ The final inference result is written to `output-0.txt`.
 
 ### 0. Prepare the RVV build environment
 
-First, prepare the RVV cross-compilation environment by following the [RVV environment setup document](https://github.com/asdf1113/buddy-mlir/blob/split-ds/docs/RVVEnvironment.md).
+First, prepare the RVV cross-compilation environment by following the [RVV environment setup document](../../docs/RVVEnvironment.md).
 
 This example depends on the RISC-V OpenMP shared library. Download and extract it with:
 
@@ -216,9 +215,9 @@ For example:
 $ cd ~/buddy-deepseek-r1-dist
 
 $ cat > hosts <<'EOF'
-    target-ip-of-rvv-host0
-    target-ip-of-rvv-host1
-    EOF
+target-ip-of-rvv-host0
+target-ip-of-rvv-host1
+EOF
 ```
 
 ### 5. Launch distributed inference

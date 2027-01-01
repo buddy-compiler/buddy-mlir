@@ -1,6 +1,6 @@
 # BUDDY MLIR
 
-An MLIR-based compiler framework designed for a co-design ecosystem from DSL (domain-specific languages) to DSA (domain-specific architectures). ([Project page](https://buddy-compiler.github.io/))
+An MLIR-based compiler framework designed for a co-design ecosystem from DSL (domain-specific languages) to DSA (domain-specific architectures). ([Project page](https://buddy.ruyiai.org/))
 
 ## Getting Started
 
@@ -164,9 +164,14 @@ python3 tools/buddy-codegen/build_model.py \
   --build-dir build
 ```
 
+For DeepSeek R1, we recommend `--temperature 0.6 --top-p 0.95`.
+Use a temperature in `[0.5, 0.7]`, preferably `0.6`; greedy decoding
+(`--temperature 0`) may increase repetition.
+
 ```bash
 ./build/bin/buddy-cli \
   --model ./build/models/deepseek_r1/deepseek_r1.rax \
+  --temperature 0.6 --top-p 0.95 \
   --prompt "Tell me a joke in 200 words."
 
 # Equivalent to: numactl --cpunodebind=0,1,2,3 --interleave=0,1,2,3 taskset -c 0-47
@@ -174,6 +179,7 @@ python3 tools/buddy-codegen/build_model.py \
   --numa 0,1,2,3 \
   --cpus 0-47 \
   --model ./build/models/deepseek_r1/deepseek_r1.rax \
+  --temperature 0.6 --top-p 0.95 \
   --prompt "Tell me a joke in 200 words."
 ```
 
@@ -184,6 +190,21 @@ Whisper uses the same `.rax` / `buddy-cli` deployment path, with an audio input:
   --model ./build/models/whisper/whisper.rax \
   --audio ./build/models/whisper/audio.wav
 ```
+
+#### LTX-Video (text and image to video, RISC-V)
+
+`models/ltx_video` compiles the LTX-Video 2B transformer, its VAE and its T5
+text encoder to RISC-V Vector code, or for the matrix engine of the SpacemiT
+K3. The run writes an MP4 file; `--image` gives the first frame and is
+optional:
+
+```bash
+./bin/buddy-cli --model ./models/ltx_video/ltx_video.rax --seed 2027 \
+  --prompt "A red fox walks through a snowy forest at sunrise." \
+  --image first.jpg --output ./output/video.mp4
+```
+
+See [`models/ltx_video/README.md`](./models/ltx_video/README.md).
 
 #### Qwen3-VL (vision-language OCR)
 
@@ -224,14 +245,14 @@ Build riscv64 artifacts:
 ./scripts/release.sh cp312 0.0.0 riscv64
 ```
 
-This script calls `docker run` internally to enter the offical manylinux container,
+This script calls `docker run` internally to enter the official manylinux container,
 builds LLVM and buddy_mlir, and writes artifacts to:
 
-- `./build-docker/x86_64/<py_tag>/target`
-- `./build-docker/riscv64/<py_tag>/target`
+- `./build-docker/x86_64/buddy/<py_tag>-abi3/<buddy_hash>/target`
+- `./build-docker/riscv64/buddy/<py_tag>-abi3/<buddy_hash>/target`
 
-See [Manylinux release notes](./docs/ManylinuxReleaseNotes.md) for current
-known build notes.
+See the [release workflow](.github/workflows/release.yml) for the current build
+and release steps.
 
 Install and test the wheel:
 
@@ -254,7 +275,7 @@ frontend. Buddy consumes verified standard buffer Contracts and owns BOSCAME
 planning, emission and firmware construction. All Triton Python examples and the
 ViT model live in `triton-riscv/examples/BOSCAMEFPGA`. Buddy's three standalone
 examples live in `examples/BOSCAMEFPGA` and start at `kernel.frontend.mlir`.
-See [Triton Contract handoff](docs/TritonContract.md).
+See [Kernel Contract v1](docs/KernelContract.md).
 
 BOSCAME reading map:
 
@@ -267,7 +288,7 @@ BOSCAME reading map:
 
 We welcome contributions to our open-source project!
 
-Before contributing, please read the [Contributor Guide](https://buddycompiler.com/Pages/ContributorGuide.html) and [Code Style](https://buddycompiler.com/Pages/Documentation/CodeStyle.html).
+Before contributing, please read the [Contributor Guide](https://buddy.ruyiai.org/Pages/ContributorGuide.html) and [Code Style](https://buddy.ruyiai.org/Pages/Documentation/CodeStyle.html).
 
 To maintain code quality, this project provides pre-commit checks:
 

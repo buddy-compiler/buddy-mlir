@@ -1,0 +1,20 @@
+name: checkout-llvm
+description: Checkout the LLVM commit pinned by the repository submodule.
+
+runs:
+  using: composite
+  steps:
+    - name: Read LLVM commit
+      id: llvm
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "commit=$(git ls-tree HEAD llvm | awk '{print $3}')" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/checkout@v6
+      with:
+        repository: RuyiAI-Stack/llvm-project
+        ref: ${{ steps.llvm.outputs.commit }}
+        path: llvm
+        submodules: 'false'
+        fetch-depth: 1

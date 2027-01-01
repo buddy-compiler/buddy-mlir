@@ -87,6 +87,7 @@ add_custom_command(
     ${CMAKE_BINARY_DIR}/bin/buddy-opt ${CMAKE_CURRENT_SOURCE_DIR}/DAP-extend.mlir
       -extend-dap
       -one-shot-bufferize
+      -buffer-deallocation-pipeline
       -convert-linalg-to-loops
       -convert-scf-to-cf
       -expand-strided-metadata
@@ -106,7 +107,7 @@ add_custom_command(
     ${LLVM_TOOLS_BINARY_DIR}/llc
       -mtriple=${BUDDY_TARGET_TRIPLE}
       -mattr=${BUDDY_OPT_ATTR}
-      -filetype=obj -relocation-model=pic
+      -O3 -filetype=obj -relocation-model=pic
       -o ${CMAKE_CURRENT_BINARY_DIR}/DAP-extend.o
   DEPENDS mlir-translate llc buddy-opt
 )

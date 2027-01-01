@@ -23,11 +23,17 @@ set(BUDDY_TEST_DEPENDS
   buddy-audio-container-test
   buddy-text-container-test
   buddy-rax-dependencies-test
+  buddy-ltx-package-test
+  buddy-cli-test-runner-text
+  buddy-cli-test-runner-file
   buddy-sampler-test
   buddy-perplexity-test
   buddy-text-generation-test
   buddy-legacy-generation-test
+  buddy-deepseek-resident-model-test
   buddy-serving-generation-test
+  buddy-cli
+  rax-pack
   mlir-runner
   )
 
@@ -42,9 +48,6 @@ if(BUDDY_MLIR_ENABLE_DIP_LIB)
   endif()
 endif()
 
-if(MLIR_ENABLE_BINDINGS_PYTHON)
-  list(APPEND BUDDY_TEST_DEPENDS python-package-buddy)
-endif()
 if(BUDDY_MLIR_ENABLE_PYTHON_PACKAGES)
   list(APPEND BUDDY_TEST_DEPENDS python-package-buddy-mlir python-package-buddy)
 endif()

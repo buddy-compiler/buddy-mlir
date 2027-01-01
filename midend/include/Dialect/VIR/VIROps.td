@@ -48,9 +48,20 @@ def VIR_SetVLOp : VIR_Op<"set_vl"> {
     for hardware-agnostic vector computations.
 
     Without results, the region is lowered to a strip-mined loop: it runs
-    once per vector of the target width (then once per remaining element),
-    so no value flows from one part of the vectors to the next and the
-    region computes what it stores.
+    once per chunk of lanes, each chunk a vector of the target width, then
+    vectors of half, a quarter, ... of it for the lanes left, then single
+    lanes; the lowering chooses the chunks, so no value flows from one
+    chunk to the next and the region computes what it stores. Its memory
+    effects must not depend on the chunks: besides VIR ops (`vir.store`
+    writes the lanes of its chunk) and reads, the only write is that of an
+    accumulator, a `memref.store` of a `vir.reduce` whose accumulator is a
+    `memref.load` of the same memref value and indices in the region, so
+    that each chunk combines its lanes with what the chunks before stored
+    (an ordered reduction sees the lanes in order whatever the chunks). The
+    verifier rejects any other write, allocation or free (e.g. a count of
+    the runs of the region, also through a view, an accumulator loaded
+    before the region, `memref.copy`, `memref.alloca`), and ops of unknown
+    memory effects.
 
     With results (`vector.yield %a, ... : f32, ...`), the region computes on
     whole vectors of length `vl`, which must be a constant: a `vir.reduce`
@@ -74,6 +85,12 @@ def VIR_SetVLOp : VIR_Op<"set_vl"> {
     does; the memref must hold the rows one after the other (its last dim
     has vl elements, the dims between match the layout), so that an access
     is one access of rows * vl lanes.
+
+    Register-blocked matmul regions without results can carry the
+    `vir.matmul_width` integer attribute to choose the lane count for
+    strip mining. The `vir.matmul_scalable` unit attribute indicates that
+    the lane count is in units of vscale. These attributes must agree with
+    the layout chosen by the vector lowering.
 
     The region has one block, without arguments.
   }];
@@ -135,7 +152,7 @@ def VIR_StoreOp : VIR_Op<"store"> {
 // Basic Operations
 //===----------------------------------------------------------------------===//
 
-def VIR_ConstantOp : VIR_Op<"constant"> {
+def VIR_ConstantOp : VIR_Op<"constant", [Pure]> {
   let summary = "Constant operation for dynamic vector IR.";
   let description = [{
     The `constant` operation creates a constant value or vector.
@@ -147,7 +164,7 @@ def VIR_ConstantOp : VIR_Op<"constant"> {
   let assemblyFormat = "attr-dict `:` qualified(type($result))";
 }
 
-def VIR_BroadcastOp : VIR_Op<"broadcast"> {
+def VIR_BroadcastOp : VIR_Op<"broadcast", [Pure]> {
   let summary = "Broadcast operation for dynamic vector IR.";
   let description = [{
     The `broadcast` operation broadcasts a scalar value to a vector.
@@ -160,7 +177,7 @@ def VIR_BroadcastOp : VIR_Op<"broadcast"> {
 }
 
 def VIR_FromVectorOp : VIR_Op<"from_vector",
-    [AllElementTypesMatch<["source", "result"]>]> {
+    [Pure, AllElementTypesMatch<["source", "result"]>]> {
   let summary = "A fixed-size vector as a dynamic vector.";
   let description = [{
     The `from_vector` operation gives the lanes of a 1-D vector, computed
@@ -206,7 +223,8 @@ def VIR_ShuffleOp : VIR_Op<"shuffle",
 // Arithmetic Operations
 //===----------------------------------------------------------------------===//
 
-def VIR_FMAOp : VIR_Op<"fma", [AllTypesMatch<["lhs", "rhs", "acc", "result"]>]> {
+def VIR_FMAOp : VIR_Op<"fma",
+    [Pure, AllTypesMatch<["lhs", "rhs", "acc", "result"]>]> {
   let summary = "Fused Multiply-Add operation for dynamic vector IR.";
   let description = [{
     The `fma` operation performs fused multiply-add: result = lhs * rhs + acc.
@@ -222,15 +240,17 @@ def VIR_FMAOp : VIR_Op<"fma", [AllTypesMatch<["lhs", "rhs", "acc", "result"]>]> 
   let assemblyFormat = "$lhs `,` $rhs `,` $acc attr-dict `:` qualified(type($lhs))";
 }
 
-def VIR_ReduceOp : VIR_Op<"reduce"> {
+def VIR_ReduceOp : VIR_Op<"reduce", [Pure]> {
   let summary = "Horizontal reduction for dynamic vector IR.";
   let description = [{
-    The `reduce` operation reduces a dynamic vector into a scalar using a
-    predefined combiner kind.
+    The `reduce` operation reduces a dynamic vector into a scalar, its lanes
+    in order combined into `acc` with the combiner `kind`, a kind of
+    `vector.reduction` (`vector::CombiningKind`):
 
-    v1 semantics:
-    - `kind = \"add\"`    : floating-point sum reduction
-    - `kind = \"maxnum\"` : floating-point maxnum reduction
+    - `add`, `mul`: integers and floats;
+    - `minsi`, `minui`, `maxsi`, `maxui`, `and`, `or`, `xor`: integers;
+    - `minnumf`, `maxnumf`, `minimumf`, `maximumf`, `minimumnumf`,
+      `maximumnumf`: floats (`maxnum` is `maxnumf`).
 
     With `reassoc`, the lanes may be combined in any order (the
     `vector.reduction` it lowers to has `fastmath<reassoc>`: an unordered
@@ -238,18 +258,19 @@ def VIR_ReduceOp : VIR_Op<"reduce"> {
   }];
   let arguments = (ins
     VIR_DynamicVectorType:$input,
-    AnyFloat:$acc,
+    AnyTypeOf<[AnySignlessInteger, AnyFloat]>:$acc,
     StrAttr:$kind,
     UnitAttr:$reassoc
   );
-  let results = (outs AnyFloat:$result);
+  let results = (outs AnyTypeOf<[AnySignlessInteger, AnyFloat]>:$result);
+  let hasVerifier = 1;
 
   let assemblyFormat = "$input `,` $acc attr-dict `:` qualified(type($input))"
                        " `,` type($acc) `->` type($result)";
 }
 
 def VIR_SelectOp : VIR_Op<"select",
-    [AllTypesMatch<["trueValue", "falseValue", "result"]>]> {
+    [Pure, AllTypesMatch<["trueValue", "falseValue", "result"]>]> {
   let summary = "Select operation for dynamic vector IR.";
   let description = [{
     The `select` operation selects elements from `trueValue` or `falseValue`
@@ -266,7 +287,7 @@ def VIR_SelectOp : VIR_Op<"select",
                        "`:` qualified(type($condition)) `,` qualified(type($trueValue))";
 }
 
-def VIR_ExtFOp : VIR_Op<"extf"> {
+def VIR_ExtFOp : VIR_Op<"extf", [Pure]> {
   let summary = "Floating-point extend for dynamic vector IR.";
   let description = [{
     The `extf` operation extends floating-point element type width
@@ -278,7 +299,31 @@ def VIR_ExtFOp : VIR_Op<"extf"> {
   let assemblyFormat = "$in attr-dict `:` qualified(type($in)) `->` qualified(type($result))";
 }
 
-def VIR_TruncFOp : VIR_Op<"truncf"> {
+def VIR_ExtSIOp : VIR_Op<"extsi", [Pure]> {
+  let summary = "Signed integer extend for dynamic vector IR.";
+  let description = [{
+    The `extsi` operation sign-extends the integer elements of a dynamic
+    vector to a wider integer type, elementwise.
+  }];
+  let arguments = (ins VIR_DynamicVectorType:$in);
+  let results = (outs VIR_DynamicVectorType:$result);
+
+  let assemblyFormat = "$in attr-dict `:` qualified(type($in)) `->` qualified(type($result))";
+}
+
+def VIR_ExtUIOp : VIR_Op<"extui", [Pure]> {
+  let summary = "Unsigned integer extend for dynamic vector IR.";
+  let description = [{
+    The `extui` operation zero-extends the integer elements of a dynamic
+    vector to a wider integer type, elementwise.
+  }];
+  let arguments = (ins VIR_DynamicVectorType:$in);
+  let results = (outs VIR_DynamicVectorType:$result);
+
+  let assemblyFormat = "$in attr-dict `:` qualified(type($in)) `->` qualified(type($result))";
+}
+
+def VIR_TruncFOp : VIR_Op<"truncf", [Pure]> {
   let summary = "Floating-point truncate for dynamic vector IR.";
   let description = [{
     The `truncf` operation truncates floating-point element type width

@@ -1,4 +1,5 @@
-//===- MMSRunner.h - MMS (VITS) vocoder runner ---------------------------===//
+//===- MMSRunner.h - MMS (VITS) text-to-speech runner
+//---------------------------===//
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,24 +20,27 @@
 
 #include "buddy/runtime/core/InferenceRunner.h"
 
+#include <functional>
 #include <memory>
 #include <vector>
 
 namespace buddy {
 namespace runtime {
 
-/// MMS vocoder-stage runner.
-///
-/// The compiled kernel is the HiFi-GAN vocoder of facebook/mms-tts-eng
-/// (spectrogram latent -> waveform).  See MMSRunner.cpp for the ABI.
+/// English MMS-TTS inference and direct HiFi-GAN decoding.
 class MMSRunner : public InferenceRunner {
 public:
   MMSRunner();
   ~MMSRunner() override;
 
   /// Load once and reuse the same weights and compiled kernel for serving.
-  void load(const RunConfig &cfg);
+  void load(const RunConfig &cfg, bool requireSpeech = false);
   std::vector<float> synthesize(const float *latents, size_t count);
+  /// Optional synchronous observer of intermediate tensors, borrowed for
+  /// the duration of the callback only. A zero seed uses fresh randomness.
+  using Observer = std::function<void(const char *, const void *, size_t)>;
+  std::vector<float> synthesize(const std::string &text, uint64_t seed = 0,
+                                const Observer &observe = {});
   size_t latentCount() const;
   unsigned sampleRate() const;
   void run(const RunConfig &cfg) override;

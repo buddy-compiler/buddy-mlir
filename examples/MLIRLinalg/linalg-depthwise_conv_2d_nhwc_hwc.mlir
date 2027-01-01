@@ -12,7 +12,7 @@ module {
 
   func.func @depthwise_conv_2d_nhwc_hwc(%arg0: memref<?x?x?x?xf32>, %arg1: memref<?x?x?xf32>, %arg2: memref<?x?x?x?xf32>) {
     linalg.depthwise_conv_2d_nhwc_hwc
-      {dilations = dense<[1,1]> : tensor<2xi64>, strides = dense<[1,1]> : tensor<2xi64>}
+      {dilations = dense<[1, 1]> : tensor<2xi64>, strides = dense<[1, 1]> : tensor<2xi64>}
       ins(%arg0, %arg1 : memref<?x?x?x?xf32>, memref<?x?x?xf32>)
       outs(%arg2 : memref<?x?x?x?xf32>)
     return
@@ -38,21 +38,21 @@ module {
     %output_w = arith.constant 3 : index
     %output_c = arith.constant 2 : index
 
-    %image = memref.alloc(%image_n,%image_h,%image_w,%image_c) : memref<?x?x?x?xf32>
-    %filter = memref.alloc(%filter_h,%filter_w,%filter_c) : memref<?x?x?xf32>
-    %output = memref.alloc(%output_n,%output_h,%output_w,%output_c) : memref<?x?x?x?xf32>
+    %image = memref.alloc(%image_n, %image_h, %image_w, %image_c) : memref<?x?x?x?xf32>
+    %filter = memref.alloc(%filter_h, %filter_w, %filter_c) : memref<?x?x?xf32>
+    %output = memref.alloc(%output_n, %output_h, %output_w, %output_c) : memref<?x?x?x?xf32>
 
     // Allocate and fill image, filter, and output.
     linalg.fill
       ins(%cf1 : f32)
-      outs(%image:memref<?x?x?x?xf32>)
+      outs(%image : memref<?x?x?x?xf32>)
 
     linalg.fill
       ins(%cf1 : f32)
-      outs(%filter:memref<?x?x?xf32>)
+      outs(%filter : memref<?x?x?xf32>)
     linalg.fill
       ins(%cf1 : f32)
-      outs(%output:memref<?x?x?x?xf32>)
+      outs(%output : memref<?x?x?x?xf32>)
 
     // Call depthwise convolution.
     call @depthwise_conv_2d_nhwc_hwc(%image, %filter, %output) : (memref<?x?x?x?xf32>, memref<?x?x?xf32>, memref<?x?x?x?xf32>) -> ()

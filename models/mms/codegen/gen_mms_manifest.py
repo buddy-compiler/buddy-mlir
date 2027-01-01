@@ -19,11 +19,6 @@
 #   python gen_mms_manifest.py --spec specs/f32.json -o mms.mlir \
 #       --runner-library mms_runner.so
 #
-# Mirrors the AOT forward ABI produced by codegen/import-mms.py (vocoder stage):
-#   forward(weights: memref<params_size x f32>,
-#           latents:  memref<1 x flow_size x max_seq_len x f32>)
-#     -> waveform:   memref<1 x audio_buffer_size x f32>
-#
 # ===----------------------------------------------------------------------===//
 
 import argparse
@@ -37,6 +32,31 @@ def normalize_uri(raw: str) -> str:
     if ":" in s:
         return s
     return f"file:{s}"
+
+
+def stage_sizes(spec: dict) -> dict[str, int]:
+    sizes = {
+        name: spec[name]
+        for name in (
+            "max_tokens",
+            "flow_window",
+            "speech_window",
+            "encoder_params",
+            "duration_params",
+            "flow_params",
+        )
+    }
+    if any(type(n) is not int or n <= 0 for n in sizes.values()):
+        raise ValueError("invalid MMS stage dimensions")
+    # One character uses a token between two blanks. Each window must
+    # retain context at both ends and at least one new frame.
+    if not (
+        3 <= sizes["max_tokens"] <= 4096
+        and 64 < sizes["flow_window"] <= 4096
+        and 26 < sizes["speech_window"] <= 4096
+    ):
+        raise ValueError("invalid MMS token limit or window context")
+    return sizes
 
 
 def gen_manifest(
@@ -69,6 +89,19 @@ def gen_manifest(
     so_name = spec.get("so_name", f"{model_family}_model.so")
     weight_file = spec.get("weight_file", "arg0.data")
 
+    sizes = stage_sizes(spec)
+    tokens, flow, speech = (
+        sizes["max_tokens"],
+        sizes["flow_window"],
+        sizes["speech_window"],
+    )
+    # Three inverse spline couplings, then a two-channel affine transform.
+    text_params = (
+        sizes["encoder_params"]
+        + 3 * sizes["duration_params"]
+        + 4
+        + sizes["flow_params"]
+    )
     lines = []
     p = lines.append
     p(f"rhal.module @{model_family} attributes {{")
@@ -79,6 +112,9 @@ def gen_manifest(
     p(f'    params_size = "{params_size}",')
     p(f'    audio_rate = "{audio_rate}",')
     p(f'    sample_rate = "{sample_rate}",')
+    p('    vocab_uri = "file:vocab.json",')
+    for key, value in sizes.items():
+        p(f'    {key} = "{value}",')
     if model_library:
         p(f'    model_library = "{normalize_uri(model_library)}",')
     p(f'    audio_buffer_size = "{audio_buffer_size}",')
@@ -87,6 +123,10 @@ def gen_manifest(
     p('  rhal.constant @params {id = 1 : i32, storage = "external",')
     p(f"                         type = tensor<{params_size}xf32>,")
     p(f'                         uri = "file:{weight_file}"}}')
+    p("")
+    p('  rhal.constant @text_params {id = 2 : i32, storage = "external",')
+    p(f"                              type = tensor<{text_params}xf32>,")
+    p('                              uri = "file:text.data"}')
     p("")
     p('  rhal.codeobj @model_kernels {id = 1 : i32, kind = "host_shared_lib",')
     p('                                backend = "cpu",')
@@ -101,27 +141,56 @@ def gen_manifest(
             f'                                uri = "{normalize_uri(dependency)}"}}'
         )
     p("")
-    p(
-        f'  rhal.buffer @latents {{space = "host", '
-        f"type = tensor<1x{flow_size}x{max_seq_len}xf32>}}"
+
+    def stage(name, x, xshape, y, yshape):
+        p(f'  rhal.buffer @{x} {{space = "host", type = tensor<1x{xshape}>}}')
+        p(f'  rhal.buffer @{y} {{space = "host", type = tensor<1x{yshape}>}}')
+        p(f"  rhal.func @{name} {{")
+        p(f'    inputs = ["{x}"], outputs = ["{y}"],')
+        p(f'    dispatch = "model_kernels", args = ["{x}", "{y}"]}}')
+
+    stage(
+        "forward",
+        "latents",
+        f"{flow_size}x{max_seq_len}xf32",
+        "waveform",
+        f"{audio_buffer_size}xf32",
     )
-    p(
-        f'  rhal.buffer @waveform {{space = "host", '
-        f"type = tensor<1x{audio_buffer_size}xf32>}}"
+    stage(
+        "mms_encoder",
+        "tokens",
+        f"2x{tokens}xi64",
+        "stats",
+        f"{3 * flow_size}x{tokens}xf32",
     )
-    p("")
-    p("  rhal.func @forward {")
-    p('    inputs   = ["latents"],')
-    p('    outputs  = ["waveform"],')
-    p('    dispatch = "model_kernels",')
-    p('    args     = ["latents", "waveform"]}')
+    stage(
+        "mms_duration",
+        "conditions",
+        f"{flow_size + 2}x{tokens}xf32",
+        "splines",
+        f"29x{tokens}xf32",
+    )
+    stage(
+        "mms_flow",
+        "prior",
+        f"{flow_size + 1}x{flow}xf32",
+        "spectrogram",
+        f"{flow_size}x{flow}xf32",
+    )
+    stage(
+        "mms_speech",
+        "window",
+        f"{flow_size + 1}x{speech}xf32",
+        "audio",
+        f"{speech * audio_rate}xf32",
+    )
     p("}")
     return "\n".join(lines) + "\n"
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Generate RHAL manifest for the MMS vocoder model."
+        description="Generate RHAL manifest for MMS-TTS."
     )
     parser.add_argument("--spec", required=True)
     parser.add_argument("--runner-library", default="mms_runner.so")

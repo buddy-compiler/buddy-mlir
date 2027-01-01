@@ -182,12 +182,12 @@ print("prefill and decode MoE weights equal:", same)
 # CHECK: prefill and decode MoE weights equal: True
 
 
-def jit(specs):
+def jit(specs, emulate_ime=False):
     stages = compile_pipeline.build_stages("kernels", THREADS, "", "w4g32")
     passes = next(args for tool, args in stages if tool == "buddy-opt")
     llvm = subprocess.run(
         [BUDDY_OPT, *passes],
-        input=k3_w4.gen_kernels(specs),
+        input=k3_w4.gen_kernels(specs, emulate_ime=emulate_ime),
         capture_output=True,
         text=True,
         check=True,
@@ -255,3 +255,90 @@ for name, graph in graphs:
 # CHECK-NEXT: prefill layer 1: error ok
 # CHECK-NEXT: decode layer 0: error ok
 # CHECK-NEXT: decode layer 1: error ok
+
+
+# "moe_ime" (with "prefill_ime"): the MoE blocks of both graphs on the matrix
+# engine, the experts packed once in the IME layout (pack_moe_ime, the same
+# bytes) and read by both (decode without the residual add fused:
+# fuse_residual keeps to kernels on the vector units); the kernels (the IME
+# step emulated on the host) give HF's MoE blocks. Off, a model with "prefill_ime" keeps its MoE
+# kernels on the vector units.
+model_spec = {
+    "hf_model_path": "test/qwen3-moe-tiny",
+    "model_family": "deepseek_r1",
+    "variant": "w4g32",
+    "max_token_len": 64,
+    "prefill_chunk": 64,
+    "num_threads": THREADS,
+}
+
+
+def error(**kw):
+    try:
+        gen_config.gen_config({**model_spec, **kw}, hf_path)
+    except ValueError as e:
+        return f"ValueError: {e}"
+
+
+print("moe_ime alone:", error(moe_ime=True))
+# CHECK: moe_ime alone: ValueError: moe_ime needs prefill_ime
+print("moe_ime 1:", error(moe_ime=1, prefill_ime=True))
+# CHECK-NEXT: moe_ime 1: ValueError: moe_ime must be true or false, got 1
+
+for moe_ime in (False, True):
+    ime_spec = {**model_spec, "prefill_ime": True}
+    ime_config = gen_config.gen_config(
+        {**ime_spec, "moe_ime": moe_ime}, hf_path
+    )
+    print(f"moe_ime {moe_ime}: config {ime_config['moe_ime']}")
+    pre, dec, _ = import_model.compile_chunk_graphs(model, ime_config)
+    import_model.apply_pre_transforms(pre[0], dec[0])
+    import_model.apply_k3_w4(pre[0], dec[0], ime_config, work)
+    for name, graph in (("prefill", pre[0]), ("decode", dec[0])):
+        print(
+            f"  {name}:", sorted({c.call_func_name for c in moe_calls(graph)})
+        )
+# CHECK: moe_ime False: config False
+# CHECK-NEXT:   prefill: ['k3_moe_m64_k256_i128_e8_t2_rms']
+# CHECK-NEXT:   decode: ['k3_moe_m1_k256_i128_e8_t2_rms_res']
+# CHECK-NEXT: moe_ime True: config True
+# CHECK-NEXT:   prefill: ['k3_moe_m64_k256_i128_e8_t2_ime_rms']
+# CHECK-NEXT:   decode: ['k3_moe_m1_k256_i128_e8_t2_ime_rms']
+
+pp, dp = params(pre[0]), params(dec[0])
+gu = model.model.layers[0].mlp.experts.gate_up_proj.detach().numpy()
+dn = model.model.layers[0].mlp.experts.down_proj.detach().numpy()
+want_gu, want_dn = k3_w4.pack_moe_ime(gu, dn)
+first_p, first_d = moe_calls(pre[0])[0], moe_calls(dec[0])[0]
+print(
+    "IME layout, shared by both graphs:",
+    numpy.array_equal(pp[str(first_p.args[2])].numpy(), want_gu)
+    and numpy.array_equal(pp[str(first_p.args[3])].numpy(), want_dn)
+    and all(
+        torch.equal(pp[str(a)], dp[str(b)])
+        for c, d in zip(moe_calls(pre[0]), moe_calls(dec[0]), strict=True)
+        for a, b in zip(c.args[1:5], d.args[1:5], strict=True)
+    ),
+)
+# CHECK-NEXT: IME layout, shared by both graphs: True
+
+for name, graph, rows in (("prefill", pre[0], 64), ("decode", dec[0], 1)):
+    p = params(graph)
+    base = k3_w4.moe_spec(rows, 256, 128, 8, 2, THREADS, ime=True)
+    spec_ime = dict(base, name=base["name"] + "_rms", norm_eps=hf.rms_norm_eps)
+    ee = jit([spec_ime], emulate_ime=True)
+    for layer, c in enumerate(moe_calls(graph)):
+        assert c.call_func_name == spec_ime["name"], c.call_func_name
+        weights = [p[str(a)].detach().contiguous().numpy() for a in c.args[1:5]]
+        x = (3 * rng.standard_normal((rows, 256))).astype(numpy.float32)
+        y = run(ee, spec_ime["name"], x, *weights)
+        block = model.model.layers[layer]
+        with torch.no_grad():
+            xn = block.post_attention_layernorm(torch.from_numpy(x)[None])
+            want = block.mlp(xn)[0].numpy()
+        err = numpy.abs(y - want).max() / numpy.abs(want).max()
+        print(f"ime {name} layer {layer}: error {'ok' if err < 0.03 else err}")
+# CHECK: ime prefill layer 0: error ok
+# CHECK-NEXT: ime prefill layer 1: error ok
+# CHECK-NEXT: ime decode layer 0: error ok
+# CHECK-NEXT: ime decode layer 1: error ok

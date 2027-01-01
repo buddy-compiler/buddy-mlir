@@ -13,10 +13,13 @@ model_library = "payload:<model-server-plugin>"
 
 `model_library` is resolved by `ModelManifest`, including `file:` and embedded
 `payload:` URIs. The server opens that shared library with
-`RTLD_NOW | RTLD_LOCAL`, calls `buddy_server_model_descriptor_v1`, and
-validates the Server Model ABI descriptor before creating a model object.
+`RTLD_NOW | RTLD_LOCAL`. The default and `--abi-version 1` select
+`buddy_server_model_descriptor_v1` for HTTP serving. Explicit
+`--abi-version 2` loads and validates a V2 instance, prints its capabilities,
+and exits without starting HTTP. See [Server Model ABI V2](ServerModelV2.md)
+for plugin development, validation and migration.
 
-The descriptor declares the service kind separately from its operations, input
+The V1 descriptor declares the service kind separately from its operations, input
 modalities, result kind, and execution capabilities. All services use the same
 `create`, `load`, `getStatus`, `invoke`, and `destroy` operation table.
 
@@ -27,7 +30,7 @@ affected.
 
 ```bash
 cmake --build build --target buddy-server
-build/bin/buddy-server --model build/bin/deepseek_r1.rax
+build/bin/buddy-server --model build/models/deepseek_r1/deepseek_r1.rax
 ```
 
 For a riscv64 Linux board, cross-compile the server with the toolchain and
@@ -45,8 +48,8 @@ Routes are selected by the descriptor service kind:
 * Embedding: `/v1/embeddings`
 * MaskedLM: `/v1/masked-lm`
 * Transcription: `/v1/audio/transcriptions`
-* Vocoder: `/v1/audio/vocoder` (float32 latents to mono waveform; see
-  [MMS serving and real-model validation](../../models/mms/README.md#serve-the-vocoder))
+* [MMS-TTS](../../models/mms/README.md#synthesize-speech) accepts English text
+  at `/v1/audio/speech` and float32 latents at `/v1/audio/vocoder`
 
 ## Source layout
 
