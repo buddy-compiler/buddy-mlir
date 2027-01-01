@@ -31,5 +31,6 @@
     {"weight_shape": [1024, 3072], "packed_shape": [96, 128, 4, 8, 8]},
     {"weight_shape": [3072, 1024], "packed_shape": [32, 384, 4, 8, 8]},
     {"weight_shape": [1024, 151936], "packed_shape": [4748, 128, 4, 8, 8]}
-  ]
+  ],
+  "ime_prefill_offline_pack": true
 }

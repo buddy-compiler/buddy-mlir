@@ -250,7 +250,8 @@ static void runPanelBlocks(
 static void emitBlockedGemmPanel(PatternRewriter &b, Location loc,
                                  Value packedA, Value B, Value C, Value column,
                                  int64_t m, int64_t k, int64_t n,
-                                 int64_t blockK, bool doubleBuffer) {
+                                 int64_t blockK, bool doubleBuffer,
+                                 Value prepackedPanel) {
   OpBuilder::InsertionGuard guard(b);
   auto index = [&](int64_t v) {
     return arith::ConstantIndexOp::create(b, loc, v);
@@ -308,12 +309,18 @@ static void emitBlockedGemmPanel(PatternRewriter &b, Location loc,
   };
   // A K fragment of 8 rows occupies 8*32 consecutive packed elements.
   auto pack = [&](Value begin, Value slot, Value slotK, int64_t len) {
-    Value blockB = view(B, {begin, attr(0)}, {attr(len), attr(n)});
     Value dest = slot;
     if (len != blockK) {
       Value offset = arith::MulIOp::create(b, loc, slotK, index(32));
       dest = view(slot, {offset}, {attr(len * 32)});
     }
+    if (prepackedPanel) {
+      Value offset = arith::MulIOp::create(b, loc, begin, index(32));
+      Value source = view(prepackedPanel, {offset}, {attr(len * 32)});
+      memref::CopyOp::create(b, loc, source, dest);
+      return;
+    }
+    Value blockB = view(B, {begin, attr(0)}, {attr(len), attr(n)});
     PackBF16Op::create(b, loc, dest, blockB, column, b.getI64IntegerAttr(len));
   };
   auto emitRows = [&](Value begin, Value current, int64_t len, Value next,
@@ -362,6 +369,51 @@ static void emitBlockedGemmPanel(PatternRewriter &b, Location loc,
                        ValueRange{buffer});
 }
 
+static constexpr llvm::StringLiteral prepackedGemmBAttr =
+    "ime.prefill_packed_b";
+
+// The exporter represents a packed, immutable weight as an unpack. Fuse it
+// only if the unpack is the sole producer of the private row-major temporary
+// and the GEMM has no M/N tail that would still read row-major B.
+static linalg::UnPackOp findPrepackedGemmB(linalg::MatmulOp matmul, Value b,
+                                           int64_t m, int64_t k, int64_t n) {
+  if (m <= 0 || m % 8 || k <= 0 || k % 8 || n <= 0 || n % 32)
+    return {};
+  auto alloc = b.getDefiningOp<memref::AllocOp>();
+  if (!alloc || matmul.getInputs()[0] == b || matmul.getOutputs()[0] == b)
+    return {};
+
+  linalg::UnPackOp unpack;
+  for (Operation *user : b.getUsers()) {
+    if (user == matmul.getOperation() || isa<memref::DeallocOp>(user))
+      continue;
+    auto candidate = dyn_cast<linalg::UnPackOp>(user);
+    if (!candidate || unpack || candidate.getDest() != b ||
+        !candidate->hasAttrOfType<UnitAttr>(prepackedGemmBAttr) ||
+        candidate->getBlock() != matmul->getBlock() ||
+        !candidate->isBeforeInBlock(matmul))
+      return {};
+    unpack = candidate;
+  }
+  if (!unpack || unpack.getOuterDimsPerm() != ArrayRef<int64_t>{1, 0} ||
+      unpack.getInnerDimsPos() != ArrayRef<int64_t>{1, 0} ||
+      unpack.getStaticInnerTiles() != ArrayRef<int64_t>{32, 8})
+    return {};
+
+  auto type = cast<MemRefType>(unpack.getSource().getType());
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  if (type.getMemorySpace() ||
+      type.getShape() != ArrayRef<int64_t>{n / 32, k / 8, 32, 8} ||
+      failed(type.getStridesAndOffset(strides, offset)))
+    return {};
+  int64_t expectedStrides[] = {k * 32, 256, 8, 1};
+  for (auto [stride, expected] : llvm::zip_equal(strides, expectedStrides))
+    if (!ShapedType::isDynamic(stride) && stride != expected)
+      return {};
+  return unpack;
+}
+
 // At least one full output tile and a nonempty reduction are required.
 static bool canTileA100Gemm(int64_t M, int64_t K, int64_t N) {
   return M >= 8 && K > 0 && K % 8 == 0 && N >= 32;
@@ -384,7 +436,10 @@ static void emitA100FastGemmF16(PatternRewriter &rewriter, Location loc,
                                 Value A, Value B, Value C, int64_t M, int64_t K,
                                 int64_t N, bool transposeB, bool useParallel,
                                 int64_t gemmTileM = 8, int64_t kBlock = 0,
-                                bool doubleBuffer = false) {
+                                bool doubleBuffer = false,
+                                Value prepackedB = Value()) {
+  assert((!prepackedB || (!transposeB && M % 8 == 0 && N % 32 == 0)) &&
+         "prepacked B requires non-transposed full-tile A100 GEMM");
   auto AType = cast<MemRefType>(A.getType());
   auto BType = cast<MemRefType>(B.getType());
   auto CType = cast<MemRefType>(C.getType());
@@ -447,6 +502,22 @@ static void emitA100FastGemmF16(PatternRewriter &rewriter, Location loc,
   }
   rewriter.setInsertionPointAfter(packRowsOp);
 
+  memref::ExtractStridedMetadataOp packedMetadata;
+  if (prepackedB) {
+    packedMetadata =
+        memref::ExtractStridedMetadataOp::create(rewriter, loc, prepackedB);
+    // Bufferization can erase the strides of a function argument. Check
+    // them once before treating all panels as consecutive flat buffers.
+    int64_t expectedStrides[] = {K * 32, 256, 8, 1};
+    for (auto [stride, expected] :
+         llvm::zip_equal(packedMetadata.getStrides(), expectedStrides)) {
+      Value matches = arith::CmpIOp::create(
+          rewriter, loc, arith::CmpIPredicate::eq, stride, index(expected));
+      cf::AssertOp::create(rewriter, loc, matches,
+                           "A100 Prefill requires contiguous packed weights");
+    }
+  }
+
   Operation *columnsOp = nullptr;
   Value colVar;
   if (useParallel) {
@@ -462,18 +533,34 @@ static void emitA100FastGemmF16(PatternRewriter &rewriter, Location loc,
     colVar = loop.getInductionVar();
     columnsOp = loop;
   }
-  // Only full tiles participate in the blocked reduction. The vectorized
-  // tail below still covers the remaining rows and columns.
+  int64_t panelSize = K * 32;
+  Value packedB;
+  if (prepackedB) {
+    Value panelOffset = arith::MulIOp::create(rewriter, loc, colVar, boundK);
+    Value offset = arith::AddIOp::create(
+        rewriter, loc, packedMetadata.getOffset(), panelOffset);
+    auto layout = StridedLayoutAttr::get(
+        rewriter.getContext(), ShapedType::kDynamic, ArrayRef<int64_t>{1});
+    auto panelType = MemRefType::get({panelSize}, elemTy, layout);
+    packedB = memref::ReinterpretCastOp::create(
+        rewriter, loc, panelType, packedMetadata.getBaseBuffer(), offset,
+        ArrayRef<OpFoldResult>{rewriter.getIndexAttr(panelSize)},
+        ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1)});
+  }
+  // A prepacked panel is already in IME order. Stage slices only when the
+  // caller explicitly requests K blocking, otherwise consume it in place.
   if (!transposeB && kBlock && K > kBlock) {
     emitBlockedGemmPanel(rewriter, loc, packedA, B, C, colVar, tiledM, K, N,
-                         kBlock, doubleBuffer);
+                         kBlock, doubleBuffer, packedB);
   } else {
-    Value packedB = memref::AllocOp::create(rewriter, loc,
-                                            MemRefType::get({K * 32}, elemTy));
-    if (!transposeB) {
+    if (!prepackedB) {
+      packedB = memref::AllocOp::create(rewriter, loc,
+                                        MemRefType::get({panelSize}, elemTy));
+    }
+    if (!prepackedB && !transposeB) {
       PackBF16Op::create(rewriter, loc, packedB, B, colVar,
                          rewriter.getI64IntegerAttr(K));
-    } else {
+    } else if (transposeB) {
       auto packBK = scf::ForOp::create(rewriter, loc, zero, boundK, eight);
       rewriter.setInsertionPointToStart(packBK.getBody());
       Value kbB = packBK.getInductionVar();
@@ -520,7 +607,8 @@ static void emitA100FastGemmF16(PatternRewriter &rewriter, Location loc,
     rewriter.setInsertionPointAfter(rows);
     if (fullRows != tiledM)
       emitGemm(rowLimit, 8);
-    memref::DeallocOp::create(rewriter, loc, packedB);
+    if (!prepackedB)
+      memref::DeallocOp::create(rewriter, loc, packedB);
   }
   rewriter.setInsertionPointAfter(columnsOp);
   memref::DeallocOp::create(rewriter, loc, packedA);
@@ -797,10 +885,18 @@ public:
                          a100, matmulOp->getParentOfType<func::FuncOp>());
 
     if (fastGemm) {
+      linalg::UnPackOp prepacked = findPrepackedGemmB(matmulOp, B, M, K, N);
       emitA100FastGemmF16(rewriter, loc, A, B, C, M, K, N,
                           /*transposeB=*/false, /*useParallel=*/true, gemmTileM,
-                          kBlock, doubleBuffer);
+                          kBlock, doubleBuffer,
+                          prepacked ? prepacked.getSource() : Value());
       rewriter.eraseOp(matmulOp);
+      if (prepacked) {
+        rewriter.eraseOp(prepacked);
+        for (Operation *user : llvm::make_early_inc_range(B.getUsers()))
+          rewriter.eraseOp(user); // The only remaining uses free the temporary.
+        rewriter.eraseOp(B.getDefiningOp());
+      }
       return success();
     }
 
@@ -2665,8 +2761,16 @@ void LowerLinalgToIMEPass::runOnOperation() {
   }
 
   if (failed(applyPatternsGreedily(module, std::move(patterns)))) {
-    signalPassFailure();
+    return signalPassFailure();
   }
+  WalkResult packedWeights = module.walk([](linalg::UnPackOp op) {
+    if (!op->hasAttr(prepackedGemmBAttr))
+      return WalkResult::advance();
+    op.emitError("A100 Prefill packed weight requires a compatible IME GEMM");
+    return WalkResult::interrupt();
+  });
+  if (packedWeights.wasInterrupted())
+    signalPassFailure();
 }
 
 //===----------------------------------------------------------------------===//

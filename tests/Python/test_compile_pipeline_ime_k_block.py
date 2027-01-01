@@ -29,7 +29,7 @@ packing = {
         {"weight_shape": [8960, 1536], "packed_shape": [48, 1120, 4, 8, 8]}
     ],
 }
-for spec in (base, packing):
+for spec in (base, packing, dict(base, ime_prefill_offline_pack=True)):
     default = flags(spec)
     assert "gemm-panel-width=32" in default
     assert "gemm-k-block" not in default and "gemm-double-buffer" not in default
