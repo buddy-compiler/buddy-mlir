@@ -452,13 +452,18 @@ def build_stages(
         if type(tile_m) is not int or tile_m not in (8, 16):
             raise ValueError("Invalid A100 IME Prefill row tile")
         tile_option = " a100-gemm-tile-m=16" if tile_m == 16 else ""
+        blocking = ""
+        if k_block := prefill.get("ime_k_block"):
+            blocking = f" gemm-k-block={k_block}"
+            if prefill.get("ime_double_buffer"):
+                blocking += " gemm-double-buffer=true"
         opts.extend(
             [
                 "-staticize-memref-layout",
                 "-lower-linalg-to-ime="
                 f"target=k3 matmul-shapes={','.join(prefill_shapes)} "
                 f"a100-fp16=true a100-gemm=true gemm-panel-width={panel_width}"
-                f"{tile_option}",
+                f"{tile_option}{blocking}",
                 "-lower-ime=target=k3",
                 "-expand-strided-metadata",
             ]

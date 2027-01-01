@@ -244,6 +244,15 @@ or a second persistent Prefill buffer.
 
 ### Optional K blocking for FP16 Prefill
 
+In an FP16 model spec with `ime_prefill_shapes` or `ime_prefill_packing`,
+set `"ime_prefill_k_block": 3072` to block the reduction. Optionally add
+`"ime_prefill_double_buffer": true` to stage the next panel. The defaults
+are zero and false. Double buffering requires a positive block depth.
+The model build links the panel runtime automatically for either blocked
+schedule, including when `BUDDY_SPACEMIT_TCM=0` selects heap storage.
+Blocked reductions use eight-row tiles. The optional 16-row kernel still
+applies to full-K projections in the same model.
+
 For a static FP16 matmul on K3, the following pass options split the
 reduction into blocks of 256 elements and stage the next B panel between
 eight-row GEMMs. Link the generated code with

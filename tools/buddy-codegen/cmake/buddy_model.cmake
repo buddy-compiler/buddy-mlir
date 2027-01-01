@@ -540,7 +540,7 @@ function(buddy_add_model)
   #   SpacemiT TCM they read their activations from.
   execute_process(
     COMMAND "${Python3_EXECUTABLE}" -c
-            "import json,sys; s=json.load(open(sys.argv[1])); on=lambda k: 'ON' if s.get(k) is True else 'OFF'; print(on('arena') + ';' + str(s.get('variant', '')) + ';' + on('thread_pool') + ';' + on('prefill_ime') + ';' + str(s.get('kernels') or 'k3') + ';' + str(int(s.get('arena_prefault_mb', 0))) + ';' + on('ime'))"
+            "import json,sys; s=json.load(open(sys.argv[1])); on=lambda k: 'ON' if s.get(k) is True else 'OFF'; print(on('arena') + ';' + str(s.get('variant', '')) + ';' + on('thread_pool') + ';' + on('prefill_ime') + ';' + str(s.get('kernels') or 'k3') + ';' + str(int(s.get('arena_prefault_mb', 0))) + ';' + on('ime') + ';' + ('ON' if s.get('ime_prefill_k_block') else 'OFF'))"
             "${MDL_SPEC}"
     OUTPUT_VARIABLE _mdl_spec_fields
     OUTPUT_STRIP_TRAILING_WHITESPACE
@@ -555,6 +555,7 @@ function(buddy_add_model)
   list(GET _mdl_spec_fields 4 MDL_W4_KERNELS)
   list(GET _mdl_spec_fields 5 MDL_ARENA_PREFAULT_MB)
   list(GET _mdl_spec_fields 6 MDL_IME)
+  list(GET _mdl_spec_fields 7 MDL_IME_PREFILL_K_BLOCK)
   # The A210 kernels target RVV cores with VLEN 128 and Zvfh
   # (docs/A210DeepSeekR1.md): a RISC-V build for another exact VLEN assumes
   # vector lengths the A210 does not have, and without Zvfh the f16 weight
@@ -578,7 +579,7 @@ function(buddy_add_model)
   endif()
   # "prefill_ime" (LLM prefill) and "ime" (single_forward models whose
   # LOWER_SCRIPT compiles IME kernels, models/yolov8) target the SpacemiT K3.
-  foreach(_ime_opt prefill_ime ime)
+  foreach(_ime_opt prefill_ime ime ime_prefill_k_block)
     string(TOUPPER "MDL_${_ime_opt}" _ime_var)
     if(${_ime_var} AND NOT IS_RVV_CROSSCOMPILE AND NOT HAVE_LOCAL_RVV)
       message(FATAL_ERROR
@@ -1620,7 +1621,8 @@ function(buddy_add_model)
   if(MDL_ARENA)
     list(APPEND _mdl_runtime_srcs "${BUDDY_SOURCE_DIR}/runtime/arena/BuddyArena.c")
   endif()
-  if(MDL_PREFILL_IME OR MDL_IME)
+  if(MDL_PREFILL_IME OR MDL_IME OR MDL_IME_PREFILL_K_BLOCK)
+    # Blocked FP16 matmuls use the panel allocator even with TCM disabled.
     # The IME prefill tiles read their activations from the A100 TCM, the
     # IME convolutions of "ime" (models/yolov8) weights.
     list(APPEND _mdl_runtime_srcs
@@ -1639,6 +1641,11 @@ function(buddy_add_model)
   foreach(_src ${_mdl_runtime_srcs})
     get_filename_component(_name "${_src}" NAME_WE)
     set(_obj "${BIN}/${_name}.o")
+    set(_headers)
+    if(_name STREQUAL "BuddySpacemitTcm")
+      list(APPEND _headers
+        "${BUDDY_SOURCE_DIR}/runtime/spacemit/BuddySpacemitPanels.h")
+    endif()
     set(_opts)
     if(IS_RVV_CROSSCOMPILE)
       set(_opts ${RISCV_LINK_OPTS})
@@ -1651,7 +1658,7 @@ function(buddy_add_model)
     add_custom_command(
       OUTPUT "${_obj}"
       COMMAND "${CMAKE_C_COMPILER}" ${_opts} -O2 -fPIC -c "${_src}" -o "${_obj}"
-      DEPENDS "${_src}" "${MDL_SPEC}"
+      DEPENDS "${_src}" ${_headers} "${MDL_SPEC}"
       COMMENT "[${MDL_NAME}] Compiling ${_name}.c into the model library"
       VERBATIM
     )

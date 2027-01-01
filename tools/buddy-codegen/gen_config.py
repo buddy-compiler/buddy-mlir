@@ -934,6 +934,20 @@ def derive_fp16_optimizations(spec: dict, variant: str) -> dict:
         raise ValueError("ime_prefill_tile_m must be 8 or 16")
     if tile_m == 16 and not prefill_shapes:
         raise ValueError("ime_prefill_tile_m=16 requires A100 FP16 Prefill")
+    k_block = spec.get("ime_prefill_k_block", 0)
+    double_buffer = spec.get("ime_prefill_double_buffer", False)
+    if type(k_block) is not int or not 0 <= k_block < 2**63 or k_block % 8:
+        raise ValueError(
+            "ime_prefill_k_block must be zero or a positive multiple of 8"
+        )
+    if k_block and not prefill_shapes:
+        raise ValueError("ime_prefill_k_block requires IME Prefill shapes")
+    if type(double_buffer) is not bool:
+        raise ValueError("ime_prefill_double_buffer must be a boolean")
+    if double_buffer and not k_block:
+        raise ValueError(
+            "ime_prefill_double_buffer requires a positive ime_prefill_k_block"
+        )
     kernel = spec.get("ime_decode_kernel", "gemv" if has_packing else "generic")
     vlen = spec.get("prefill_rvv_vlen_bits", 0)
     width = spec.get("prefill_rvv_vector_size", 0)
@@ -990,6 +1004,9 @@ def derive_fp16_optimizations(spec: dict, variant: str) -> dict:
             "ime_shapes": prefill_shapes,
             "optimize_silu": silu,
         }
+    if k_block:
+        result["prefill"]["ime_k_block"] = k_block
+        result["prefill"]["ime_double_buffer"] = double_buffer
     if prefill_widths is not None:
         result["prefill"]["ime_widths"] = prefill_widths
     if tile_m == 16:
