@@ -1,7 +1,15 @@
 include(${CMAKE_SOURCE_DIR}/tools/buddy-codegen/cmake/buddy_model.cmake)
+include(ProcessorCount)
+
+ProcessorCount(_BUDDY_QWEN3_DEFAULT_COMPILE_JOBS)
+if(_BUDDY_QWEN3_DEFAULT_COMPILE_JOBS EQUAL 0)
+  set(_BUDDY_QWEN3_DEFAULT_COMPILE_JOBS 1)
+endif()
 
 set(BUDDY_QWEN3_SPEC "${CMAKE_CURRENT_SOURCE_DIR}/specs/f16.json"
     CACHE FILEPATH "Qwen3 buddy-codegen specification")
+set(BUDDY_QWEN3_COMPILE_JOBS "${_BUDDY_QWEN3_DEFAULT_COMPILE_JOBS}"
+    CACHE STRING "Parallel MLIR→.o jobs when using compile_pipeline.py")
 set(BUDDY_QWEN3_LOCAL_MODEL "" CACHE PATH "Local Qwen3 HuggingFace checkpoint")
 set(BUDDY_QWEN3_HF_CONFIG "" CACHE FILEPATH "Qwen3 HuggingFace config.json")
 set(QWEN3_MLIR_DIR "" CACHE PATH "Optional pre-generated Qwen3 MLIR")
@@ -18,5 +26,6 @@ buddy_add_model(
   LOCAL_MODEL_ENV QWEN3_MODEL_PATH
   BUILD_DIR "${QWEN3_BUILD_DIR}"
   MLIR_DIR "${QWEN3_MLIR_DIR}"
+  COMPILE_JOBS "${BUDDY_QWEN3_COMPILE_JOBS}"
   ASSET_FILES "${CMAKE_SOURCE_DIR}/examples/BuddyQwen3/vocab.txt"
 )

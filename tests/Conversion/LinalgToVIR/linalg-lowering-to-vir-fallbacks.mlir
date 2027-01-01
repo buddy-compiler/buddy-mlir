@@ -56,7 +56,7 @@ func.func @reduce_2d_to_1d_addf(%arg0: memref<4x8xf32>, %arg1: memref<4xf32>) {
 
 // CHECK-LABEL: func.func @reduce_2d_to_1d_addf
 // CHECK-NOT: linalg.reduce
-// CHECK: scf.for %[[I:[^ ]+]] =
+// CHECK: scf.parallel (%[[I:[^ ]+]]) =
 // CHECK: %[[INIT:.+]] = memref.load %arg1[%[[I]]]
 // CHECK: vir.set_vl
 // CHECK: vir.load %arg0[%[[I]]
@@ -79,7 +79,7 @@ func.func @reduce_2d_to_1d_maxnumf(%arg0: memref<4x8xf32>, %arg1: memref<4xf32>)
 
 // CHECK-LABEL: func.func @reduce_2d_to_1d_maxnumf
 // CHECK-NOT: linalg.reduce
-// CHECK: scf.for %[[I:[^ ]+]] =
+// CHECK: scf.parallel (%[[I:[^ ]+]]) =
 // CHECK: %[[INIT:.+]] = memref.load %arg1[%[[I]]]
 // CHECK: vir.set_vl
 // CHECK: vir.load %arg0[%[[I]]

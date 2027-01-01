@@ -122,3 +122,20 @@ func.func @call_alias() -> memref<3x8xf32> {
 
 // CHECK-NOT: scf.parallel
 // CHECK: affine.for %{{.*}} = #map(%{{.*}}) to #map(%c2{{.*}})
+
+// Each row reads the result of a call before the allocation of %o.
+func.func @call_before() -> memref<3x8xf32> {
+  %vl = arith.constant 8 : index
+  %a = memref.alloc() : memref<3x8xf32>
+  %v = call @identity(%a) : (memref<3x8xf32>) -> memref<3x8xf32>
+  %o = memref.alloc() : memref<3x8xf32>
+  vir.set_vl %vl : index {
+    %x = vir.load %v[] : memref<3x8xf32> -> !vir.vec<3x?xf32>
+    vir.store %x, %o[] : !vir.vec<3x?xf32> -> memref<3x8xf32>
+    vector.yield
+  }
+  return %o : memref<3x8xf32>
+}
+
+// CHECK-LABEL: func.func @call_before
+// CHECK: scf.parallel

@@ -153,6 +153,12 @@ option(BUDDY_BUILD_BGE_M3_MODEL
 option(BUDDY_BUILD_PROTEINGLM_MODEL
   "Build models/proteinglm (masked-LM single-forward .so/.rax package)"
   OFF)
+option(BUDDY_BUILD_PADDLEOCR_MODEL
+  "Build models/paddleocr (PaddleOCR-VL runner and .rax package)"
+  OFF)
+option(BUDDY_BUILD_LTX_VIDEO_MODEL
+  "Build models/ltx_video (LTX-Video text and image to video .so/.rax package)"
+  OFF)
 option(BUDDY_BUILD_YOLOV8_MODEL
   "Build models/yolov8 (object detection single-forward .so/.rax package)"
   OFF)
@@ -223,6 +229,11 @@ option(BUDDY_BUILD_QWEN3_VL_MODEL
 # Qwen3-VL-MoE text decoder (buddy-codegen, like DeepSeek R1). Off by default.
 option(BUDDY_BUILD_QWEN3_VL_MOE_MODEL
   "Build models/qwen3_vl_moe (qwen3_vl_moe_model.so, .rax, runner)"
+  OFF)
+
+# Qwen4-MoE text decoder (buddy-codegen, w4g32 on the K3). Off by default.
+option(BUDDY_BUILD_QWEN4_MOE_MODEL
+  "Build models/qwen4_moe (qwen4_moe_model.so, .rax, runner)"
   OFF)
 
 set(_buddy_require_jpeg OFF)

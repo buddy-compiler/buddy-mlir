@@ -47,6 +47,7 @@ from .graph.transform import (
     maxpool2d_simplify,
     trace_insertion,
 )
+from .hf_compat import cache_args_positions_as_1d, explicit_causal_masks
 from .ops.func import ops_registry as func_ops_registry
 from .ops.linalg import ops_registry as linalg_ops_registry
 from .ops.math import ops_registry as math_ops_registry
@@ -64,6 +65,39 @@ EXTERNAL_CALL_GROUP_LIBS = {
 
 def _is_unsupported_get_attr(gm_node) -> bool:
     return gm_node.op == "get_attr" and "_tensor_constant" not in gm_node.name
+
+
+def _placeholder_kind(node) -> str:
+    """Whether a placeholder of a Dynamo graph is a module's parameter
+    ("param"), a module's buffer ("buffer") or a runtime input ("input").
+
+    Dynamo records where each placeholder comes from (meta["grapharg"]
+    .source): a parameter or buffer is an item of a module's _parameters or
+    _buffers (L['self']._modules['a']._parameters['weight'], or
+    L['args'][0]._modules... when the module is an argument of a wrapped
+    forward, as in transformers 5.26). Other tensors reached from the
+    traced module itself (L['self'].x) count as parameters, as before.
+    Graphs without that record (not traced by Dynamo) go by the name
+    Dynamo would give: l_self_... is the module's."""
+    from torch._dynamo.source import AttrSource, LocalSource
+
+    source = getattr(node.meta.get("grapharg"), "source", None)
+    if source is None:
+        name = str(node)
+        if not name.startswith("l_self"):
+            return "input"
+        return "buffer" if "buffer" in name else "param"
+    s = source
+    while s is not None:
+        if isinstance(s, AttrSource) and s.member in (
+            "_parameters",
+            "_buffers",
+        ):
+            return "buffer" if s.member == "_buffers" else "param"
+        root, s = s, getattr(s, "base", None)
+    if isinstance(root, LocalSource) and root.local_name == "self":
+        return "buffer" if "buffer" in str(node) else "param"
+    return "input"
 
 
 class DynamoCompiler:
@@ -133,6 +167,7 @@ class DynamoCompiler:
         self._imported_graphs = []
         self._ops_registry = {}
         self._imported_params = {}
+        self._imported_input_sources = {}
         self._trace = trace
         self._model_config = type("Config", (), {"decode_with_cache": False})
         self._ops_registry.update(math_ops_registry)
@@ -428,6 +463,15 @@ class DynamoCompiler:
             "bernoulli.p": BernoulliOp,
             "topk.default": TopkOp,
             "moe_experts.default": MoEExpertsOp,
+            "moe_experts_shared.default": MoEExpertsOp,
+            "gated_delta_rule.default": GatedDeltaRuleOp,
+            "causal_conv1d.default": CausalConv1dOp,
+            "group_rms_norm.default": GroupRMSNormOp,
+            "hc_mix.default": HCMixOp,
+            "hc_mix_inject.default": HCMixInjectOp,
+            "hc_post.default": HCPostOp,
+            "cache_attention.default": CacheAttentionOp,
+            "qk_norm_rope.default": QKNormRopeOp,
             "unbind.int": UnbindOp,
             # Batched matrix operations
             "baddbmm.default": BaddbmmOp,
@@ -698,6 +742,14 @@ class DynamoCompiler:
         """Returns the imported model params after compilation."""
         return self._imported_params
 
+    @property
+    def imported_input_sources(self):
+        """For each imported graph, the names of the Dynamo placeholders of
+        its runtime inputs, in the order of the graph's inputs (Dynamo
+        orders them by first use, not by the signature of the model; the
+        names tell which argument each is, e.g. l_args_3_)."""
+        return self._imported_input_sources
+
     def _torch_dtype_translate(self, dtype):
         match dtype:
             case "torch.int64":
@@ -939,15 +991,18 @@ class DynamoCompiler:
         for i, node in enumerate(gm.graph.nodes):
             if i >= len(inputs):
                 break
-            if not str(node).startswith("l_self"):
+            kind = _placeholder_kind(node)
+            if kind == "input":
                 inputs_pos.append(i)
-            elif "buffer" in str(node):
+            elif kind == "buffer":
                 buffers_pos.append(i)
             else:
                 params_pos.append(i)
 
         params_flat = [inputs[i] for i in params_pos + buffers_pos]
         runtime_inputs_flat = [inputs[i] for i in inputs_pos]
+        placeholders = list(gm.graph.nodes)
+        runtime_input_sources = [str(placeholders[i]) for i in inputs_pos]
 
         if self._verbose:
             if self._verbose_path is None:
@@ -1182,6 +1237,7 @@ class DynamoCompiler:
             graph.perform(transform_list)
             self._imported_graphs.append(graph)
             self._imported_params[graph] = params_flat
+            self._imported_input_sources[graph] = runtime_input_sources
             if return_type == "eager":
                 return _gm.forward
             if return_type == "buddy":
@@ -1233,6 +1289,9 @@ class DynamoCompiler:
         Returns:
             imported_graphs: The imported buddy graphs.
         """
+        # The caches' positions as [1] tensors, as the runtimes pass them,
+        # whichever transformers version made them (hf_compat).
+        cache_args_positions_as_1d(args, kwargs)
         if hasattr(model, "config") and model.config is not None:
             self._model_config = model.config.__class__.from_dict(
                 model.config.to_dict()
@@ -1247,7 +1306,8 @@ class DynamoCompiler:
             self._model_config.decode_with_cache = False
         try:
             model_opt = dynamo.optimize(self._compile_fx)(model)
-            model_opt(*args, **kwargs)
+            with explicit_causal_masks():
+                model_opt(*args, **kwargs)
             return self._imported_graphs
         except Exception as e:
             msg = str(e)

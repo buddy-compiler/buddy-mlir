@@ -20,6 +20,8 @@ set(LinkedLibs
   BuddyXTAMETransforms
   BuddyAME
   BuddyAMETransforms
+  BuddyBDLAME
+  BuddyBDLAMETransforms
   BuddyXSAIAME
   BuddyXSAIAMETransforms
   BuddyRHAL
@@ -34,6 +36,7 @@ set(LinkedLibs
   LowerGemminiPass
   LowerLinalgToBOSCAMEPass
   LowerLinalgToAMEPass
+  LowerLinalgToBDLAMEPass
   LowerLinalgToGemminiPass
   LowerLinalgToIMEPass
   LinalgToXSAIAMEPass

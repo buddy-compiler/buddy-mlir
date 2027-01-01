@@ -197,14 +197,18 @@ def main() -> int:
         "whisper",
         "qwen3_vl",
         "qwen3_vl_moe",
+        "qwen4_moe",
         "bge_m3",
         "proteinglm",
+        "paddleocr",
         "yolov8",
+        "ltx_video",
     }:
         print(
             "error: unsupported model_family in spec: "
             f"{model_family!r} (supported: deepseek_r1, qwen3, whisper, qwen3_vl, "
-            "qwen3_vl_moe, bge_m3, proteinglm, yolov8)",
+            "qwen3_vl_moe, qwen4_moe, bge_m3, proteinglm, paddleocr, yolov8, "
+            "ltx_video)",
             file=sys.stderr,
         )
         return 1
@@ -376,6 +380,22 @@ def main() -> int:
             auto_cfg = local_model / "config.json"
             if auto_cfg.is_file():
                 cmake_args.append(f"-DBUDDY_QWEN3_VL_MOE_HF_CONFIG={auto_cfg}")
+    elif model_family == "qwen4_moe":
+        cmake_args.extend(
+            [
+                f"-DBUDDY_QWEN4_MOE_SPEC={spec}",
+                "-DBUDDY_BUILD_QWEN4_MOE_MODEL=ON",
+            ]
+        )
+        if local_model is not None:
+            cmake_args.append(f"-DBUDDY_QWEN4_MOE_LOCAL_MODEL={local_model}")
+        if args.hf_config is not None:
+            hf = resolve_from_cwd(args.hf_config)
+            cmake_args.append(f"-DBUDDY_QWEN4_MOE_HF_CONFIG={hf}")
+        elif local_model is not None:
+            auto_cfg = local_model / "config.json"
+            if auto_cfg.is_file():
+                cmake_args.append(f"-DBUDDY_QWEN4_MOE_HF_CONFIG={auto_cfg}")
     elif model_family == "bge_m3":
         if local_model is None:
             print(
@@ -416,6 +436,26 @@ def main() -> int:
                 "warning: --hf-config is ignored for model_family=proteinglm",
                 file=sys.stderr,
             )
+    elif model_family == "paddleocr":
+        if local_model is None:
+            print(
+                "error: model_family=paddleocr requires --local-model "
+                "(local HuggingFace PaddleOCR-VL-0.9B snapshot)",
+                file=sys.stderr,
+            )
+            return 1
+        cmake_args.extend(
+            [
+                f"-DBUDDY_PADDLEOCR_SPEC={spec}",
+                "-DBUDDY_BUILD_PADDLEOCR_MODEL=ON",
+                f"-DBUDDY_PADDLEOCR_MODEL_PATH={local_model}",
+            ]
+        )
+        if args.hf_config is not None:
+            print(
+                "warning: --hf-config is ignored for model_family=paddleocr",
+                file=sys.stderr,
+            )
     elif model_family == "yolov8":
         cmake_args.extend(
             [
@@ -427,6 +467,21 @@ def main() -> int:
             print(
                 "error: model_family=yolov8 takes the checkpoint through "
                 "--cmake-args=-DBUDDY_YOLOV8_CHECKPOINT=/path/to/yolov8n.pt",
+                file=sys.stderr,
+            )
+            return 1
+
+    elif model_family == "ltx_video":
+        cmake_args.extend(
+            [
+                f"-DBUDDY_LTX_VIDEO_SPEC={spec}",
+                "-DBUDDY_BUILD_LTX_VIDEO_MODEL=ON",
+            ]
+        )
+        if args.local_model is not None:
+            print(
+                "error: model_family=ltx_video takes its inputs through "
+                "--cmake-args (see models/ltx_video/README.md)",
                 file=sys.stderr,
             )
             return 1

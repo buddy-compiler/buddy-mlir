@@ -14,14 +14,22 @@ BUDDY_LLC ?= ../../build/bin/buddy-llc
 	linalg-to-ame-matmul-lower linalg-to-ame-matmul-translate \
 	linalg-to-ame-matmul-asm linalg-to-ame-matmul-obj \
 	linalg-to-ame-generic-lower linalg-to-ame-generic-translate \
-	linalg-to-ame-generic-asm linalg-to-ame-generic-obj
+	linalg-to-ame-generic-asm linalg-to-ame-generic-obj \
+	linalg-to-ame-floating-matmul-lower \
+	linalg-to-ame-floating-matmul-translate \
+	linalg-to-ame-floating-matmul-asm \
+	linalg-to-ame-floating-matmul-obj \
+	linalg-to-ame-floating-generic-lower \
+	linalg-to-ame-floating-generic-translate \
+	linalg-to-ame-floating-generic-asm \
+	linalg-to-ame-floating-generic-obj
 
 all: ame-matmul-asm
 
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 # ame-matmul (ZTT v0.6: configure + load + compute + store)
 # Copy this four-target block when adding another example.
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 
 ame-matmul-lower:
 	@echo "=== Lowering AME matrix multiply-accumulate demo ==="
@@ -91,9 +99,9 @@ ame-matmul-obj:
 		-o ame-matmul.o
 	@echo "Output saved to ame-matmul.o"
 
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 # ame-matmul-4x4 (ZTT v0.6: AME_gem5-compatible profile)
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 
 ame-matmul-4x4-lower:
 	@echo "=== Lowering AME 4x4 matrix multiply-accumulate demo ==="
@@ -163,9 +171,9 @@ ame-matmul-4x4-obj:
 		-o ame-matmul-4x4.o
 	@echo "Output saved to ame-matmul-4x4.o"
 
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 # ame-matmul-demo (initialize + AME compute + print + scalar verification)
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 
 ame-matmul-demo-lower:
 	${BUDDY_OPT} ame-matmul-demo.mlir --lower-ame \
@@ -225,9 +233,9 @@ ame-matmul-demo-obj:
 		-mattr=+m,+xame,+xame-gem5 -verify-machineinstrs \
 		-o ame-matmul-demo.o
 
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 # linalg-to-ame-matmul (Linalg matmul + AME lowering + scalar verification)
-#===----------------------------------------------------------------------===#
+//===----------------------------------------------------------------------===//
 
 linalg-to-ame-matmul-lower:
 	${BUDDY_OPT} linalg-to-ame-matmul.mlir \
@@ -355,6 +363,132 @@ linalg-to-ame-generic-obj:
 		-mattr=+m,+xame,+xame-gem5 -verify-machineinstrs \
 		-o linalg-to-ame-generic.o
 
+//===----------------------------------------------------------------------===//
+# linalg-to-ame-floating-matmul (FP16 matmul with FP32 accumulation)
+//===----------------------------------------------------------------------===//
+
+linalg-to-ame-floating-matmul-lower:
+	${BUDDY_OPT} linalg-to-ame-floating-matmul.mlir \
+		--lower-linalg-to-ame='target=gem5' \
+		-o linalg-to-ame-floating-matmul-lowered.mlir
+
+linalg-to-ame-floating-matmul-translate:
+	@${BUDDY_OPT} linalg-to-ame-floating-matmul.mlir \
+		--lower-linalg-to-ame='target=gem5' \
+		--lower-ame \
+		--convert-linalg-to-loops \
+		--lower-affine \
+		--convert-scf-to-cf \
+		--expand-strided-metadata \
+		--lower-affine \
+		--convert-cf-to-llvm \
+		--convert-arith-to-llvm \
+		--convert-func-to-llvm \
+		--finalize-memref-to-llvm \
+		--reconcile-unrealized-casts | \
+	${BUDDY_TRANSLATE} --buddy-to-llvmir -o linalg-to-ame-floating-matmul.ll
+
+linalg-to-ame-floating-matmul-asm:
+	@${BUDDY_OPT} linalg-to-ame-floating-matmul.mlir \
+		--lower-linalg-to-ame='target=gem5' \
+		--lower-ame \
+		--convert-linalg-to-loops \
+		--lower-affine \
+		--convert-scf-to-cf \
+		--expand-strided-metadata \
+		--lower-affine \
+		--convert-cf-to-llvm \
+		--convert-arith-to-llvm \
+		--convert-func-to-llvm \
+		--finalize-memref-to-llvm \
+		--reconcile-unrealized-casts | \
+	${BUDDY_TRANSLATE} --buddy-to-llvmir | \
+	${BUDDY_LLC} -filetype=asm -mtriple=riscv64 -target-abi=lp64 \
+		-mattr=+m,+f,+zfhmin,+xame,+xame-gem5 -verify-machineinstrs \
+		-o linalg-to-ame-floating-matmul.s
+
+linalg-to-ame-floating-matmul-obj:
+	@${BUDDY_OPT} linalg-to-ame-floating-matmul.mlir \
+		--lower-linalg-to-ame='target=gem5' \
+		--lower-ame \
+		--convert-linalg-to-loops \
+		--lower-affine \
+		--convert-scf-to-cf \
+		--expand-strided-metadata \
+		--lower-affine \
+		--convert-cf-to-llvm \
+		--convert-arith-to-llvm \
+		--convert-func-to-llvm \
+		--finalize-memref-to-llvm \
+		--reconcile-unrealized-casts | \
+	${BUDDY_TRANSLATE} --buddy-to-llvmir | \
+	${BUDDY_LLC} -filetype=obj -mtriple=riscv64 -target-abi=lp64 \
+		-mattr=+m,+f,+zfhmin,+xame,+xame-gem5 -verify-machineinstrs \
+		-o linalg-to-ame-floating-matmul.o
+
+//===----------------------------------------------------------------------===//
+# linalg-to-ame-floating-generic (BF16 inputs with FP32 multiplication)
+//===----------------------------------------------------------------------===//
+
+linalg-to-ame-floating-generic-lower:
+	${BUDDY_OPT} linalg-to-ame-floating-generic.mlir \
+		--lower-linalg-to-ame='target=gem5' \
+		-o linalg-to-ame-floating-generic-lowered.mlir
+
+linalg-to-ame-floating-generic-translate:
+	@${BUDDY_OPT} linalg-to-ame-floating-generic.mlir \
+		--lower-linalg-to-ame='target=gem5' \
+		--lower-ame \
+		--convert-linalg-to-loops \
+		--lower-affine \
+		--convert-scf-to-cf \
+		--expand-strided-metadata \
+		--lower-affine \
+		--convert-cf-to-llvm \
+		--convert-arith-to-llvm \
+		--convert-func-to-llvm \
+		--finalize-memref-to-llvm \
+		--reconcile-unrealized-casts | \
+	${BUDDY_TRANSLATE} --buddy-to-llvmir -o linalg-to-ame-floating-generic.ll
+
+linalg-to-ame-floating-generic-asm:
+	@${BUDDY_OPT} linalg-to-ame-floating-generic.mlir \
+		--lower-linalg-to-ame='target=gem5' \
+		--lower-ame \
+		--convert-linalg-to-loops \
+		--lower-affine \
+		--convert-scf-to-cf \
+		--expand-strided-metadata \
+		--lower-affine \
+		--convert-cf-to-llvm \
+		--convert-arith-to-llvm \
+		--convert-func-to-llvm \
+		--finalize-memref-to-llvm \
+		--reconcile-unrealized-casts | \
+	${BUDDY_TRANSLATE} --buddy-to-llvmir | \
+	${BUDDY_LLC} -filetype=asm -mtriple=riscv64 -target-abi=lp64 \
+		-mattr=+m,+f,+xame,+xame-gem5 -verify-machineinstrs \
+		-o linalg-to-ame-floating-generic.s
+
+linalg-to-ame-floating-generic-obj:
+	@${BUDDY_OPT} linalg-to-ame-floating-generic.mlir \
+		--lower-linalg-to-ame='target=gem5' \
+		--lower-ame \
+		--convert-linalg-to-loops \
+		--lower-affine \
+		--convert-scf-to-cf \
+		--expand-strided-metadata \
+		--lower-affine \
+		--convert-cf-to-llvm \
+		--convert-arith-to-llvm \
+		--convert-func-to-llvm \
+		--finalize-memref-to-llvm \
+		--reconcile-unrealized-casts | \
+	${BUDDY_TRANSLATE} --buddy-to-llvmir | \
+	${BUDDY_LLC} -filetype=obj -mtriple=riscv64 -target-abi=lp64 \
+		-mattr=+m,+f,+xame,+xame-gem5 -verify-machineinstrs \
+		-o linalg-to-ame-floating-generic.o
+
 help:
 	@echo "ame-matmul-lower      Lower AME operations to intrinsic calls"
 	@echo "ame-matmul-translate  Compile ame-matmul.mlir to LLVM IR (.ll)"
@@ -376,6 +510,14 @@ help:
 	@echo "linalg-to-ame-generic-translate Compile generic regions to LLVM IR (.ll)"
 	@echo "linalg-to-ame-generic-asm Compile generic regions to XAME assembly (.s)"
 	@echo "linalg-to-ame-generic-obj Compile generic regions to a RISC-V object (.o)"
+	@echo "linalg-to-ame-floating-matmul-lower Lower to AME operations"
+	@echo "linalg-to-ame-floating-matmul-translate Translate to LLVM IR (.ll)"
+	@echo "linalg-to-ame-floating-matmul-asm Generate XAME assembly (.s)"
+	@echo "linalg-to-ame-floating-matmul-obj Generate a RISC-V object (.o)"
+	@echo "linalg-to-ame-floating-generic-lower Lower to AME operations"
+	@echo "linalg-to-ame-floating-generic-translate Translate to LLVM IR (.ll)"
+	@echo "linalg-to-ame-floating-generic-asm Generate XAME assembly (.s)"
+	@echo "linalg-to-ame-floating-generic-obj Generate a RISC-V object (.o)"
 	@echo "clean                Remove generated files"
 
 clean:

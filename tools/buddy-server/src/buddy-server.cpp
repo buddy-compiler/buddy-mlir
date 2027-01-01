@@ -28,6 +28,12 @@ int main(int argc, char **argv) {
   app.set_version_flag("--version", BUDDY_VERSION);
   app.add_option("--model", options.modelPath, "Model manifest")
       ->group("Model source");
+  app.add_option("--abi-version", options.abiVersion,
+                 "Server model ABI (1 serves HTTP, 2 validates and prints "
+                 "capabilities only)")
+      ->check(CLI::Range(1, 2))
+      ->group("Model source")
+      ->capture_default_str();
   app.add_option("--model-type", options.modelType, "Model name override")
       ->group("Model source");
   app.add_option("--host", options.host, "Bind address")

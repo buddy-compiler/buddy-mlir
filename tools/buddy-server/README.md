@@ -13,10 +13,13 @@ model_library = "payload:<model-server-plugin>"
 
 `model_library` is resolved by `ModelManifest`, including `file:` and embedded
 `payload:` URIs. The server opens that shared library with
-`RTLD_NOW | RTLD_LOCAL`, calls `buddy_server_model_descriptor_v1`, and
-validates the Server Model ABI descriptor before creating a model object.
+`RTLD_NOW | RTLD_LOCAL`. The default and `--abi-version 1` select
+`buddy_server_model_descriptor_v1` for HTTP serving. Explicit
+`--abi-version 2` loads and validates a V2 instance, prints its capabilities,
+and exits without starting HTTP. See [Server Model ABI V2](ServerModelV2.md)
+for plugin development, validation and migration.
 
-The descriptor declares the service kind separately from its operations, input
+The V1 descriptor declares the service kind separately from its operations, input
 modalities, result kind, and execution capabilities. All services use the same
 `create`, `load`, `getStatus`, `invoke`, and `destroy` operation table.
 

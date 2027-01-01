@@ -1,4 +1,5 @@
 # BOSCAME zero accumulators
+<!-- This note covers the zero-accumulator operation and its lowering and validation. -->
 
 `bosc_ame.tile.zero_acc : vector<MxNxi32>` produces an all-zero accumulator
 with no memory operand and no input accumulator. It accepts fixed shapes with

@@ -103,6 +103,15 @@ def gen_manifest(
         p(f'  rhal.constant @{tag} {{id = 1 : i32, storage = "external",')
         p(f"                         type = tensor<{num}x{mlir_t}>,")
         p(f'                         uri = "file:{fname}"}}')
+    # Further files a model's session loads after its weights, in this order
+    # (config["extra_constants"]: the n-gram table of models/qwen4_moe).
+    for w in config.get("extra_constants", []):
+        p(f'  rhal.constant @{w["tag"]} {{id = 1 : i32, storage = "external",')
+        p(
+            f"                         type = tensor<{w['num_elements']}x"
+            f"{w['mlir_type']}>,"
+        )
+        p(f'                         uri = "file:{w["file"]}"}}')
     # One logical constant, two layouts; it needs its own entry only because
     # the two have to resolve to two files.
     for w in weights:

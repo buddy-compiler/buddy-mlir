@@ -16,6 +16,7 @@
 
 #include "ServerModelPluginHandle.h"
 
+#include "buddy/runtime/core/ServerModelABIV2.h"
 #include <dlfcn.h>
 
 #include <cstddef>
@@ -70,34 +71,39 @@ std::string copyView(BuddyServerStringViewV1 value) {
 
 } // namespace
 
-ServerModelPluginHandle::ServerModelPluginHandle(const std::string &path)
-    : pluginPath(path) {
+ServerModelLibrary::ServerModelLibrary(const std::string &path,
+                                       ServerABI version)
+    : library(nullptr, dlclose) {
   if (path.empty())
     throw std::invalid_argument("buddy-server: model_library path is empty");
-
-  library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  library.reset(dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL));
   if (!library) {
     const char *error = dlerror();
     throwPluginError(path, "failed to open: " +
                                std::string(error ? error : "unknown error"));
   }
+  const char *name = version == ServerABI::V1
+                         ? BUDDY_SERVER_MODEL_DESCRIPTOR_SYMBOL_V1
+                         : BUDDY_SERVER_MODEL_DESCRIPTOR_SYMBOL_V2;
+  symbol = lookup(library.get(), name);
+  if (symbol)
+    return;
+  // Probe for diagnostics only. Never invoke an unselected descriptor.
+  if (version == ServerABI::V1 &&
+      lookup(library.get(), BUDDY_SERVER_MODEL_DESCRIPTOR_SYMBOL_V2))
+    throwPluginError(path, "is missing " BUDDY_SERVER_MODEL_DESCRIPTOR_SYMBOL_V1
+                           ". Select V2 explicitly with --abi-version 2");
+  if (lookup(library.get(), kLegacyDescriptor))
+    throwPluginError(
+        path, "model package uses the legacy server ABI; please use a .rax "
+              "package produced with the latest Buddy-MLIR build");
+  throwPluginError(path, std::string("is missing ") + name);
+}
 
-  void *rawDescriptor =
-      lookup(library, BUDDY_SERVER_MODEL_DESCRIPTOR_SYMBOL_V1);
-  if (!rawDescriptor) {
-    if (lookup(library, kLegacyDescriptor)) {
-      close();
-      throwPluginError(
-          path, "model package uses the legacy server ABI; please use a .rax "
-                "package produced with the latest Buddy-MLIR build");
-    }
-    close();
-    throwPluginError(path,
-                     "is missing " BUDDY_SERVER_MODEL_DESCRIPTOR_SYMBOL_V1);
-  }
-
+ServerModelPluginHandle::ServerModelPluginHandle(const std::string &path)
+    : library(path, ServerABI::V1), pluginPath(path) {
   auto descriptorFn =
-      reinterpret_cast<BuddyServerModelDescriptorFnV1>(rawDescriptor);
+      reinterpret_cast<BuddyServerModelDescriptorFnV1>(library.entry());
   descriptor = descriptorFn();
   if (!descriptor) {
     close();
@@ -161,9 +167,6 @@ void ServerModelPluginHandle::close() {
   if (model && descriptor && descriptor->ops && descriptor->ops->destroy)
     descriptor->ops->destroy(model);
   model = nullptr;
-  if (library)
-    dlclose(library);
-  library = nullptr;
   descriptor = nullptr;
 }
 

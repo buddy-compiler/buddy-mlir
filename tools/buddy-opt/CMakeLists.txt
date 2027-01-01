@@ -53,6 +53,7 @@ target_link_libraries(buddy-opt
   LowerGemminiPass
   LowerLinalgToBOSCAMEPass
   LowerLinalgToAMEPass
+  LowerLinalgToBDLAMEPass
   BuddyKernelContract
   LowerLinalgToGemminiPass
   LowerLinalgToIMEPass
@@ -62,6 +63,7 @@ target_link_libraries(buddy-opt
   LowerIMEPass
   BuddyAME
   BuddyAMETransforms
+  BuddyBDLAMETransforms
   BuddyXSAIAME
   BuddyXSAIAMETransforms
   BuddyXTAME

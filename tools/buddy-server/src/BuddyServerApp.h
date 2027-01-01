@@ -22,6 +22,7 @@
 namespace buddy::server {
 
 struct BuddyServerOptions {
+  int abiVersion = 1;
   std::string modelPath;
   std::string modelType;
   std::string host = "127.0.0.1";

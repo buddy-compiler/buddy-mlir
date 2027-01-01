@@ -20,12 +20,16 @@
 # ===---------------------------------------------------------------------------
 
 import argparse
+import json
 import os
 
 import numpy
 import torch
 from buddy.compiler.frontend import DynamoCompiler
-from buddy.compiler.graph import GraphDriver
+from buddy.compiler.graph import (
+    TemplatePartitionedGraphDriver,
+    build_transformer_partition_plan,
+)
 from buddy.compiler.graph.operation import *  # noqa: F403
 from buddy.compiler.graph.transform import (
     apply_classic_fusion,
@@ -35,7 +39,6 @@ from buddy.compiler.graph.transform import (
     gqa_attention_fusion,
     simply_fuse,
 )
-from buddy.compiler.graph.type import DeviceType
 from buddy.compiler.ops import tosa
 from torch._inductor.decomposition import decompositions as inductor_decomp
 from transformers import (
@@ -160,41 +163,74 @@ pattern_list_decode = [
 graphs_prefill[0].fuse_ops(pattern_list_prefill)
 graphs_decode[0].fuse_ops(pattern_list_decode)
 
-graph_prefill.op_groups["subgraph0_prefill"] = graph_prefill.op_groups.pop(
-    "subgraph0"
-)
-graph_prefill.group_map_device["subgraph0_prefill"] = DeviceType.CPU
+partition_dir = os.path.join(output_dir, "layer_partitioned")
+os.makedirs(partition_dir, exist_ok=True)
+for filename in os.listdir(partition_dir):
+    if (
+        filename.endswith((".mlir", ".o"))
+        or filename == "partition_manifest.json"
+    ):
+        os.remove(os.path.join(partition_dir, filename))
 
-graph_decode.op_groups["subgraph0_decode"] = graph_decode.op_groups.pop(
-    "subgraph0"
-)
-graph_decode.group_map_device["subgraph0_decode"] = DeviceType.CPU
 
-driver_prefill = GraphDriver(graphs_prefill[0])
-driver_prefill.subgraphs[0].lower_to_top_level_ir()
+def export_template_partitioned(graph):
+    plan = build_transformer_partition_plan(graph)
+    if len(plan.templates) != 4:
+        raise ValueError(
+            f"{graph._func_name}: expected 4 templates, got "
+            f"{len(plan.templates)}; update QWEN3_TEMPLATE_IDS "
+            "in examples/BuddyQwen3/CMakeLists.txt"
+        )
+    driver = TemplatePartitionedGraphDriver(graph, plan)
+    subgraphs = driver.build_template_subgraphs()
+    if len(subgraphs) != len(plan.templates):
+        raise ValueError(
+            "template count does not match materialized subgraph count: "
+            f"templates={len(plan.templates)}, subgraphs={len(subgraphs)}"
+        )
 
-driver_decode = GraphDriver(graphs_decode[0])
-driver_decode.subgraphs[0].lower_to_top_level_ir()
+    template_files = []
+    for unit, subgraph in zip(plan.templates, subgraphs, strict=True):
+        subgraph.lower_to_top_level_ir()
+        name = f"{driver.template_symbol(unit.template_id)}.mlir"
+        with open(os.path.join(partition_dir, name), "w") as module_file:
+            print(subgraph._imported_module, file=module_file)
+        template_files.append(name)
 
-# Save the generated files to the specified output directory.
-with open(
-    os.path.join(output_dir, "subgraph0_prefill_0_6b.mlir"), "w"
-) as module_file:
-    print(driver_prefill.subgraphs[0]._imported_module, file=module_file)
-with open(
-    os.path.join(output_dir, "forward_prefill_0_6b.mlir"), "w"
-) as module_file:
-    print(driver_prefill.construct_main_graph(True), file=module_file)
+    forward_name = f"{graph._func_name}.mlir"
+    # The default output order follows producer op order, matching the ABI of
+    # the original GraphDriver output (PrefillReturns/DecodeReturns).
+    with open(os.path.join(partition_dir, forward_name), "w") as module_file:
+        print(
+            driver.construct_template_combined_main_graph(True),
+            file=module_file,
+        )
+
+    return {
+        "templates": template_files,
+        "regions": len(plan.partition_sequence),
+        "forward": forward_name,
+    }
+
+
+prefill_manifest = export_template_partitioned(graph_prefill)
+decode_manifest = export_template_partitioned(graph_decode)
+
 all_param = numpy.concatenate(
     [param.detach().numpy().reshape([-1]) for param in params]
 )
 all_param.tofile(os.path.join(output_dir, "arg0_0_6b.data"))
 
 with open(
-    os.path.join(output_dir, "subgraph0_decode_0_6b.mlir"), "w"
-) as module_file:
-    print(driver_decode.subgraphs[0]._imported_module, file=module_file)
-with open(
-    os.path.join(output_dir, "forward_decode_0_6b.mlir"), "w"
-) as module_file:
-    print(driver_decode.construct_main_graph(True), file=module_file)
+    os.path.join(partition_dir, "partition_manifest.json"), "w"
+) as manifest_file:
+    json.dump(
+        {
+            "template_materialization": True,
+            "prefill": prefill_manifest,
+            "decode": decode_manifest,
+        },
+        manifest_file,
+        indent=2,
+    )
+    manifest_file.write("\n")

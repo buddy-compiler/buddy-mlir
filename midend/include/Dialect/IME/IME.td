@@ -121,19 +121,28 @@ def PackBF16Op : IME_Op<"pack_b_f16"> {
 }
 
 def GemmF16Op : IME_Op<"gemm_f16"> {
-  let summary = "A100 8x32 Prefill microkernel with FP32 accumulation";
+  let summary = "A100 blocked Prefill microkernel with FP32 accumulation";
   let description = [{
-    Computes an 8x32 block of C += A*B. A is packed as [M/8][K/8][8][8],
+    Computes a tile_m x 32 block of C += A*B. A is packed as [M/8][K/8][8][8],
     B is a single [K/8][4][8][8] panel, and C is contiguous row-major F16.
-    For a blocked reduction, a 4x64 F32 destination with n=32 and
-    row=column=0 holds the four 8x8 partial sums in register order.
-    Four 8x8 FP32 accumulators remain in registers across the K reduction.
-    Requires A100 VLEN=1024, K%8=0 and a complete 8x32 output tile.
+    For a blocked reduction, tile_m=8 with a 4x64 F32 destination at
+    row=column=0 and n=32 holds the four partial sums in register order.
+    A tile_m of 8 uses four 8x8 FP32 accumulators. A tile_m of 16 uses eight
+    accumulators and reuses each B load across two 8-row subtiles, targeting
+    contiguous row-major F16 output.
+    When a_k_stride is 0 (default), consecutive 8-row subtiles of A are
+    separated by k elements per row. When positive, they are separated by
+    a_k_stride elements per row so K-blocked callers can pass a 1D subview of
+    a full-K packed A buffer.
+    Requires A100 VLEN=1024, K%8=0 and N>=32. The caller must select a complete
+    tile within C.
   }];
   let arguments = (ins MemRefRankOf<[F16, F32], [2]>:$vd,
                        MemRefRankOf<[F16], [1]>:$vs1,
                        MemRefRankOf<[F16], [1]>:$vs2,
-                       Index:$row, Index:$column, I64Attr:$k, I64Attr:$n);
+                       Index:$row, Index:$column, I64Attr:$k, I64Attr:$n,
+                       DefaultValuedAttr<I64Attr, "8">:$tile_m,
+                       DefaultValuedAttr<I64Attr, "0">:$a_k_stride);
   let assemblyFormat = "$vd `,` $vs1 `,` $vs2 `,` $row `,` $column attr-dict `:` type($vd) `,` type($vs1) `,` type($vs2)";
 }
 
