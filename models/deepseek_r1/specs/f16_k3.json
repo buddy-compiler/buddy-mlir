@@ -23,5 +23,6 @@
     "1536x256",
     "1536x151936"
   ],
+  "ime_prefill_offline_pack": true,
   "prefill_optimize_silu": true
 }
