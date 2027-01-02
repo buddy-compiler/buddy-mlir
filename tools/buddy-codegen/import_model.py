@@ -1714,12 +1714,14 @@ def extract_quantized_weights(
                     weight_q = torch.clamp(
                         torch.round(tensor / scale), -8, 7
                     ).to(torch.int8)
+                    weight_q = weight_q.contiguous()
                     flat = weight_q.detach().numpy().reshape([-1])
                     int_parts.append(pack_int4_nibbles(flat))
                 else:
                     weight_i8 = torch.clamp(
                         torch.round(tensor / scale), -128, 127
                     ).to(torch.int8)
+                    weight_i8 = weight_i8.contiguous()
                     int_parts.append(weight_i8.detach().numpy().reshape([-1]))
             else:
                 if activation == "f16":
