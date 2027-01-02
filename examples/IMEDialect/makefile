@@ -2,6 +2,7 @@
 BUDDY_OPT := ../../build/bin/buddy-opt
 BUDDY_TRANSLATE := ../../build/bin/buddy-translate
 BUDDY_LLC := ../../build/bin/buddy-llc
+BUDDY_PYTHON_PACKAGES := ../../build/python_packages
 
 .DEFAULT_GOAL := all
 PYTHON ?= python3
@@ -13,7 +14,8 @@ A100_LOWER_FLAGS = -lower-linalg-to-ime="target=k3" -lower-ime="target=k3" \
 
 .PHONY: a100-ssa-object k3-dot-object
 a100-ssa-object:
-	$(PYTHON) generate_a100_tests.py $(A100_OUT)
+	PYTHONPATH=$(BUDDY_PYTHON_PACKAGES):$$PYTHONPATH \
+		$(PYTHON) generate_a100_tests.py $(A100_OUT)
 	$(BUDDY_TRANSLATE) -buddy-to-llvmir $(A100_OUT)/a100-kernels.mlir \
 		-o $(A100_OUT)/a100-kernels.ll
 	$(BUDDY_LLC) -mtriple=riscv64 -mcpu=spacemit-a100 -verify-machineinstrs \

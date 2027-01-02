@@ -17,6 +17,11 @@ config.name = "BUDDY"
 
 config.test_format = lit.formats.ShTest(execute_external=False)
 
+# The CMake option as a bool: the string "OFF" is true in Python.
+config.buddy_mlir_enable_python_packages = lit.util.pythonize_bool(
+    config.buddy_mlir_enable_python_packages
+)
+
 # suffixes: A list of file extensions to treat as test files.
 config.suffixes = [".mlir", ".c", ".cpp"]
 if config.buddy_mlir_enable_python_packages:
@@ -153,6 +158,8 @@ except (OSError, subprocess.SubprocessError):
 
 # Add the python path for both upstream MLIR and Buddy Compiler python packages.
 if config.buddy_mlir_enable_python_packages:
+    # For tests that use the packages but are not .py files.
+    config.available_features.add("buddy-python")
     llvm_config.with_environment(
         "PYTHONPATH",
         [
