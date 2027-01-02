@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import os
 import re
 import subprocess
@@ -446,20 +447,30 @@ def print_summary(
     success = sum(1 for r in rows if r["status"] == "success")
     failed = len(rows) - success
     total_kernel = 0.0
+    timed_cases = 0
     for result in rows:
+        if result["status"] != "success":
+            continue
         kernel_s, _ = parse_runner_stdout(result.get("stdout", ""))
-        if kernel_s:
-            total_kernel += float(kernel_s)
+        try:
+            elapsed = float(kernel_s)
+        except ValueError:
+            continue
+        if math.isfinite(elapsed) and elapsed >= 0:
+            total_kernel += elapsed
+            timed_cases += 1
     print(color("-" * 155, "2"))
     summary_status = color(
         f"{success}/{len(rows)} succeeded", "32;1" if failed == 0 else "31;1"
     )
-    total_iterations = len(rows) * max(1, iterations)
-    avg_kernel = total_kernel / total_iterations if total_iterations else 0.0
+    total_iterations = timed_cases * max(1, iterations)
+    avg_kernel = (
+        f"{total_kernel / total_iterations:.9f}" if total_iterations else ""
+    )
     print(
         f"summary: {summary_status}"
         f"{f', {failed} failed' if failed else ''}; "
-        f"avg kernel/iter {format_seconds(f'{avg_kernel:.9f}')}"
+        f"avg kernel/iter {format_seconds(avg_kernel)}"
     )
     print(f"csv: {color(str(csv_path), '36')}")
     failures = [r for r in rows if r["status"] != "success"]
