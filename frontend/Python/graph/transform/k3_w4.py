@@ -61,6 +61,7 @@ from buddy_mlir.dialects import (
     vector,
     vir,
 )
+from buddy_mlir.dialects import ime as ime_ops
 
 from .. import Graph
 from ..operation import (
@@ -4523,12 +4524,9 @@ def _gep(base, offset):
 
 def _vmadot_hp(ty, acc, a, b, scale):
     """ime.intr.vmadot.hp: acc + (a . b^T) * scale, fp16, 8 x 8 per block."""
-    return ir.Operation.create(
-        "ime.intr.vmadot.hp",
-        results=[_svec(4, ty.f16)],
-        operands=[acc, a, b, scale],
-        attributes={"group": ir.IntegerAttr.get(ty.i32, 0)},
-    ).result
+    return ime_ops.intr_vmadot_hp(
+        _svec(4, ty.f16), vd=acc, vs1=a, vs2=b, scales=scale, group=0
+    )
 
 
 def _svec(n, t):
@@ -5091,11 +5089,7 @@ def _attn_mma_fn(ty, name, emulate):
                 for j, acc in enumerate(sl.inner_iter_args):
                     bj = vector.ScalableExtractOp(v4h, bv, 4 * j).result
                     accs.append(
-                        ir.Operation.create(
-                            "ime.intr.vfmadot",
-                            results=[v4f],
-                            operands=[acc, av, bj],
-                        ).result
+                        ime_ops.intr_vfmadot(v4f, vd=acc, vs1=av, vs2=bj)
                     )
                 scf.YieldOp(accs)
             for j, acc in enumerate(sl.results):
