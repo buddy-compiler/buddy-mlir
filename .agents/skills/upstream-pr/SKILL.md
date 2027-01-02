@@ -21,6 +21,8 @@ description: Prepare a Buddy-MLIR commit and pull request - scope, tests, docs, 
    contract must fail without the change (check it).
 2. Formatting on the changed files only:
    `pre-commit run --files <changed files>`.
+   It does not check license headers: run the script of the `license-header`
+   skill on new files.
 3. Update the docs the change touches (`docs/*.md`), including numbers that
    the change makes stale.
 4. Do not commit the `llvm` submodule pointer, build directories, local
