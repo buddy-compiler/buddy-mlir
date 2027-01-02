@@ -188,6 +188,10 @@ if config.buddy_mlir_enable_python_packages:
                 if name.startswith("__init__.") and name.endswith(".pyc"):
                     os.remove(os.path.join(pycache_dir, name))
 
+# Tests that use the buddy_mlir Python package but are not .py files.
+if os.path.isdir(os.path.join(config.buddy_python_packages_dir, "buddy_mlir")):
+    config.available_features.add("buddy-python")
+
 if config.buddy_enable_opencv == "ON":
     tools.append("buddy-image-container-test")
 

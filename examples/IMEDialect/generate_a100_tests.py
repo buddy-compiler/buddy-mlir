@@ -23,63 +23,53 @@ The generated pointer ABI permits linking with a baseline scalar C runner.
 import argparse
 from pathlib import Path
 
+from buddy_mlir import ir
+from buddy_mlir.dialects import ime, llvm
+
 
 def vector(lanes, element):
-    return f"vector<[{lanes}]x{element}>"
+    return ir.VectorType.get([lanes], element, scalable=[True])
 
 
 def generate(directory):
+    """Write a100-kernels.mlir and a100-kernels.h to the directory."""
     directory.mkdir(parents=True, exist_ok=True)
-    kernels = []
+    module = ir.Module.create()
+    pointer = llvm.PointerType.get()
+    signature = ir.TypeAttr.parse("!llvm.func<void (ptr, ptr, ptr, ptr)>")
     declarations = []
     entries = []
 
     def kernel(op, kind, sign, sew, imm, a_type, b_type, c_type, p_type=None):
         name = f"a100_{op.replace('.', '_')}_{sew}_{imm}"
-        lines = [
-            f"llvm.func @{name}(%out: !llvm.ptr, %ap: !llvm.ptr, "
-            "%bp: !llvm.ptr, %pp: !llvm.ptr) {",
-            f"  %a = llvm.load %ap : !llvm.ptr -> {a_type}",
-            f"  %b = llvm.load %bp : !llvm.ptr -> {b_type}",
-        ]
-        args, types = ["%a", "%b"], [a_type, b_type]
-        if kind in ("DOT", "FP", "HP", "SP"):
-            lines.append(f"  %c = llvm.load %out : !llvm.ptr -> {c_type}")
-            args.insert(0, "%c")
-            types.insert(0, c_type)
-        if p_type:
-            lines.append(f"  %p = llvm.load %pp : !llvm.ptr -> {p_type}")
-            args.append("%p")
-            types.append(p_type)
-        attr = f" {{group = {imm} : i32}}" if p_type else ""
-        if kind == "PACK":
-            attr = f" {{block = {imm} : i32}}"
-        lines.append(
-            f'  %r = "ime.intr.{op}"({", ".join(args)}){attr} : '
-            f"({', '.join(types)}) -> {c_type}"
+        # ime.intr.vmadot.hp is ime.intr_vmadot_hp(type, c, a, b, p, group).
+        build = getattr(ime, f"intr_{op.replace('.', '_')}")
+        with ir.InsertionPoint(module.body):
+            function = llvm.func(name, signature)
+        entry = function.regions[0].blocks.append(
+            *[pointer] * 4, arg_locs=[ir.Location.unknown()] * 4
         )
-        if kind != "PACK":
-            args[0] = "%r"
-            lines.append(
-                f'  %r2 = "ime.intr.{op}"({", ".join(args)}){attr} : '
-                f"({', '.join(types)}) -> {c_type}"
-            )
-        lines.extend(
-            [
-                f"  llvm.store %{'r' if kind == 'PACK' else 'r2'}, "
-                f"%out : {c_type}, !llvm.ptr",
-                "  llvm.return",
-                "}",
-            ]
-        )
-        kernels.append("\n".join(lines))
+        with ir.InsertionPoint(entry):
+            out, ap, bp, pp = entry.arguments
+            a, b = llvm.load(a_type, ap), llvm.load(b_type, bp)
+            if kind == "PACK":
+                result = build(c_type, a, b, block=imm)
+            else:
+                result = llvm.load(c_type, out)
+                extra = [llvm.load(p_type, pp), imm] if p_type else []
+                for _ in range(2):
+                    result = build(c_type, result, a, b, *extra)
+            llvm.store(result, out)
+            llvm.return_()
         declarations.append(
             f"extern void {name}(void *, const void *, const void *, const void *);"
         )
         entries.append(f'  {{"{op}", {kind}, {sign}, {sew}, {imm}, {name}}},')
 
-    i8, i8_pair = vector(8, "i8"), vector(16, "i8")
-    i32, f16, f32 = vector(4, "i32"), vector(4, "f16"), vector(4, "f32")
+    integer = ir.IntegerType.get_signless
+    i8, i8_pair = vector(8, integer(8)), vector(16, integer(8))
+    i32 = vector(4, integer(32))
+    f16, f32 = vector(4, ir.F16Type.get()), vector(4, ir.F32Type.get())
     for sign, suffix in enumerate(("", "u", "su", "us")):
         kernel(f"vmadot{suffix}", "DOT", sign, 8, 0, i8, i8, i32)
         for imm in range(8):
@@ -95,16 +85,17 @@ def generate(directory):
             widths = (8,)
         for sew in widths:
             wide = op in ("vpack", "vupack")
-            a_type = vector(64 // sew, f"i{sew}")
-            c_type = vector(128 // sew, f"i{sew}")
+            a_type = vector(64 // sew, integer(sew))
+            c_type = vector(128 // sew, integer(sew))
             if not wide:
-                a_type = vector(32 // sew, f"i{2 * sew}")
-                c_type = vector(64 // sew, f"i{sew}")
+                a_type = vector(32 // sew, integer(2 * sew))
+                c_type = vector(64 // sew, integer(sew))
             if op.endswith("4"):
                 a_type = c_type = i8
             for imm in range(4):
                 kernel(op, "PACK", 0, sew, imm, a_type, a_type, c_type)
-    (directory / "a100-kernels.mlir").write_text("\n\n".join(kernels) + "\n")
+    module.operation.verify()
+    (directory / "a100-kernels.mlir").write_text(str(module))
     header = "\n".join(declarations)
     header += "\nstatic const struct Entry tests[] = {\n"
     header += "\n".join(entries) + "\n};\n"
@@ -114,4 +105,5 @@ def generate(directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    generate(parser.parse_args().directory)
+    with ir.Context(), ir.Location.unknown():
+        generate(parser.parse_args().directory)
