@@ -315,7 +315,7 @@ For the full source code, please check [batchmatmul-vectorization.mlir](../examp
 2. In CMakeLists.txt in the current file directory, add the source files to the corresponding libraries.
 
    ```cmake
-   // CMakeLists.txt
+   # CMakeLists.txt
 
    add_mlir_library(MatMulOptimization
    ...
@@ -388,7 +388,7 @@ linalg-batchmatmul-f32-run:
 1. In CMakeLists.txt, add a custom compilation command to generate the target file (`add_custom_command`), compile the MLIR source code, and encapsulate the generated arithmetic as a static library (`add_library`), and link to the executable target afterwards.
 
    ```cmake
-   // CMakeLists.txt
+   # CMakeLists.txt
 
    add_custom_command(OUTPUT batch_matmul_vectorization.o
      COMMAND cat ${BUDDY_SOURCE_DIR}/benchmarks/DeepLearning/Ops/BatchMatMulOp/BatchMatMul.mlir |
@@ -594,7 +594,7 @@ linalg-batchmatmul-f32-run:
 4. Add a subdirectory to CMakeLists.txt in the parent folder, and add case information for the corresponding Op to README.md in the `DeepLearning` folder.
 
    ```cmake
-   // CMakeLists.txt
+   # CMakeLists.txt
 
    ...
    add_subdirectory(BatchMatMulOp)
