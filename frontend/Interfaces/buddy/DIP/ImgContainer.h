@@ -603,7 +603,7 @@ bool Image<T, N>::decodePNG(const std::vector<uint8_t> &fileData) {
       size_t colorStride = this->height * this->width;
 
       // Gray->RGB
-      if (colorType & PNG_COLOR_TYPE_GRAY)
+      if (!(colorType & PNG_COLOR_MASK_COLOR))
         png_set_gray_to_rgb(png_ptr);
 
       // Update reading setting

@@ -22,6 +22,18 @@
 
 #include <buddy/DIP/ImgContainer.h>
 
+// Print every stored value, one image row per line, channel by channel.
+static void printPixels(dip::Image<float, 4> &image) {
+  size_t width = image.getWidth();
+  size_t rows = image.getSizes()[1] * image.getHeight();
+  for (size_t i = 0; i < rows; ++i) {
+    fprintf(stderr, "row:");
+    for (size_t j = 0; j < width; ++j)
+      fprintf(stderr, " %.4f", image.getData()[i * width + j]);
+    fprintf(stderr, "\n");
+  }
+}
+
 int main() {
   // Default Gray Scale
   dip::Image<float, 4> pngGrayDefault(
@@ -77,6 +89,41 @@ int main() {
   fprintf(stderr, "%d\n", pngRGBNorm.getBitDepth());
   // CHECK: 0.5647
   fprintf(stderr, "%f\n", pngRGBNorm.getData()[0]);
+
+  // Gray Scale file loaded as RGB: all channels hold the gray values.
+  dip::Image<float, 4> pngGrayAsRGB(
+      "../../../../tests/Interface/core/TestGrayImage.png", dip::DIP_RGB);
+  // CHECK: row: 15.0000 30.0000 45.0000 60.0000
+  // CHECK-NEXT: row: 75.0000 90.0000 105.0000 120.0000
+  // CHECK-NEXT: row: 135.0000 150.0000 165.0000 180.0000
+  // CHECK-NEXT: row: 195.0000 210.0000 225.0000 240.0000
+  // CHECK-NEXT: row: 15.0000 30.0000 45.0000 60.0000
+  // CHECK-NEXT: row: 75.0000 90.0000 105.0000 120.0000
+  // CHECK-NEXT: row: 135.0000 150.0000 165.0000 180.0000
+  // CHECK-NEXT: row: 195.0000 210.0000 225.0000 240.0000
+  // CHECK-NEXT: row: 15.0000 30.0000 45.0000 60.0000
+  // CHECK-NEXT: row: 75.0000 90.0000 105.0000 120.0000
+  // CHECK-NEXT: row: 135.0000 150.0000 165.0000 180.0000
+  // CHECK-NEXT: row: 195.0000 210.0000 225.0000 240.0000
+  printPixels(pngGrayAsRGB);
+
+  // Gray Scale file loaded as RGB + Normalization
+  dip::Image<float, 4> pngGrayAsRGBNorm(
+      "../../../../tests/Interface/core/TestGrayImage.png", dip::DIP_RGB,
+      true /* norm */);
+  // CHECK: row: 0.0588 0.1176 0.1765 0.2353
+  // CHECK-NEXT: row: 0.2941 0.3529 0.4118 0.4706
+  // CHECK-NEXT: row: 0.5294 0.5882 0.6471 0.7059
+  // CHECK-NEXT: row: 0.7647 0.8235 0.8824 0.9412
+  // CHECK-NEXT: row: 0.0588 0.1176 0.1765 0.2353
+  // CHECK-NEXT: row: 0.2941 0.3529 0.4118 0.4706
+  // CHECK-NEXT: row: 0.5294 0.5882 0.6471 0.7059
+  // CHECK-NEXT: row: 0.7647 0.8235 0.8824 0.9412
+  // CHECK-NEXT: row: 0.0588 0.1176 0.1765 0.2353
+  // CHECK-NEXT: row: 0.2941 0.3529 0.4118 0.4706
+  // CHECK-NEXT: row: 0.5294 0.5882 0.6471 0.7059
+  // CHECK-NEXT: row: 0.7647 0.8235 0.8824 0.9412
+  printPixels(pngGrayAsRGBNorm);
 
   return 0;
 }
