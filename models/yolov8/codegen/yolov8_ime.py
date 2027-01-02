@@ -78,6 +78,17 @@ from buddy.compiler.graph.operation import (
     SplitOp,
     UnsafeIndexOp,
 )
+from buddy_mlir import ir
+from buddy_mlir.dialects import (
+    arith,
+    func,
+    ime,
+    llvm,
+    math,
+    memref,
+    scf,
+    vector,
+)
 
 # Pixels a tile may read past the end of its row: up to 8 pixel blocks plus
 # the filter width (stride 2: in a column-parity half of twice the row).
@@ -92,6 +103,7 @@ REG_MAX = 16  # the DFL bins of a box side
 # from the cache in ~40 ns when 3 or 4 cores of its cluster load.
 TCM_BYTES = 704 * 1024
 TCM_REGIONS = 4
+TCM_PAIR, TCM_HERE = "buddy_spacemit_tcm_pair", "buddy_spacemit_tcm_here"
 
 
 def slack_rows(w: int) -> int:
@@ -227,308 +239,300 @@ def pack_conv(conv: Conv, w: numpy.ndarray, b: numpy.ndarray):
 
 
 # ---------------------------------------------------------------------------
-# MLIR text of the kernels
+# MLIR of the kernels
 # ---------------------------------------------------------------------------
 
-F16 = "f16"
-VH = "vector<[4]xf16>"  # one register: an 8 x 8 fp16 operand
-VF = "vector<[4]xf32>"  # a register pair: an 8 x 8 f32 accumulator
-VI = "vector<[4]xi64>"  # 64 byte offsets
-VM = "vector<[4]xi1>"
-PTR = "!llvm.ptr"
+# The types are built once, in the context of all the kernels.
+LOC = ir.Location.unknown(ir.Context())
+with LOC:
+    PTR, INDEX = llvm.PointerType.get(), ir.IndexType.get()
+    I1, I32, I64 = (ir.IntegerType.get_signless(n) for n in (1, 32, 64))
+    F16, F32 = ir.F16Type.get(), ir.F32Type.get()
+
+
+def _vec(n, elt, scalable=True):
+    """vector<[n] x elt>, or vector<n x elt>"""
+    return ir.VectorType.get([n], elt, scalable=[scalable], loc=LOC)
+
+
+VH = _vec(4, F16)  # one register: an 8 x 8 fp16 operand
+VF = _vec(4, F32)  # a register pair: an 8 x 8 f32 accumulator
+VN = _vec(4, I32)  # the integers of a VF
+VI = _vec(4, I64)  # 64 byte offsets
+VM = _vec(4, I1)
+VH8, VM8 = _vec(32, F16), _vec(32, I1)  # 8 registers: 512 fp16
+PIXEL = _vec(8, F16, scalable=False)  # the 8 channels of a block
 
 
 def _memref(shape, elt, dynamic_layout=True):
-    dims = "x".join(str(d) for d in shape)
     if not dynamic_layout:
-        return f"memref<{dims}x{elt}>"
-    strides = ", ".join("?" for _ in shape)
-    return f"memref<{dims}x{elt}, strided<[{strides}], offset: ?>>"
+        return ir.MemRefType.get(shape, elt)
+    dynamic = ir.ShapedType.get_dynamic_stride_or_offset()
+    layout = ir.StridedLayoutAttr.get(dynamic, [dynamic] * len(shape))
+    return ir.MemRefType.get(shape, elt, layout)
 
 
-def _lit(value, ty):
-    if ty in ("f16", "f32"):
-        return value if isinstance(value, str) else repr(float(value))
-    if ty == "i1":
-        return "true" if value else "false"
-    return str(int(value))
+def _attr(value, ty):
+    if isinstance(ty, (ir.F16Type, ir.F32Type)):
+        return ir.FloatAttr.get(ty, float(value))
+    return ir.IntegerAttr.get(ty, int(value))
 
 
 class _Body:
-    """The lines of one function body, with fresh SSA names and constants
-    hoisted to the entry block."""
+    """Builds one function of `module` with the MLIR Python bindings. Ops go
+    to the innermost open region, constants to the entry of the function. A
+    context manager: it closes the regions that are open at its end."""
 
-    def __init__(self):
-        self.lines = []
-        self.consts = {}
-        self.const_lines = []
-        self.n = 0
-        self.indent = 2
+    def __init__(self, module):
+        self.module = module
+        self.open = []  # the insertion point of each open region
+        self.entry, self.consts, self.last_const = None, {}, None
 
-    def fresh(self, hint="v"):
-        self.n += 1
-        return f"%{hint}{self.n}"
+    def __enter__(self):
+        return self
 
-    def emit(self, text):
-        self.lines.append(" " * self.indent + text)
+    def __exit__(self, *_):
+        while self.open:
+            self._leave()
 
-    def op(self, text, hint="v"):
-        name = self.fresh(hint)
-        self.emit(f"{name} = {text}")
-        return name
+    def _enter(self, block):
+        self.open.append(ir.InsertionPoint(block))
+        self.open[-1].__enter__()
+
+    def _leave(self):
+        self.open.pop().__exit__(None, None, None)
+
+    def func(self, name, inputs, result):
+        """Starts the function; returns its arguments."""
+        ty = ir.FunctionType.get(inputs, [result])
+        ip = ir.InsertionPoint(self.module.body)
+        fn = func.FuncOp(name, ty, ip=ip)
+        fn.attributes["llvm.emit_c_interface"] = ir.UnitAttr.get()
+        self.entry = fn.add_entry_block()
+        self._enter(self.entry)
+        return list(self.entry.arguments)
+
+    def ret(self, value):
+        func.ReturnOp([value])
+        self._leave()
+
+    def _at_entry(self, key, make):
+        """The op make(ip) at the entry, once per key."""
+        if key not in self.consts:
+            if self.last_const is None:
+                ip = ir.InsertionPoint.at_block_begin(self.entry)
+            else:
+                ip = ir.InsertionPoint.after(self.last_const)
+            self.last_const = make(ip)
+            self.consts[key] = self.last_const.result
+        return self.consts[key]
 
     def const(self, value, ty):
         """A constant: a scalar, a splat vector, or (a list) a dense one."""
-        key = (repr(value), ty)
-        if key not in self.consts:
-            name = f"%k{len(self.consts)}"
-            if ty.startswith("vector"):
-                elt = ty.rsplit("x", 1)[1].rstrip(">")
-                if isinstance(value, list):
-                    lit = "[" + ", ".join(_lit(v, elt) for v in value) + "]"
-                else:
-                    lit = _lit(value, elt)
-                text = f"dense<{lit}> : {ty}"
-            else:
-                text = f"{_lit(value, ty)} : {ty}"
-            self.const_lines.append(f"  {name} = arith.constant {text}")
-            self.consts[key] = name
-        return self.consts[key]
+        if not isinstance(ty, ir.VectorType):
+            attr = _attr(value, ty)
+        elif isinstance(value, list):
+            values = [_attr(v, ty.element_type) for v in value]
+            attr = ir.DenseElementsAttr.get(values, ty)
+        else:
+            splat = _attr(value, ty.element_type)
+            attr = ir.DenseElementsAttr.get_splat(ty, splat)
+        return self._at_entry(
+            (repr(value), ty), lambda ip: arith.ConstantOp(ty, attr, ip=ip)
+        )
 
     def const_poison(self, ty):
-        key = ("poison", ty)
-        if key not in self.consts:
-            name = f"%k{len(self.consts)}"
-            self.const_lines.append(f"  {name} = llvm.mlir.poison : {ty}")
-            self.consts[key] = name
-        return self.consts[key]
+        return self._at_entry(
+            ("poison", ty), lambda ip: llvm.PoisonOp(ty, ip=ip)
+        )
 
     # i64 / index arithmetic -------------------------------------------------
     def i(self, v):
-        return self.const(int(v), "i64") if isinstance(v, int) else v
+        return self.const(v, I64) if isinstance(v, int) else v
 
     def x(self, v):
-        return self.const(int(v), "index") if isinstance(v, int) else v
+        return self.const(v, INDEX) if isinstance(v, int) else v
 
-    def arith(self, opname, a, b, ty="i64"):
-        if ty == "i64":
-            a, b = self.i(a), self.i(b)
-        elif ty == "index":
-            a, b = self.x(a), self.x(b)
-        return self.op(f"arith.{opname} {a}, {b} : {ty}")
-
-    def add(self, a, b, ty="i64"):
+    def add(self, a, b):
         if isinstance(b, int) and b == 0:
-            return self.i(a) if ty == "i64" else self.x(a)
-        return self.arith("addi", a, b, ty)
+            return self.i(a)
+        return arith.addi(self.i(a), self.i(b))
 
     def sub(self, a, b):
-        return self.arith("subi", a, b)
+        return arith.subi(self.i(a), self.i(b))
 
-    def mul(self, a, b, ty="i64"):
+    def mul(self, a, b):
         if isinstance(b, int) and b == 1:
-            return self.i(a) if ty == "i64" else self.x(a)
-        return self.arith("muli", a, b, ty)
+            return self.i(a)
+        return arith.muli(self.i(a), self.i(b))
 
     def cmp(self, pred, a, b):
-        return self.op(f"arith.cmpi {pred}, {self.i(a)}, {self.i(b)} : i64")
+        pred = getattr(arith.CmpIPredicate, pred)
+        return arith.cmpi(pred, self.i(a), self.i(b))
 
     def to_i64(self, v):
-        return self.op(f"arith.index_cast {v} : index to i64")
+        return arith.index_cast(I64, v)
 
     def to_index(self, v):
-        return self.op(f"arith.index_cast {v} : i64 to index")
+        return arith.index_cast(INDEX, v)
 
     def gep(self, p, off):
         if isinstance(off, int) and off == 0:
             return p
-        off = self.i(off)
-        return self.op(
-            f"llvm.getelementptr {p}[{off}] : ({PTR}, i64) -> {PTR}, i8", "p"
-        )
+        dynamic = [-(2**31)]  # one index, a value
+        i8 = ir.IntegerType.get_signless(8)
+        return llvm.getelementptr(PTR, p, [self.i(off)], dynamic, i8, 0)
 
     def load(self, p, ty, align=2):
-        return self.op(f"llvm.load {p} <alignment = {align}> : {PTR} -> {ty}")
+        return llvm.load(ty, p, alignment=align)
 
-    def store(self, v, p, ty, align=2):
-        self.emit(f"llvm.store {v}, {p} <alignment = {align}> : {ty}, {PTR}")
+    def store(self, v, p, align=2):
+        llvm.store(v, p, alignment=align)
 
-    def masked_load(self, p, mask, ty, mty, align=2):
-        return self.op(
-            f"llvm.intr.masked.load({p}, {mask}), alignment({align}) : "
-            f"({PTR}, {mty}) -> {ty}"
-        )
+    def masked_load(self, p, mask, ty, align=2):
+        return llvm.intr_masked_load(ty, p, mask, alignment=align)
 
-    def masked_store(self, v, p, mask, ty, mty, align=2):
-        self.emit(
-            f"llvm.intr.masked.store({v}, {p}, {mask}), alignment({align}) : "
-            f"{ty}, {mty} into {PTR}"
-        )
+    def masked_store(self, v, p, mask, align=2):
+        llvm.intr_masked_store(v, p, mask, alignment=align)
 
-    def scatter(self, v, p, offs, mask, ty):
+    def intrinsic(self, name, args, result=None):
+        return llvm.call_intrinsic(result, name, args, [], [])
+
+    def scatter(self, v, p, offs, mask):
         """Unordered indexed store (vsuxei) of the lanes of v at p + offs[i]
         (bytes) where mask; llvm.masked.scatter would be ordered (vsoxei),
         several times slower on the A100."""
-        self.emit(
-            f'llvm.call_intrinsic "llvm.riscv.vsuxei.mask"({v}, {p}, {offs}, '
-            f"{mask}, {self.i(-1)}) : ({ty}, {PTR}, {VI}, {VM}, i64) -> ()"
-        )
+        args = [v, p, offs, mask, self.i(-1)]
+        self.intrinsic("llvm.riscv.vsuxei.mask", args)
 
-    def prefix_mask(self, n, mty=VM):
+    def call(self, name, *args):
+        """Calls an i64 function of i64 arguments."""
+        return func.CallOp([I64], name, [self.i(a) for a in args]).result
+
+    def prefix_mask(self, n):
         """The mask of the first n (i64) lanes."""
-        return self.op(f"vector.create_mask {self.to_index(n)} : {mty}")
+        return vector.create_mask(VM, [self.to_index(n)])
 
-    def ptr_of(self, mem, mtype, rank, elt_bytes):
+    def alloc(self, ty):
+        return memref.alloc(ty, [], [], alignment=128)
+
+    def ptr_of(self, mem, elt_bytes):
         """The address of element 0 of a memref (aligned pointer + offset)."""
-        base = self.op(
-            f"memref.extract_aligned_pointer_as_index {mem} : {mtype} -> index"
-        )
-        res = ", ".join(["index"] * (1 + 2 * rank))
-        elt = mtype.split("x")[-1].split(",")[0].rstrip(">")
-        name = self.fresh("md")
-        self.emit(
-            f"%mb{self.n}, {name}, %ms{self.n}:{rank}, %mt{self.n}:{rank} = "
-            f"memref.extract_strided_metadata {mem} : {mtype} -> "
-            f"memref<{elt}>, {res}"
-        )
-        off = self.mul(name, elt_bytes, "index")
-        addr = self.to_i64(self.add(base, off, "index"))
-        return self.op(f"llvm.inttoptr {addr} : i64 to {PTR}", "p")
+        base = memref.extract_aligned_pointer_as_index(mem)
+        offset = memref.ExtractStridedMetadataOp(mem).offset
+        off = arith.muli(offset, self.x(elt_bytes))
+        return llvm.inttoptr(PTR, self.to_i64(arith.addi(base, off)))
 
     # structure ------------------------------------------------------------
     def open_if(self, cond):
-        self.emit(f"scf.if {cond} {{")
-        self.indent += 2
+        self._enter(scf.IfOp(cond).then_block)
 
-    def open_for(self, lo, hi, step=1):
-        """An scf.for over [lo, hi); returns the i64 induction variable."""
-        iv = self.fresh("i")
-        self.emit(
-            f"scf.for {iv} = {self.x(lo)} to {self.x(hi)} step {self.x(step)} {{"
-        )
-        self.indent += 2
-        return self.to_i64(iv)
+    def open_loop(self, n, inits=()):
+        """An scf.for over [0, n) with iteration arguments, which
+        close(values) yields; returns (i64 iv, arguments, results)."""
+        op = scf.ForOp(self.x(0), self.x(n), self.x(1), list(inits))
+        self._enter(op.body)
+        iv = self.to_i64(op.induction_variable)
+        return iv, list(op.inner_iter_args), list(op.results)
+
+    def open_for(self, n):
+        """An scf.for over [0, n); returns the i64 induction variable."""
+        return self.open_loop(n)[0]
 
     def open_parallel(self, n):
         """An scf.parallel over [0, n) (the threads); returns the i64 iv."""
-        iv = self.fresh("it")
-        self.emit(
-            f"scf.parallel ({iv}) = ({self.x(0)}) to ({self.x(n)}) step "
-            f"({self.x(1)}) {{"
-        )
-        self.indent += 2
-        return self.to_i64(iv)
+        lo, hi, step = self.x(0), self.x(n), self.x(1)
+        op = scf.ParallelOp([], [lo], [hi], [step], [])
+        block = op.regions[0].blocks.append(INDEX, arg_locs=[LOC])
+        self._enter(block)
+        return self.to_i64(block.arguments[0])
 
-    def close(self, parallel=False):
+    def close(self, values=(), parallel=False):
         if parallel:
-            self.emit("scf.reduce")
-        self.indent -= 2
-        self.emit("}")
+            scf.ReduceOp([], 0)
+        else:
+            scf.YieldOp(list(values))
+        self._leave()
 
     def divmod(self, v, d):
-        q = self.op(f"arith.divui {v}, {self.i(d)} : i64")
-        r = self.op(f"arith.remui {v}, {self.i(d)} : i64")
-        return q, r
-
-    def text(self):
-        return "\n".join(self.const_lines + self.lines)
+        return arith.divui(v, self.i(d)), arith.remui(v, self.i(d))
 
 
-def _func(name, args, result, body: _Body):
-    sig = ", ".join(f"{n}: {t}" for n, t in args)
-    return (
-        f"func.func @{name}({sig}) -> {result} "
-        f"attributes {{llvm.emit_c_interface}} {{\n{body.text()}\n}}\n"
-    )
-
-
-def _vec_types(vf):
-    """(float, int32, mask) vector types of the f32 vector type vf."""
-    lanes = vf[len("vector<") :].rsplit("x", 1)[0]
-    return vf, f"vector<{lanes}xi32>", f"vector<{lanes}xi1>"
-
-
-def _exp(f: _Body, z, vf=VF):
+def _exp(f: _Body, z):
     """exp(z) on f32 vectors (z clamped to [-87, 87]): 2^n * p(r), p a
     degree 5 Taylor polynomial on |r| <= ln(2) / 2 (relative error 3e-6,
     the results go to fp16 or into normalized sums)."""
-    _, vi, _ = _vec_types(vf)
-    z = f.op(f"arith.maxnumf {z}, {f.const(-87.0, vf)} : {vf}")
-    z = f.op(f"arith.minnumf {z}, {f.const(87.0, vf)} : {vf}")
-    t = f.op(f"arith.mulf {z}, {f.const(1.4426950408889634, vf)} : {vf}")
+    z = arith.maxnumf(z, f.const(-87.0, VF))
+    z = arith.minnumf(z, f.const(87.0, VF))
+    t = arith.mulf(z, f.const(1.4426950408889634, VF))
     # Round to nearest even through the f32 mantissa (|t| < 2^22).
-    magic = f.const(12582912.0, vf)
-    nf = f.op(f"arith.addf {t}, {magic} : {vf}")
-    nf = f.op(f"arith.subf {nf}, {magic} : {vf}")
-    r = f.op(f"math.fma {nf}, {f.const(-0.6931471805599453, vf)}, {z} : {vf}")
+    magic = f.const(12582912.0, VF)
+    nf = arith.addf(t, magic)
+    nf = arith.subf(nf, magic)
+    r = math.fma(nf, f.const(-0.6931471805599453, VF), z)
     coeffs = [1.0 / 120, 1.0 / 24, 1.0 / 6, 0.5, 1.0, 1.0]
-    p = f.const(coeffs[0], vf)
+    p = f.const(coeffs[0], VF)
     for c in coeffs[1:]:
-        p = f.op(f"math.fma {p}, {r}, {f.const(c, vf)} : {vf}")
-    n = f.op(f"arith.fptosi {nf} : {vf} to {vi}")
-    n = f.op(f"arith.addi {n}, {f.const(127, vi)} : {vi}")
-    n = f.op(f"arith.shli {n}, {f.const(23, vi)} : {vi}")
-    sc = f.op(f"arith.bitcast {n} : {vi} to {vf}")
-    return f.op(f"arith.mulf {p}, {sc} : {vf}")
+        p = math.fma(p, r, f.const(c, VF))
+    n = arith.fptosi(VN, nf)
+    n = arith.addi(n, f.const(127, VN))
+    n = arith.shli(n, f.const(23, VN))
+    sc = arith.bitcast(VF, n)
+    return arith.mulf(p, sc)
 
 
-def _recip(f: _Body, d, vf=VF):
+def _recip(f: _Body, d):
     """1 / d (d >= 1 here): vfrec7 (7 bits) and two Newton steps (vfdiv
     costs 27 ns at LMUL 2 on the A100, 10 multiplies)."""
-    r = f.op(
-        f'llvm.call_intrinsic "llvm.riscv.vfrec7"({f.const_poison(vf)}, {d}, '
-        f"{f.i(7)}, {f.i(-1)}) : ({vf}, {vf}, i64, i64) -> {vf}"
-    )
-    two = f.const(2.0, vf)
+    args = [f.const_poison(VF), d, f.i(7), f.i(-1)]
+    r = f.intrinsic("llvm.riscv.vfrec7", args, VF)
+    two = f.const(2.0, VF)
     for _ in range(2):
-        e = f.op(
-            f"math.fma {d}, {f.op(f'arith.negf {r} : {vf}')}, {two} : {vf}"
-        )
-        r = f.op(f"arith.mulf {r}, {e} : {vf}")
+        e = math.fma(d, arith.negf(r), two)
+        r = arith.mulf(r, e)
     return r
 
 
-def _sigmoid(f: _Body, v, vf=VF):
-    e = _exp(f, f.op(f"arith.negf {v} : {vf}"), vf)
-    return _recip(f, f.op(f"arith.addf {e}, {f.const(1.0, vf)} : {vf}"), vf)
+def _sigmoid(f: _Body, v):
+    e = _exp(f, arith.negf(v))
+    return _recip(f, arith.addf(e, f.const(1.0, VF)))
 
 
-def _silu(f: _Body, v, vf=VF):
+def _silu(f: _Body, v):
     """v * sigmoid(v)."""
-    return f.op(f"arith.mulf {v}, {_sigmoid(f, v, vf)} : {vf}")
+    return arith.mulf(v, _sigmoid(f, v))
 
 
-def _interleaved(f: _Body, gens):
+def _interleaved(gens):
     """Emit the independent instruction sequences of the callables gens one
     instruction of each in turn; returns their results."""
+    block = ir.InsertionPoint.current.block
+    start = len(list(block.operations))
     parts, results = [], []
     for gen in gens:
-        start = len(f.lines)
         results.append(gen())
-        parts.append(f.lines[start:])
-        del f.lines[start:]
+        ops = list(block.operations)[start:]
+        parts.append(ops)
+        start += len(ops)
     for i in range(max(len(p) for p in parts)):
         for p in parts:
             if i < len(p):
-                f.lines.append(p[i])
+                block.append(p[i])  # moves it to the end
     return results
 
 
 def _zero_rows(f: _Body, p, first_px, last_px):
     """Zero the pixels [first_px, last_px) at p (16 bytes each), 64 at a
     time."""
-    zero = f.const(0.0, "vector<[32]xf16>")
+    zero = f.const(0.0, VH8)
     n = last_px - first_px
     for off in range(0, n * 16, 1024):
         q = f.gep(p, first_px * 16 + off)
         if n * 16 - off >= 1024:
-            f.store(zero, q, "vector<[32]xf16>")
+            f.store(zero, q)
         else:
-            mty = "vector<[32]xi1>"
-            mask = f.op(
-                f"vector.create_mask {f.x((n * 16 - off) // 2)} : {mty}"
-            )
-            f.masked_store(zero, q, mask, "vector<[32]xf16>", mty)
+            mask = vector.create_mask(VM8, [f.x((n * 16 - off) // 2)])
+            f.masked_store(zero, q, mask)
 
 
 def _border(f: _Body, out_p, blk, y, h, w, rows):
@@ -538,9 +542,9 @@ def _border(f: _Body, out_p, blk, y, h, w, rows):
     wp = w + 2
     bp = f.gep(out_p, f.mul(blk, rows * wp * 16))
     rowp = f.gep(bp, f.mul(f.add(y, 1), wp * 16))
-    z8 = f.const(0.0, "vector<8xf16>")
-    f.store(z8, rowp, "vector<8xf16>")
-    f.store(z8, f.gep(rowp, (w + 1) * 16), "vector<8xf16>")
+    z8 = f.const(0.0, PIXEL)
+    f.store(z8, rowp)
+    f.store(z8, f.gep(rowp, (w + 1) * 16))
     f.open_if(f.cmp("eq", y, 0))
     _zero_rows(f, bp, 0, wp)
     f.close()
@@ -557,30 +561,26 @@ def _flat_epilogue(f: _Body, c: Conv, loop_res, nt, qt, q0, op, rp):
     mb, nb = c.mb, c.nb
     rows, wp = c.out_shape[1], c.out_shape[2]
     w, h = c.wout, c.hout
-    vi = "vector<[4]xi32>"
     zero = f.const(0.0, VF)
-    jv = f.op(f"llvm.intr.stepvector : {vi}")
-    jv = f.op(f"arith.shrui {jv}, {f.const(3, vi)} : {vi}")
+    jv = llvm.intr_stepvector(VN)
+    jv = arith.shrui(jv, f.const(3, VN))
     valid = []
     for m in range(mb):
         # Pixels q .. q + 7 of the tile: row y0 from column x0, at most one
         # row boundary (w + 2 > 8).
         q = f.add(q0, 8 * m)
         y0, x0 = f.divmod(q, wp)
-        x0v = f.op(
-            f"vector.broadcast {f.op(f'arith.trunci {x0} : i64 to i32')} : "
-            f"i32 to {vi}"
-        )
-        xv = f.op(f"arith.addi {jv}, {x0v} : {vi}")
-        in1 = f.op(f"arith.cmpi ult, {xv}, {f.const(w, vi)} : {vi}")
-        wr1 = f.op(f"arith.cmpi uge, {xv}, {f.const(wp, vi)} : {vi}")
-        wr2 = f.op(f"arith.cmpi ult, {xv}, {f.const(wp + w, vi)} : {vi}")
-        in2 = f.op(f"arith.andi {wr1}, {wr2} : {VM}")
-        row1 = f.op(f"vector.broadcast {f.cmp('ult', y0, h)} : i1 to {VM}")
-        row2 = f.op(f"vector.broadcast {f.cmp('ult', y0, h - 1)} : i1 to {VM}")
-        in1 = f.op(f"arith.andi {in1}, {row1} : {VM}")
-        in2 = f.op(f"arith.andi {in2}, {row2} : {VM}")
-        valid.append(f.op(f"arith.ori {in1}, {in2} : {VM}"))
+        x0v = vector.broadcast(VN, arith.trunci(I32, x0))
+        xv = arith.addi(jv, x0v)
+        in1 = arith.cmpi(arith.CmpIPredicate.ult, xv, f.const(w, VN))
+        wr1 = arith.cmpi(arith.CmpIPredicate.uge, xv, f.const(wp, VN))
+        wr2 = arith.cmpi(arith.CmpIPredicate.ult, xv, f.const(wp + w, VN))
+        in2 = arith.andi(wr1, wr2)
+        row1 = vector.broadcast(VM, f.cmp("ult", y0, h))
+        row2 = vector.broadcast(VM, f.cmp("ult", y0, h - 1))
+        in1 = arith.andi(in1, row1)
+        in2 = arith.andi(in2, row2)
+        valid.append(arith.ori(in1, in2))
     flat = [(m, n) for m in range(mb) for n in range(nb)]
     for i in range(0, len(flat), 2):
         dsts = []
@@ -590,25 +590,23 @@ def _flat_epilogue(f: _Body, c: Conv, loop_res, nt, qt, q0, op, rp):
             dsts.append((m, n, blk, f.mul(pos, 16)))
 
         def chain(m, n, off):
-            v = f"{loop_res}#{m * nb + n}"
+            v = loop_res[m * nb + n]
             if c.silu:
                 v = _silu(f, v)
             if c.residual:
                 rv = f.load(f.gep(rp, off), VH)
-                rv = f.op(f"arith.extf {rv} : {VH} to {VF}")
-                v = f.op(f"arith.addf {v}, {rv} : {VF}")
-            v = f.op(f"arith.select {valid[m]}, {v}, {zero} : {VM}, {VF}")
-            return f.op(f"arith.truncf {v} : {VF} to {VH}")
+                rv = arith.extf(VF, rv)
+                v = arith.addf(v, rv)
+            v = arith.select(valid[m], v, zero)
+            return arith.truncf(VH, v)
 
-        hs = _interleaved(
-            f, [lambda d=d: chain(d[0], d[1], d[3]) for d in dsts]
-        )
+        hs = _interleaved([lambda d=d: chain(d[0], d[1], d[3]) for d in dsts])
         for hv, (m, n, blk, off) in zip(hs, dsts):
             partial = c.ocb % nb and n >= c.ocb % nb
             if partial:
                 # A block past ocb of the last tile: no output block.
                 f.open_if(f.cmp("ult", blk, c.ocb))
-            f.store(hv, f.gep(op, off), VH)
+            f.store(hv, f.gep(op, off))
             if partial:
                 f.close()
     # The top halo row and the first left halo; after the last tile, the
@@ -631,45 +629,39 @@ def _tcm_copy(f: _Body, c: Conv, wp):
     """Copy the weights of c into the TCM of every core pair, once per
     weight address (the global of the kernel keeps the last one, and
     buddy_yolov8_tcm_invalidate clears it when weights are loaded)."""
-    g = f.op(f"llvm.mlir.addressof @{c.name}_tcm : {PTR}", "p")
-    prev = f.load(g, "i64", 8)
-    src = f.op(f"llvm.ptrtoint {wp} : {PTR} to i64")
+    g = llvm.mlir_addressof(PTR, f"{c.name}_tcm")
+    prev = f.load(g, I64, 8)
+    src = llvm.ptrtoint(I64, wp)
     f.open_if(f.cmp("ne", prev, src))
     for r in range(TCM_REGIONS):
-        d = f.op(
-            f"func.call @buddy_spacemit_tcm_pair({f.i(r)}, {f.i(TCM_REGIONS)},"
-            f" {f.i(TCM_BYTES)}) : (i64, i64, i64) -> i64"
-        )
+        d = f.call(TCM_PAIR, r, TCM_REGIONS, TCM_BYTES)
         f.open_if(f.cmp("ne", d, 0))
-        dst = f.op(f"llvm.inttoptr {f.add(d, c.tcm_off)} : i64 to {PTR}", "p")
-        f.emit(
-            f'"llvm.intr.memcpy"({dst}, {wp}, {f.i(c.w_elems() * 4)}) '
-            f"<{{isVolatile = false}}> : ({PTR}, {PTR}, i64) -> ()"
-        )
+        dst = llvm.inttoptr(PTR, f.add(d, c.tcm_off))
+        llvm.intr_memcpy(dst, wp, f.i(c.w_elems() * 4), False)
         f.close()
-    f.store(src, g, "i64", 8)
+    f.store(src, g, 8)
     f.close()
 
 
-def conv_kernel(c: Conv) -> str:
-    f = _Body()
+def conv_kernel(f: _Body, c: Conv) -> None:
     xt_in = _memref(c.in_shape, F16)
-    wt = _memref([c.w_elems()], "f32")
-    bt = _memref([c.b_elems()], "f32")
-    ot = _memref(c.out_shape, "f32" if c.nchw else F16, dynamic_layout=False)
-    args = [("%x", xt_in), ("%w", wt), ("%b", bt)]
+    wt = _memref([c.w_elems()], F32)
+    bt = _memref([c.b_elems()], F32)
+    ot = _memref(c.out_shape, F32 if c.nchw else F16, dynamic_layout=False)
+    args = [xt_in, wt, bt]
     if c.residual:
-        args.append(("%r", _memref(c.out_shape, F16)))
-    f.emit(f"%out = memref.alloc() alignment = 128 : {ot}")
-    xp = f.ptr_of("%x", xt_in, len(c.in_shape), 2)
-    wp = f.ptr_of("%w", wt, 1, 4)
-    bp = f.ptr_of("%b", bt, 1, 4)
-    op = f.ptr_of("%out", ot, 4, 4 if c.nchw else 2)
-    rp = f.ptr_of("%r", args[3][1], 4, 2) if c.residual else None
+        args.append(_memref(c.out_shape, F16))
+    mems = f.func(c.name, args, ot)
+    out = f.alloc(ot)
+    xp = f.ptr_of(mems[0], 2)
+    wp = f.ptr_of(mems[1], 4)
+    bp = f.ptr_of(mems[2], 4)
+    op = f.ptr_of(out, 4 if c.nchw else 2)
+    rp = f.ptr_of(mems[3], 2) if c.residual else None
 
     mb, nb, nbl, kk = c.mb, c.nb, c.nbl, c.k * c.k
-    va = f"vector<[{4 * mb}]xf16>"
-    vb = f"vector<[{4 * nbl}]xf16>"
+    va = _vec(4 * mb, F16)
+    vb = _vec(4 * nbl, F16)
     if c.s == 1:
         rows_in, row_bytes = c.in_shape[1], c.in_shape[2] * 16
     else:
@@ -682,13 +674,13 @@ def conv_kernel(c: Conv) -> str:
         # pixels contiguous in the output. Byte offsets of the 64 lanes,
         # and their r and c. (Scattering the lanes of an untransposed tile,
         # every one into another channel plane, took 7.5 times as long.)
-        step = f.op(f"llvm.intr.stepvector : {VI}")
-        rr = f.op(f"arith.shrui {step}, {f.const(3, VI)} : {VI}")
-        cc = f.op(f"arith.andi {step}, {f.const(7, VI)} : {VI}")
+        step = llvm.intr_stepvector(VI)
+        rr = arith.shrui(step, f.const(3, VI))
+        cc = arith.andi(step, f.const(7, VI))
         hw = c.hout * c.wout
-        so = f.op(f"arith.muli {rr}, {f.const(hw, VI)} : {VI}")
-        so = f.op(f"arith.addi {so}, {cc} : {VI}")
-        soff = f.op(f"arith.muli {so}, {f.const(4, VI)} : {VI}")
+        so = arith.muli(rr, f.const(hw, VI))
+        so = arith.addi(so, cc)
+        soff = arith.muli(so, f.const(4, VI))
 
     if c.tcm_off is not None:
         _tcm_copy(f, c, wp)
@@ -718,14 +710,11 @@ def conv_kernel(c: Conv) -> str:
     wsrc = wp
     if c.tcm_off is not None:
         # The copy of the weights in the TCM of this core's pair, if any.
-        t = f.op(
-            f"func.call @buddy_spacemit_tcm_here({f.i(TCM_REGIONS)}, "
-            f"{f.i(TCM_BYTES)}) : (i64, i64) -> i64"
-        )
+        t = f.call(TCM_HERE, TCM_REGIONS, TCM_BYTES)
         use = f.cmp("ne", t, 0)
-        wpi = f.op(f"llvm.ptrtoint {wp} : {PTR} to i64")
-        wt_ = f.op(f"arith.select {use}, {f.add(t, c.tcm_off)}, {wpi} : i64")
-        wsrc = f.op(f"llvm.inttoptr {wt_} : i64 to {PTR}", "p")
+        wpi = llvm.ptrtoint(I64, wp)
+        wt_ = arith.select(use, f.add(t, c.tcm_off), wpi)
+        wsrc = llvm.inttoptr(PTR, wt_)
     bbase = f.gep(wsrc, f.mul(nt, c.icb * kk * wstep))
 
     def tap_off(kp):
@@ -753,73 +742,52 @@ def conv_kernel(c: Conv) -> str:
         for n in range(nb)
     ]
     a0, b0 = load_step(f.i(0), 0)
-    accs = [f"%acc{m}_{n}" for m in range(mb) for n in range(nb)]
-    loop_res = f.fresh("acc")
-    cb = f.fresh("cb")
-    iters = ", ".join(
-        [f"%acc{m}_{n} = {biases[n]}" for m in range(mb) for n in range(nb)]
-        + [f"%an = {a0}", f"%bn = {b0}"]
-    )
-    types = ", ".join([VF] * len(accs) + [va, vb])
-    f.emit(
-        f"{loop_res}:{len(accs) + 2} = scf.for {cb} = {f.x(0)} to "
-        f"{f.x(c.icb)} step {f.x(1)} iter_args({iters}) -> ({types}) {{"
-    )
-    f.indent += 2
-    cbi = f.to_i64(cb)
-    cur = list(accs)
-    av, bv = "%an", "%bn"
+    inits = [biases[n] for m in range(mb) for n in range(nb)] + [a0, b0]
+    cbi, cur, loop_res = f.open_loop(c.icb, inits)
+    bv, av = cur.pop(), cur.pop()
     for kp in range(kk):
         if kp + 1 < kk:
             nxt = load_step(cbi, kp + 1)
         else:
-            cbn = f.op(f"arith.addi {cbi}, {f.i(1)} : i64")
-            cbn = f.op(f"arith.minui {cbn}, {f.i(c.icb - 1)} : i64")
+            cbn = arith.addi(cbi, f.i(1))
+            cbn = arith.minui(cbn, f.i(c.icb - 1))
             nxt = load_step(cbn, 0)
         a_ops = [
-            av
-            if mb == 1
-            else f.op(f"vector.scalable.extract {av}[{4 * m}] : {VH} from {va}")
+            av if mb == 1 else vector.scalable_extract(VH, av, 4 * m)
             for m in range(mb)
         ]
         b_ops = [
-            bv
-            if nbl == 1
-            else f.op(f"vector.scalable.extract {bv}[{4 * n}] : {VH} from {vb}")
+            bv if nbl == 1 else vector.scalable_extract(VH, bv, 4 * n)
             for n in range(nb)
         ]
+        # The operands of a transposed tile are swapped.
         cur = [
-            f.op(
-                f'"ime.intr.vfmadot"({cur[m * nb + n]}, '
-                + (
-                    f"{b_ops[n]}, {a_ops[m]}"
-                    if c.nchw
-                    else f"{a_ops[m]}, {b_ops[n]}"
-                )
-                + f") : ({VF}, {VH}, {VH}) -> {VF}"
+            ime.intr_vfmadot(
+                VF,
+                vd=cur[m * nb + n],
+                vs1=b_ops[n] if c.nchw else a_ops[m],
+                vs2=a_ops[m] if c.nchw else b_ops[n],
             )
             for m in range(mb)
             for n in range(nb)
         ]
         av, bv = nxt
-    f.emit(f"scf.yield {', '.join(cur + [av, bv])} : {types}")
-    f.indent -= 2
-    f.emit("}")
+    f.close(cur + [av, bv])
 
     if c.flat:
         _flat_epilogue(f, c, loop_res, nt, qt, q0, op, rp)
         f.close(parallel=True)
-        f.emit(f"return %out : {ot}")
-        return _func(c.name, args, ot, f)
+        f.ret(out)
+        return
     full = c.wout % (8 * mb) == 0
     lefts = []
     for m in range(mb):
         px0 = f.add(x0, 8 * m)
         left = None
         if not full or c.nchw:
-            left = f.op(f"arith.subi {f.i(c.wout)}, {px0} : i64")
-            left = f.op(f"arith.maxsi {left}, {f.i(0)} : i64")
-            left = f.op(f"arith.minsi {left}, {f.i(8)} : i64")
+            left = arith.subi(f.i(c.wout), px0)
+            left = arith.maxsi(left, f.i(0))
+            left = arith.minsi(left, f.i(8))
         lefts.append((px0, left))
     if c.nchw:
         # No activation: scatter each accumulator.
@@ -827,19 +795,15 @@ def conv_kernel(c: Conv) -> str:
             px0, left = lefts[m]
             for n in range(nb):
                 blk = f.add(f.mul(nt, nb), n)
-                ocl = f.op(f"arith.subi {f.i(c.oc)}, {f.mul(blk, 8)} : i64")
-                lv = f.op(f"vector.broadcast {left} : i64 to {VI}")
-                ov = f.op(f"vector.broadcast {ocl} : i64 to {VI}")
-                m1 = f.op(f"arith.cmpi slt, {cc}, {lv} : {VI}")
-                m2 = f.op(f"arith.cmpi slt, {rr}, {ov} : {VI}")
-                mask = f.op(f"arith.andi {m1}, {m2} : {VM}")
+                ocl = arith.subi(f.i(c.oc), f.mul(blk, 8))
+                lv = vector.broadcast(VI, left)
+                ov = vector.broadcast(VI, ocl)
+                m1 = arith.cmpi(arith.CmpIPredicate.slt, cc, lv)
+                m2 = arith.cmpi(arith.CmpIPredicate.slt, rr, ov)
+                mask = arith.andi(m1, m2)
                 base = f.add(f.mul(blk, 8 * hw), f.add(f.mul(y, c.wout), px0))
                 f.scatter(
-                    f"{loop_res}#{m * nb + n}",
-                    f.gep(op, f.mul(base, 4)),
-                    soff,
-                    mask,
-                    VF,
+                    loop_res[m * nb + n], f.gep(op, f.mul(base, 4)), soff, mask
                 )
     else:
         rout, wpout = c.out_shape[1], c.out_shape[2]
@@ -860,17 +824,17 @@ def conv_kernel(c: Conv) -> str:
                 dsts.append((m, n, blk, f.mul(pix, 16)))
 
             def chain(m, n, off):
-                v = f"{loop_res}#{m * nb + n}"
+                v = loop_res[m * nb + n]
                 if c.silu:
                     v = _silu(f, v)
                 if c.residual:
                     rv = f.load(f.gep(rp, off), VH)
-                    rv = f.op(f"arith.extf {rv} : {VH} to {VF}")
-                    v = f.op(f"arith.addf {v}, {rv} : {VF}")
-                return f.op(f"arith.truncf {v} : {VF} to {VH}")
+                    rv = arith.extf(VF, rv)
+                    v = arith.addf(v, rv)
+                return arith.truncf(VH, v)
 
             hs = _interleaved(
-                f, [lambda d=d: chain(d[0], d[1], d[3]) for d in dsts]
+                [lambda d=d: chain(d[0], d[1], d[3]) for d in dsts]
             )
             for h, (m, n, blk, off) in zip(hs, dsts):
                 partial = c.ocb % nb and n >= c.ocb % nb
@@ -879,10 +843,10 @@ def conv_kernel(c: Conv) -> str:
                     f.open_if(f.cmp("ult", blk, c.ocb))
                 dst = f.gep(op, off)
                 if full:
-                    f.store(h, dst, VH)
+                    f.store(h, dst)
                 else:
                     mask = f.prefix_mask(f.mul(lefts[m][1], 8))
-                    f.masked_store(h, dst, mask, VH, VM)
+                    f.masked_store(h, dst, mask)
                 if partial:
                     f.close()
     if not c.nchw:
@@ -898,11 +862,10 @@ def conv_kernel(c: Conv) -> str:
                 f.close()
         f.close()
     f.close(parallel=True)
-    f.emit(f"return %out : {ot}")
-    return _func(c.name, args, ot, f)
+    f.ret(out)
 
 
-def s2d_kernel(name, c, h, w) -> str:
+def s2d_kernel(f: _Body, name, c, h, w) -> None:
     """The f32 NCHW image [1, c, h, w] to its space-to-depth by 2 in the
     blocked layout: pixel (y, x) of h / 2 x w / 2, channel ch * 4 + dy * 2 +
     dx = image[ch][2y + dy][2x + dx]. Per row, channel and image row of 64
@@ -910,16 +873,15 @@ def s2d_kernel(name, c, h, w) -> str:
     one segment store (vsseg8e16) interleaves them into the layout."""
     assert 4 * c <= 16 and h % 2 == 0 and w % 64 == 0, (c, h, w)
     oh, ow = h // 2, w // 2
-    f = _Body()
-    it_t = _memref([1, c, h, w], "f32")
+    it_t = _memref([1, c, h, w], F32)
     shape = act_shape(4 * c, oh, ow)
     ot = _memref(shape, F16, dynamic_layout=False)
     nblk, rows, wp = shape[0], shape[1], shape[2]
-    f.emit(f"%out = memref.alloc() alignment = 128 : {ot}")
-    ip = f.ptr_of("%img", it_t, 4, 4)
-    op = f.ptr_of("%out", ot, 4, 2)
-    v32h, v32i, v32f = "vector<[2]xf16>", "vector<[2]xi32>", "vector<[2]xf32>"
-    i64v = "vector<[2]xi64>"
+    (mem,) = f.func(name, [it_t], ot)
+    out = f.alloc(ot)
+    ip = f.ptr_of(mem, 4)
+    op = f.ptr_of(out, 2)
+    v32h, v32i, v32f, i64v = (_vec(2, t) for t in (F16, I32, F32, I64))
     zero32 = f.const(0.0, v32h)
     y = f.open_parallel(oh)
     for b in range(nblk):
@@ -942,163 +904,145 @@ def s2d_kernel(name, c, h, w) -> str:
                 for dx in range(2):
                     q = pairs
                     if dx:
-                        q = f.op(
-                            f"arith.shrui {q}, {f.const(32, i64v)} : {i64v}"
-                        )
-                    q = f.op(f"arith.trunci {q} : {i64v} to {v32i}")
-                    q = f.op(f"arith.bitcast {q} : {v32i} to {v32f}")
-                    chans[ch * 4 + dy * 2 + dx] = f.op(
-                        f"arith.truncf {q} : {v32f} to {v32h}"
-                    )
+                        q = arith.shrui(q, f.const(32, i64v))
+                    q = arith.trunci(v32i, q)
+                    q = arith.bitcast(v32f, q)
+                    chans[ch * 4 + dy * 2 + dx] = arith.truncf(v32h, q)
         for b in range(nblk):
             fields = [chans.get(8 * b + k, zero32) for k in range(8)]
-            v = f.op(
-                f'llvm.call_intrinsic "llvm.vector.interleave8"('
-                f"{', '.join(fields)}) : ({', '.join([v32h] * 8)}) -> "
-                f"vector<[16]xf16>"
-            )
+            v = f.intrinsic("llvm.vector.interleave8", fields, _vec(16, F16))
             dst = f.gep(
                 op,
                 f.add(f.mul(f.add(y, b * rows + 1), wp * 16), (x0 + 1) * 16),
             )
-            f.store(v, dst, "vector<[16]xf16>")
+            f.store(v, dst)
     f.close(parallel=True)
-    f.emit(f"return %out : {ot}")
-    return _func(name, [("%img", it_t)], ot, f)
+    f.ret(out)
 
 
-def split2_kernel(name, c, h, w) -> str:
+def split2_kernel(f: _Body, name, c, h, w) -> None:
     """The blocked layout to its column-parity split (phase_shape), the
     input of a stride-2 convolution; 16-byte pixels moved as two i64 (a
     vector load costs ~10 ns on the A100, a gather ~10 ns per element)."""
     assert w % 2 == 0, w  # (w + 2) / 2 entries in each half of a row
-    f = _Body()
     si, so = act_shape(c, h, w), phase_shape(c, h, w)
     it_t = _memref(si, F16)
     ot = _memref(so, F16, dynamic_layout=False)
     wp, half = si[2], so[3]
-    f.emit(f"%out = memref.alloc() alignment = 128 : {ot}")
-    ip = f.ptr_of("%x", it_t, 4, 2)
-    op = f.ptr_of("%out", ot, 5, 2)
+    (mem,) = f.func(name, [it_t], ot)
+    out = f.alloc(ot)
+    ip = f.ptr_of(mem, 2)
+    op = f.ptr_of(out, 2)
     row = f.open_parallel(si[0] * si[1])
     src = f.gep(ip, f.mul(row, wp * 16))
     dst = f.gep(op, f.mul(row, 2 * half * 16))
-    j = f.open_for(0, half)
+    j = f.open_for(half)
     for parity in (0, 1):
         s_ = f.gep(src, f.mul(f.add(f.mul(j, 2), parity), 16))
         d_ = f.gep(dst, f.mul(f.add(j, parity * half), 16))
         for word in (0, 8):
-            v = f.load(f.gep(s_, word), "i64", 8)
-            f.store(v, f.gep(d_, word), "i64", 8)
+            v = f.load(f.gep(s_, word), I64, 8)
+            f.store(v, f.gep(d_, word), 8)
     f.close()
     f.close(parallel=True)
-    f.emit(f"return %out : {ot}")
-    return _func(name, [("%x", it_t)], ot, f)
+    f.ret(out)
 
 
-def upsample_kernel(name, c, h, w) -> str:
+def upsample_kernel(f: _Body, name, c, h, w) -> None:
     """Nearest-neighbour upsampling by 2, blocked layout in and out."""
-    f = _Body()
     si, so = act_shape(c, h, w), act_shape(c, 2 * h, 2 * w)
     it_t = _memref(si, F16)
     ot = _memref(so, F16, dynamic_layout=False)
-    v8 = "vector<8xf16>"
-    f.emit(f"%out = memref.alloc() alignment = 128 : {ot}")
-    ip = f.ptr_of("%x", it_t, 4, 2)
-    op = f.ptr_of("%out", ot, 4, 2)
+    (mem,) = f.func(name, [it_t], ot)
+    out = f.alloc(ot)
+    ip = f.ptr_of(mem, 2)
+    op = f.ptr_of(out, 2)
     it = f.open_parallel(so[0] * 2 * h)
     blk, y = f.divmod(it, 2 * h)
-    iy = f.op(f"arith.shrui {y}, {f.i(1)} : i64")
-    x = f.open_for(0, 2 * w)
-    ix = f.op(f"arith.shrui {x}, {f.i(1)} : i64")
+    iy = arith.shrui(y, f.i(1))
+    x = f.open_for(2 * w)
+    ix = arith.shrui(x, f.i(1))
     src = f.add(
         f.mul(f.add(f.mul(blk, si[1]), f.add(iy, 1)), si[2]), f.add(ix, 1)
     )
-    v = f.load(f.gep(ip, f.mul(src, 16)), v8)
+    v = f.load(f.gep(ip, f.mul(src, 16)), PIXEL)
     dst = f.add(
         f.mul(f.add(f.mul(blk, so[1]), f.add(y, 1)), so[2]), f.add(x, 1)
     )
-    f.store(v, f.gep(op, f.mul(dst, 16)), v8)
+    f.store(v, f.gep(op, f.mul(dst, 16)))
     f.close()
     _border(f, op, blk, y, 2 * h, 2 * w, so[1])
     f.close(parallel=True)
-    f.emit(f"return %out : {ot}")
-    return _func(name, [("%x", it_t)], ot, f)
+    f.ret(out)
 
 
-def cat_kernel(name, cs, h, w) -> str:
+def cat_kernel(f: _Body, name, cs, h, w) -> None:
     """Concatenation along channels (whole blocks) in the blocked layout:
     in parallel over the padded rows of the output blocks."""
-    f = _Body()
     shapes = [act_shape(c, h, w) for c in cs]
     in_ts = [_memref(sh, F16) for sh in shapes]
     nblk = sum(sh[0] for sh in shapes)
     rows, wp = shapes[0][1], shapes[0][2]
     ot = _memref([nblk, rows, wp, 8], F16, dynamic_layout=False)
-    args = [(f"%x{i}", t) for i, t in enumerate(in_ts)]
-    f.emit(f"%out = memref.alloc() alignment = 128 : {ot}")
-    ips = [f.ptr_of(n, t, 4, 2) for n, t in args]
-    op = f.ptr_of("%out", ot, 4, 2)
+    mems = f.func(name, in_ts, ot)
+    out = f.alloc(ot)
+    ips = [f.ptr_of(m, 2) for m in mems]
+    op = f.ptr_of(out, 2)
     row = wp * 16  # bytes of a padded row
     it = f.open_parallel(nblk * rows)
     blk, r = f.divmod(it, rows)
     dst = f.gep(op, f.mul(it, row))
     first = 0
-    vc, mc = "vector<[32]xf16>", "vector<[32]xi1>"  # 512 fp16: 8 registers
     for i, sh in enumerate(shapes):
         lo, hi = f.cmp("uge", blk, first), f.cmp("ult", blk, first + sh[0])
-        f.open_if(f.op(f"arith.andi {lo}, {hi} : i1"))
+        f.open_if(arith.andi(lo, hi))
         src_row = f.add(f.mul(f.sub(blk, first), rows), r)
         src = f.gep(ips[i], f.mul(src_row, row))
         for off in range(0, row, 1024):
             n = min(1024, row - off) // 2
             if n == 512:
-                f.store(f.load(f.gep(src, off), vc), f.gep(dst, off), vc)
+                f.store(f.load(f.gep(src, off), VH8), f.gep(dst, off))
             else:
-                mask = f.op(f"vector.create_mask {f.x(n)} : {mc}")
-                v = f.masked_load(f.gep(src, off), mask, vc, mc)
-                f.masked_store(v, f.gep(dst, off), mask, vc, mc)
+                mask = vector.create_mask(VM8, [f.x(n)])
+                v = f.masked_load(f.gep(src, off), mask, VH8)
+                f.masked_store(v, f.gep(dst, off), mask)
         f.close()
         first += sh[0]
     f.close(parallel=True)
-    f.emit(f"return %out : {ot}")
-    return _func(name, args, ot, f)
+    f.ret(out)
 
 
-def sppf_kernel(name, c, h, w) -> str:
+def sppf_kernel(f: _Body, name, c, h, w) -> None:
     """The SPPF block of YOLOv8 without its convolutions: [x, p(x), p(p(x)),
     p(p(p(x)))] concatenated, p the 5 x 5 max pool of stride 1 and padding
     2 (-inf), i.e. the max over the windows of 5, 9 and 13 pixels clipped to
     the image. A padded row is one vector; its windows are maxima of shifted
     copies (whole pixels), then of rows."""
-    f = _Body()
     si, so = act_shape(c, h, w), act_shape(4 * c, h, w)
     cb, rows, wp = si[0], si[1], si[2]
     it_t = _memref(si, F16)
     ot = _memref(so, F16, dynamic_layout=False)
     n = wp * 8
-    vr, mr = f"vector<{n}xf16>", f"vector<{n}xi1>"
-    f.emit(f"%out = memref.alloc() alignment = 128 : {ot}")
-    ip = f.ptr_of("%x", it_t, 4, 2)
-    op = f.ptr_of("%out", ot, 4, 2)
+    vr, mr = (_vec(n, t, scalable=False) for t in (F16, I1))
+    (mem,) = f.func(name, [it_t], ot)
+    out = f.alloc(ot)
+    ip = f.ptr_of(mem, 2)
+    op = f.ptr_of(out, 2)
     halo = [i < 8 or i >= 8 * (w + 1) for i in range(n)]
     hmask = f.const(halo, mr)
-    ninf = f.const("0xFC00", vr)
+    ninf = f.const(float("-inf"), vr)
     zero = f.const(0.0, vr)
 
     def shifted(v, d):
         """v shifted by d pixels (lane i gets lane i + 8d), -inf past it."""
         idx = [i + 8 * d if 0 <= i + 8 * d < n else n for i in range(n)]
-        return f.op(
-            f"vector.shuffle {v}, {ninf} [{', '.join(map(str, idx))}] : "
-            f"{vr}, {vr}"
-        )
+        return vector.shuffle(v, ninf, idx)
 
     def hmax(v, r, step):
         out = v
         for d in range(step, r + 1, step):
             for s in (d, -d):
-                out = f.op(f"arith.maxnumf {out}, {shifted(v, s)} : {vr}")
+                out = arith.maxnumf(out, shifted(v, s))
         return out
 
     it = f.open_parallel(cb * h)
@@ -1106,17 +1050,15 @@ def sppf_kernel(name, c, h, w) -> str:
     pools = [None, None, None]
     for d in range(-6, 7):
         yy = f.add(y, d)
-        ok = f.op(
-            f"arith.andi {f.cmp('sge', yy, 0)}, {f.cmp('slt', yy, h)} : i1"
-        )
-        yc = f.op(f"arith.select {ok}, {yy}, {y} : i64")
+        ok = arith.andi(f.cmp("sge", yy, 0), f.cmp("slt", yy, h))
+        yc = arith.select(ok, yy, y)
         row = f.load(
             f.gep(ip, f.mul(f.add(f.mul(blk, rows), f.add(yc, 1)), wp * 16)),
             vr,
         )
         if d == 0:
             x_row = row
-        row = f.op(f"arith.select {hmask}, {ninf}, {row} : {mr}, {vr}")
+        row = arith.select(hmask, ninf, row)
         h2 = hmax(row, 2, 1)
         h4 = hmax(h2, 2, 2)
         h6 = hmax(h4, 2, 2)
@@ -1124,22 +1066,21 @@ def sppf_kernel(name, c, h, w) -> str:
             if abs(d) > r:
                 continue
             if pools[i] is None:
-                pools[i] = f.op(f"arith.select {ok}, {hr}, {ninf} : {vr}")
+                pools[i] = arith.select(ok, hr, ninf)
             else:
-                mx = f.op(f"arith.maxnumf {pools[i]}, {hr} : {vr}")
-                pools[i] = f.op(f"arith.select {ok}, {mx}, {pools[i]} : {vr}")
+                mx = arith.maxnumf(pools[i], hr)
+                pools[i] = arith.select(ok, mx, pools[i])
     for i, v in enumerate([x_row] + pools):
-        v = f.op(f"arith.select {hmask}, {zero}, {v} : {mr}, {vr}")
+        v = arith.select(hmask, zero, v)
         ob = f.add(blk, i * cb)
         dst = f.gep(op, f.mul(f.add(f.mul(ob, rows), f.add(y, 1)), wp * 16))
-        f.store(v, dst, vr)
+        f.store(v, dst)
         _border(f, op, ob, y, h, w, rows)
     f.close(parallel=True)
-    f.emit(f"return %out : {ot}")
-    return _func(name, [("%x", it_t)], ot, f)
+    f.ret(out)
 
 
-def decode_kernel(name, levels, nc, nk) -> str:
+def decode_kernel(f: _Body, name, levels, nc, nk) -> None:
     """The Detect / Pose head decode of Ultralytics (export mode) from the
     f32 [1, C, h, w] outputs of the head convolutions, per level (h, w,
     stride): the boxes of the 4 x 16 DFL bins (softmax, expectation,
@@ -1150,21 +1091,21 @@ def decode_kernel(name, levels, nc, nk) -> str:
     of 64 anchors of a level times 4 parts (x and width, y and height, the
     classes, the keypoints); the bins, classes and keypoints are loops, so
     that the loads of all of them are not scheduled at once (spilled)."""
-    f = _Body()
     na = sum(h * w for h, w, _ in levels)
     nch = 4 + nc + 3 * nk
-    args = []
+    names, types = [], []
     for kind, c in (("box", 4 * REG_MAX), ("cls", nc), ("kpt", 3 * nk)):
         if c == 0:
             continue
         for i, (h, w, _) in enumerate(levels):
-            args.append((f"%{kind}{i}", _memref([1, c, h, w], "f32")))
-    ot = _memref([1, nch, na], "f32", dynamic_layout=False)
-    f.emit(f"%out = memref.alloc() alignment = 128 : {ot}")
-    ptr = {n: f.ptr_of(n, t, 4, 4) for n, t in args}
-    op = f.ptr_of("%out", ot, 3, 4)
-    vi = "vector<[4]xi32>"
-    lane = f.op(f"llvm.intr.stepvector : {vi}")
+            names.append((kind, i))
+            types.append(_memref([1, c, h, w], F32))
+    ot = _memref([1, nch, na], F32, dynamic_layout=False)
+    mems = f.func(name, types, ot)
+    out = f.alloc(ot)
+    ptr = {n: f.ptr_of(m, 4) for n, m in zip(names, mems)}
+    op = f.ptr_of(out, 4)
+    lane = llvm.intr_stepvector(VN)
     chunks = [-(-h * w // 64) for h, w, _ in levels]
     it = f.open_parallel(sum(chunks) * 4)
     chunk, part = f.divmod(it, 4)
@@ -1173,93 +1114,69 @@ def decode_kernel(name, levels, nc, nk) -> str:
         n = h * w
         lo = f.cmp("uge", chunk, first)
         hi = f.cmp("ult", chunk, first + chunks[li])
-        f.open_if(f.op(f"arith.andi {lo}, {hi} : i1"))
+        f.open_if(arith.andi(lo, hi))
         p0 = f.mul(f.sub(chunk, first), 64)
-        left = f.op(f"arith.subi {f.i(n)}, {p0} : i64")
-        mask = f.prefix_mask(f.op(f"arith.minsi {left}, {f.i(64)} : i64"))
+        left = arith.subi(f.i(n), p0)
+        mask = f.prefix_mask(arith.minsi(left, f.i(64)))
         # Pixel coordinates of the lanes: the anchors minus 0.5.
-        p0i = f.op(f"arith.trunci {p0} : i64 to i32")
-        pv = f.op(f"vector.broadcast {p0i} : i32 to {vi}")
-        pv = f.op(f"arith.addi {pv}, {lane} : {vi}")
-        gy = f.op(f"arith.divui {pv}, {f.const(w, vi)} : {vi}")
-        gx = f.op(f"arith.remui {pv}, {f.const(w, vi)} : {vi}")
-        gx = f.op(f"arith.uitofp {gx} : {vi} to {VF}")
-        gy = f.op(f"arith.uitofp {gy} : {vi} to {VF}")
+        p0i = arith.trunci(I32, p0)
+        pv = vector.broadcast(VN, p0i)
+        pv = arith.addi(pv, lane)
+        gy = arith.divui(pv, f.const(w, VN))
+        gx = arith.remui(pv, f.const(w, VN))
+        gx = arith.uitofp(VF, gx)
+        gy = arith.uitofp(VF, gy)
         half = f.const(0.5, VF)
         sv = f.const(float(stride), VF)
 
         def load(kind, ch, li=li, p0=p0, n=n, mask=mask):
-            src = f.gep(ptr[f"%{kind}{li}"], f.mul(f.add(p0, f.mul(ch, n)), 4))
-            return f.masked_load(src, mask, VF, VM, 4)
+            src = f.gep(ptr[kind, li], f.mul(f.add(p0, f.mul(ch, n)), 4))
+            return f.masked_load(src, mask, VF, 4)
 
         def store(ch, v, p0=p0, base=base, mask=mask):
             dst = f.gep(op, f.mul(f.add(p0, f.add(f.mul(ch, na), base)), 4))
-            f.masked_store(v, dst, mask, VF, VM, 4)
+            f.masked_store(v, dst, mask, 4)
 
         def dfl(side):
             """The expected distance of one box side (softmax of its bins)."""
-            res = f.fresh("mx")
-            bv = f.fresh("b")
-            f.emit(
-                f"{res} = scf.for {bv} = {f.x(0)} to {f.x(REG_MAX)} step "
-                f"{f.x(1)} iter_args(%m = {f.const('0xFF800000', VF)}) -> "
-                f"({VF}) {{"
+            b, (m,), (top,) = f.open_loop(REG_MAX, [f.const(float("-inf"), VF)])
+            x = load("box", f.add(b, side * REG_MAX))
+            f.close([arith.maxnumf(m, x)])
+            b, (s, t), (total, mean) = f.open_loop(
+                REG_MAX, [f.const(0.0, VF)] * 2
             )
-            f.indent += 2
-            x = load("box", f.add(f.to_i64(bv), side * REG_MAX))
-            f.emit(f"scf.yield {f.op(f'arith.maxnumf %m, {x} : {VF}')} : {VF}")
-            f.close()
-            sums = f.fresh("sm")
-            bv = f.fresh("b")
-            zero = f.const(0.0, VF)
-            f.emit(
-                f"{sums}:2 = scf.for {bv} = {f.x(0)} to {f.x(REG_MAX)} step "
-                f"{f.x(1)} iter_args(%s = {zero}, %t = {zero}) -> "
-                f"({VF}, {VF}) {{"
-            )
-            f.indent += 2
-            bi = f.to_i64(bv)
-            x = load("box", f.add(bi, side * REG_MAX))
-            e = _exp(f, f.op(f"arith.subf {x}, {res} : {VF}"))
-            bf = f.op(f"arith.uitofp {bi} : i64 to f32")
-            bf = f.op(f"vector.broadcast {bf} : f32 to {VF}")
-            ws = f.op(f"math.fma {e}, {bf}, %t : {VF}")
-            f.emit(
-                f"scf.yield {f.op(f'arith.addf %s, {e} : {VF}')}, {ws} : "
-                f"{VF}, {VF}"
-            )
-            f.close()
-            return f.op(f"arith.divf {sums}#1, {sums}#0 : {VF}")
+            x = load("box", f.add(b, side * REG_MAX))
+            e = _exp(f, arith.subf(x, top))
+            bf = vector.broadcast(VF, arith.uitofp(F32, b))
+            ws = math.fma(e, bf, t)
+            f.close([arith.addf(s, e), ws])
+            return arith.divf(mean, total)
 
         # dist2bbox (xywh): (x1 + x2) / 2 and x2 - x1, as Ultralytics.
         for pi, (g, lo_side, hi_side) in enumerate(((gx, 0, 2), (gy, 1, 3))):
             f.open_if(f.cmp("eq", part, pi))
-            a = f.op(f"arith.addf {g}, {half} : {VF}")
-            v1 = f.op(f"arith.subf {a}, {dfl(lo_side)} : {VF}")
-            v2 = f.op(f"arith.addf {a}, {dfl(hi_side)} : {VF}")
-            ctr = f.op(f"arith.addf {v1}, {v2} : {VF}")
-            ctr = f.op(f"arith.mulf {ctr}, {half} : {VF}")
-            size = f.op(f"arith.subf {v2}, {v1} : {VF}")
-            store(f.i(pi), f.op(f"arith.mulf {ctr}, {sv} : {VF}"))
-            store(f.i(pi + 2), f.op(f"arith.mulf {size}, {sv} : {VF}"))
+            a = arith.addf(g, half)
+            v1 = arith.subf(a, dfl(lo_side))
+            v2 = arith.addf(a, dfl(hi_side))
+            ctr = arith.addf(v1, v2)
+            ctr = arith.mulf(ctr, half)
+            size = arith.subf(v2, v1)
+            store(f.i(pi), arith.mulf(ctr, sv))
+            store(f.i(pi + 2), arith.mulf(size, sv))
             f.close()
         f.open_if(f.cmp("eq", part, 2))
-        k = f.open_for(0, nc)
+        k = f.open_for(nc)
         store(f.add(k, 4), _sigmoid(f, load("cls", k)))
         f.close()
         f.close()
         if nk:
             f.open_if(f.cmp("eq", part, 3))
-            k = f.open_for(0, nk)
+            k = f.open_for(nk)
             two = f.const(2.0, VF)
             k3 = f.mul(k, 3)
             for j, g in ((0, gx), (1, gy)):
-                v = f.op(
-                    f"math.fma {load('kpt', f.add(k3, j))}, {two}, {g} : {VF}"
-                )
-                store(
-                    f.add(k3, 4 + nc + j), f.op(f"arith.mulf {v}, {sv} : {VF}")
-                )
+                v = math.fma(load("kpt", f.add(k3, j)), two, g)
+                store(f.add(k3, 4 + nc + j), arith.mulf(v, sv))
             store(f.add(k3, 4 + nc + 2), _sigmoid(f, load("kpt", f.add(k3, 2))))
             f.close()
             f.close()
@@ -1267,57 +1184,66 @@ def decode_kernel(name, levels, nc, nk) -> str:
         first += chunks[li]
         base += n
     f.close(parallel=True)
-    f.emit(f"return %out : {ot}")
-    return _func(name, args, ot, f)
+    f.ret(out)
 
 
 _KERNELS = {
-    "conv": lambda spec: conv_kernel(spec),
-    "s2d": lambda spec: s2d_kernel(*spec),
-    "split2": lambda spec: split2_kernel(*spec),
-    "upsample": lambda spec: upsample_kernel(*spec),
-    "cat": lambda spec: cat_kernel(*spec),
-    "sppf": lambda spec: sppf_kernel(*spec),
-    "decode": lambda spec: decode_kernel(*spec),
+    "s2d": s2d_kernel,
+    "split2": split2_kernel,
+    "upsample": upsample_kernel,
+    "cat": cat_kernel,
+    "sppf": sppf_kernel,
+    "decode": decode_kernel,
 }
 
 
 def gen_kernels(kernels) -> str:
     """The MLIR module of the kernels rewrite_graph returned."""
-    parts = [_KERNELS[kind](spec) for kind, spec in kernels]
     tcm = [s for k, s in kernels if k == "conv" and s.tcm_off is not None]
-    if tcm:
-        parts = (
-            [
-                "func.func private @buddy_spacemit_tcm_pair(i64, i64, i64) -> "
-                "i64 attributes {llvm.emit_c_interface}\n",
-                "func.func private @buddy_spacemit_tcm_here(i64, i64) -> i64 "
-                "attributes {llvm.emit_c_interface}\n",
-            ]
-            + [
-                f"llvm.mlir.global internal @{c.name}_tcm(0 : i64) : i64\n"
-                for c in tcm
-            ]
-            + parts
+    module = ir.Module.create(LOC)
+    with LOC:
+        with ir.InsertionPoint(module.body):
+            if tcm:
+                _tcm_declarations(tcm)
+        for kind, spec in kernels:
+            with _Body(module) as f:
+                if kind == "conv":
+                    conv_kernel(f, spec)
+                else:
+                    _KERNELS[kind](f, *spec)
+        if tcm:
             # last: the kernels keep their addresses (and alignment)
-            + [_tcm_invalidate(tcm)]
-        )
-    return "module {\n" + "\n".join(parts) + "}\n"
+            with ir.InsertionPoint(module.body):
+                _tcm_invalidate(tcm)
+    module.operation.verify()
+    return str(module)
 
 
-def _tcm_invalidate(tcm) -> str:
+def _tcm_declarations(tcm):
+    """The functions of runtime/spacemit/BuddySpacemitTcm.c, and for every
+    convolution the weight address of its TCM copy (_tcm_copy)."""
+    for name, n in ((TCM_PAIR, 3), (TCM_HERE, 2)):
+        ty = ir.FunctionType.get([I64] * n, [I64])
+        fn = func.FuncOp(name, ty, visibility="private")
+        fn.attributes["llvm.emit_c_interface"] = ir.UnitAttr.get()
+    internal = ir.Attribute.parse("#llvm.linkage<internal>")
+    for c in tcm:
+        zero = ir.IntegerAttr.get(I64, 0)
+        llvm.mlir_global(I64, f"{c.name}_tcm", internal, value=zero)
+
+
+def _tcm_invalidate(tcm):
     """buddy_yolov8_tcm_invalidate(): forget the weight addresses of the
     TCM copies (_tcm_copy), so that the next call copies the weights again.
     The runner calls it after it loads weights: new weights may be at the
     address of freed ones."""
-    lines = ["llvm.func @buddy_yolov8_tcm_invalidate() {"]
-    lines.append("  %zero = llvm.mlir.constant(0 : i64) : i64")
-    for i, c in enumerate(tcm):
-        lines.append(f"  %g{i} = llvm.mlir.addressof @{c.name}_tcm : {PTR}")
-        lines.append(f"  llvm.store %zero, %g{i} : i64, {PTR}")
-    lines.append("  llvm.return")
-    lines.append("}")
-    return "\n".join(lines) + "\n"
+    ty = ir.TypeAttr.get(ir.Type.parse("!llvm.func<void ()>"))
+    fn = llvm.func("buddy_yolov8_tcm_invalidate", ty)
+    with ir.InsertionPoint(fn.regions[0].blocks.append()):
+        zero = llvm.mlir_constant(ir.IntegerAttr.get(I64, 0))
+        for c in tcm:
+            llvm.store(zero, llvm.mlir_addressof(PTR, f"{c.name}_tcm"))
+        llvm.return_()
 
 
 # ---------------------------------------------------------------------------
