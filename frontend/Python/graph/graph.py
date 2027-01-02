@@ -21,6 +21,7 @@
 import contextlib
 import ctypes
 import functools
+from collections.abc import Collection
 from enum import Enum, auto
 from pathlib import Path
 from types import FunctionType
@@ -98,6 +99,427 @@ def make_output_memref_descriptor(ranks, dtypes):
         _fields_ = memref_descriptor
 
     return OutputDescriptor
+
+
+def _walk_operations(root_op):
+    stack = [root_op]
+    while stack:
+        op = stack.pop()
+        yield op
+        for region in op.regions:
+            for block in region.blocks:
+                for child in block.operations:
+                    stack.append(child.operation)
+
+
+def _walk_blocks(root_op):
+    stack = [root_op]
+    while stack:
+        op = stack.pop()
+        for region in op.regions:
+            for block in region.blocks:
+                yield block
+                for child in block.operations:
+                    stack.append(child.operation)
+
+
+_VALID_INT_CONTRACTION_WIDTHS = (8, 16, 32, 64)
+
+
+def _element_bitwidth(elem: ir.Type) -> int | None:
+    if isinstance(elem, (ir.F16Type, ir.BF16Type)):
+        return 16
+    if isinstance(elem, ir.F32Type):
+        return 32
+    if isinstance(elem, ir.F64Type):
+        return 64
+    if (
+        isinstance(elem, ir.IntegerType)
+        and elem.width in _VALID_INT_CONTRACTION_WIDTHS
+    ):
+        return int(elem.width)
+    return None
+
+
+def _has_unit_minor_stride(memref_ty: ir.MemRefType) -> bool:
+    if memref_ty.rank < 2:
+        return False
+    strides, _ = memref_ty.get_strides_and_offset()
+    return bool(strides) and strides[-1] == 1
+
+
+def _has_default_contraction_indexing_maps(op, *, batch: bool) -> bool:
+    if "indexing_maps" not in op.attributes:
+        return True
+    maps_attr = ir.ArrayAttr(op.attributes["indexing_maps"])
+    if len(maps_attr) != 3:
+        return False
+    ctx = op.context
+    if batch:
+        b = ir.AffineDimExpr.get(0, ctx)
+        m = ir.AffineDimExpr.get(1, ctx)
+        n = ir.AffineDimExpr.get(2, ctx)
+        k = ir.AffineDimExpr.get(3, ctx)
+        expected = [
+            ir.AffineMap.get(4, 0, [b, m, k], ctx),
+            ir.AffineMap.get(4, 0, [b, k, n], ctx),
+            ir.AffineMap.get(4, 0, [b, m, n], ctx),
+        ]
+    else:
+        m = ir.AffineDimExpr.get(0, ctx)
+        n = ir.AffineDimExpr.get(1, ctx)
+        k = ir.AffineDimExpr.get(2, ctx)
+        expected = [
+            ir.AffineMap.get(3, 0, [m, k], ctx),
+            ir.AffineMap.get(3, 0, [k, n], ctx),
+            ir.AffineMap.get(3, 0, [m, n], ctx),
+        ]
+    actual = [ir.AffineMapAttr(attr).value for attr in maps_attr]
+    return actual == expected
+
+
+def _max_contraction_element_bitwidth(module_op) -> int:
+    max_bits = 32
+    for op in _walk_operations(module_op):
+        if op.name in ("linalg.matmul", "linalg.batch_matmul"):
+            for operand in op.operands:
+                ty = operand.type
+                if isinstance(ty, ir.ShapedType):
+                    bits = _element_bitwidth(ty.element_type)
+                    if bits is not None and bits > max_bits:
+                        max_bits = bits
+    return max_bits
+
+
+def _module_supports_rvv_scalable_contractions(
+    module_op, rvv_exts: Collection[str]
+) -> bool:
+    ext_set = set(rvv_exts)
+    if "v" not in ext_set:
+        return False
+    has_zvfh = "zvfh" in ext_set or "zvfhmin" in ext_set
+    has_zvfbfmin = "zvfbfmin" in ext_set
+    for op in _walk_operations(module_op):
+        if op.name not in ("linalg.matmul", "linalg.batch_matmul"):
+            continue
+        for operand in op.operands:
+            ty = operand.type
+            if not isinstance(ty, ir.ShapedType):
+                continue
+            elem = ty.element_type
+            if isinstance(elem, ir.F16Type) and not has_zvfh:
+                return False
+            if isinstance(elem, ir.BF16Type) and not has_zvfbfmin:
+                return False
+    return True
+
+
+def _can_run_matmul_vectorization(module_op) -> bool:
+    found = False
+    for op in _walk_operations(module_op):
+        if op.name != "linalg.matmul":
+            continue
+        found = True
+        if len(op.operands) < 3 or not _has_default_contraction_indexing_maps(
+            op, batch=False
+        ):
+            return False
+        a_ty, b_ty, c_ty = (
+            op.operands[0].type,
+            op.operands[1].type,
+            op.operands[2].type,
+        )
+        if not (
+            isinstance(a_ty, ir.MemRefType)
+            and isinstance(b_ty, ir.MemRefType)
+            and isinstance(c_ty, ir.MemRefType)
+            and a_ty.rank == 2
+            and b_ty.rank == 2
+            and c_ty.rank == 2
+            and _has_unit_minor_stride(b_ty)
+            and _has_unit_minor_stride(c_ty)
+        ):
+            return False
+        a_el, b_el, c_el = (
+            a_ty.element_type,
+            b_ty.element_type,
+            c_ty.element_type,
+        )
+        c_is_int = (
+            isinstance(c_el, ir.IntegerType)
+            and c_el.width in _VALID_INT_CONTRACTION_WIDTHS
+        )
+        c_is_float = isinstance(
+            c_el, (ir.F16Type, ir.BF16Type, ir.F32Type, ir.F64Type)
+        )
+        if not (c_is_int or c_is_float):
+            return False
+        if c_is_int and not (
+            isinstance(a_el, ir.IntegerType)
+            and a_el.width in _VALID_INT_CONTRACTION_WIDTHS
+            and isinstance(b_el, ir.IntegerType)
+            and b_el.width in _VALID_INT_CONTRACTION_WIDTHS
+        ):
+            return False
+        if c_is_float and not (
+            isinstance(a_el, (ir.F16Type, ir.BF16Type, ir.F32Type, ir.F64Type))
+            and isinstance(
+                b_el, (ir.F16Type, ir.BF16Type, ir.F32Type, ir.F64Type)
+            )
+        ):
+            return False
+    return found
+
+
+def _can_run_batchmatmul_optimize(module_op) -> bool:
+    found = False
+    for op in _walk_operations(module_op):
+        if op.name != "linalg.batch_matmul":
+            continue
+        if len(op.operands) < 3 or not _has_default_contraction_indexing_maps(
+            op, batch=True
+        ):
+            continue
+        a_ty, b_ty, c_ty = (
+            op.operands[0].type,
+            op.operands[1].type,
+            op.operands[2].type,
+        )
+        if not (
+            isinstance(a_ty, ir.MemRefType)
+            and isinstance(b_ty, ir.MemRefType)
+            and isinstance(c_ty, ir.MemRefType)
+            and a_ty.rank == 3
+            and b_ty.rank == 3
+            and c_ty.rank == 3
+        ):
+            continue
+        elem = a_ty.element_type
+        if b_ty.element_type != elem or c_ty.element_type != elem:
+            continue
+        if _element_bitwidth(elem) is None:
+            return False
+        if not (_has_unit_minor_stride(b_ty) and _has_unit_minor_stride(c_ty)):
+            return False
+        found = True
+    return found
+
+
+def _validate_partial_matmul_vector_config(
+    matmul_vector_size: int | None,
+    matmul_vector_type: str | None,
+    matmul_vscale: int | None = None,
+    matmul_rvv_extensions: Collection[str] | None = None,
+) -> None:
+    if matmul_vector_size is not None and (
+        type(matmul_vector_size) is not int or matmul_vector_size <= 0
+    ):
+        raise ValueError("matmul_vector_size must be a positive integer")
+    if matmul_vector_type is not None and matmul_vector_type not in (
+        "fixed",
+        "scalable",
+    ):
+        raise ValueError("matmul_vector_type must be fixed or scalable")
+    if matmul_vscale is not None and (
+        type(matmul_vscale) is not int or matmul_vscale <= 0
+    ):
+        raise ValueError("matmul_vscale must be a positive integer")
+    if matmul_rvv_extensions is not None and (
+        isinstance(matmul_rvv_extensions, (str, bytes))
+        or not isinstance(matmul_rvv_extensions, Collection)
+        or not all(isinstance(ext, str) for ext in matmul_rvv_extensions)
+    ):
+        raise ValueError(
+            "matmul_rvv_extensions must be a collection of extension strings"
+        )
+
+
+def _resolve_matmul_vector_config(
+    matmul_vector_size: int | None,
+    matmul_vector_type: str | None,
+    *,
+    module_op=None,
+    matmul_vscale: int | None = None,
+    matmul_rvv_extensions: Collection[str] | None = None,
+) -> tuple[int, str]:
+    """Resolve optional matmul vector parameters with zero-spill defaults."""
+    _validate_partial_matmul_vector_config(
+        matmul_vector_size,
+        matmul_vector_type,
+        matmul_vscale,
+        matmul_rvv_extensions,
+    )
+    max_bits = (
+        _max_contraction_element_bitwidth(module_op)
+        if module_op is not None
+        else 32
+    )
+    # RVV vscale == VLEN / 64: 2 scalable f64/i64 lanes or 4 scalable
+    # <=32-bit lanes keep LMUL <= 2 (<= 20/32 live registers at unroll=8).
+    rvv_base_lanes = 2 if max_bits >= 64 else 4
+    if (
+        matmul_vector_size is None
+        and matmul_vector_type is None
+        and matmul_rvv_extensions is not None
+        and "v" in matmul_rvv_extensions
+    ):
+        if module_op is None or _module_supports_rvv_scalable_contractions(
+            module_op, matmul_rvv_extensions
+        ):
+            return rvv_base_lanes, "scalable"
+        return rvv_base_lanes * (matmul_vscale or 2), "fixed"
+    resolved_type = (
+        "fixed" if matmul_vector_type is None else matmul_vector_type
+    )
+    if matmul_vector_size is not None:
+        return matmul_vector_size, resolved_type
+    if resolved_type == "scalable":
+        return rvv_base_lanes, resolved_type
+    return 32, resolved_type
+
+
+_READONLY_MEMREF_QUERY_OPS = ("memref.extract_strided_metadata", "memref.dim")
+
+
+def _op_touches_value(root_op, value: ir.Value) -> bool:
+    for sub_op in _walk_operations(root_op):
+        if sub_op.name in _READONLY_MEMREF_QUERY_OPS:
+            continue
+        if value in sub_op.operands:
+            return True
+    return False
+
+
+def _has_safe_decode_block_init(block_ops: list, matmul_idx: int) -> bool:
+    """Guard MatMulVectorizationDecode's zeroInitCopy erasure against races.
+
+    The C++ decode pass folds any preceding `memref.copy %zero_global, %c` in
+    the same block into zero vector initialization and erases that copy without
+    checking intervening mutations or subsequent `linalg.matmul` accumulations
+    sharing `%c` (which would otherwise double-erase the copy in
+    DialectConversion or clobber intervening writes).
+    """
+    c_val = block_ops[matmul_idx].operands[2]
+    copy_indices = [
+        idx
+        for idx in range(matmul_idx)
+        if block_ops[idx].name == "memref.copy"
+        and len(block_ops[idx].operands) >= 2
+        and block_ops[idx].operands[1] == c_val
+    ]
+    if not copy_indices:
+        return True
+    if len(copy_indices) > 1:
+        return False
+    copy_idx = copy_indices[0]
+    if block_ops[copy_idx].operands[0] == c_val:
+        return False
+    for idx in range(copy_idx):
+        if _op_touches_value(block_ops[idx], c_val):
+            return False
+    for idx in range(copy_idx + 1, matmul_idx):
+        if _op_touches_value(block_ops[idx], c_val):
+            return False
+    for idx in range(matmul_idx + 1, len(block_ops)):
+        later_op = block_ops[idx]
+        if (
+            later_op.name == "linalg.matmul"
+            and len(later_op.operands) >= 3
+            and later_op.operands[2] == c_val
+        ):
+            return False
+    return True
+
+
+def _should_run_matmul_decode_pass(
+    module_op, effective_vl: int, *, min_tiles: int = 1
+) -> bool:
+    """Return True when M=1 matmuls are present and safe for N-parallel decode.
+
+    `matmul-vectorization-decode` emits unmasked unit-stride vector loads/stores
+    of width `effective_vl` along N with `vector.fma` and has no N-tail loop,
+    so every rank-2 M==1 `linalg.matmul` matched by the C++ pass must use
+    static contiguous unit-minor-stride float buffers, an N dimension divisible
+    by `effective_vl`, and an unmutated zero-init output buffer.
+    """
+    if effective_vl <= 0 or min_tiles <= 0:
+        return False
+    found_decode = False
+    for block in _walk_blocks(module_op):
+        block_ops = [child.operation for child in block.operations]
+        for idx, op in enumerate(block_ops):
+            if op.name != "linalg.matmul" or len(op.operands) < 3:
+                continue
+            if not _has_default_contraction_indexing_maps(op, batch=False):
+                continue
+            a_ty, b_ty, c_ty = (
+                op.operands[0].type,
+                op.operands[1].type,
+                op.operands[2].type,
+            )
+            if not (
+                isinstance(a_ty, ir.MemRefType)
+                and isinstance(c_ty, ir.MemRefType)
+                and a_ty.rank == 2
+                and c_ty.rank == 2
+                and a_ty.has_static_shape
+                and a_ty.shape[0] == 1
+                and c_ty.shape[0] == 1
+            ):
+                continue
+            elem = c_ty.element_type
+            if not (
+                isinstance(b_ty, ir.MemRefType)
+                and b_ty.rank == 2
+                and b_ty.has_static_shape
+                and c_ty.has_static_shape
+                and isinstance(
+                    elem, (ir.F16Type, ir.BF16Type, ir.F32Type, ir.F64Type)
+                )
+                and a_ty.element_type == elem
+                and b_ty.element_type == elem
+                and a_ty.shape[1] == b_ty.shape[0]
+                and b_ty.shape[1] == c_ty.shape[1]
+                and _has_unit_minor_stride(a_ty)
+                and _has_unit_minor_stride(b_ty)
+                and _has_unit_minor_stride(c_ty)
+                and c_ty.shape[1] > 0
+                and c_ty.shape[1] % effective_vl == 0
+                and (c_ty.shape[1] // effective_vl) >= min_tiles
+                and _has_safe_decode_block_init(block_ops, idx)
+            ):
+                return False
+            found_decode = True
+    return found_decode
+
+
+def _select_matmul_decode_vector_size(
+    module_op,
+    base_vector_size: int,
+    vector_type: str,
+    matmul_vscale: int | None,
+    *,
+    allow_widen: bool,
+) -> int | None:
+    """Select a spill-free N-strip vector width for M=1 decode lowering."""
+    if vector_type == "scalable":
+        if matmul_vscale is None:
+            return None
+        # Decode unrolls M by 1 (<= 3 live vector groups), so widening an
+        # auto-selected LMUL<=2 base width by 4x (LMUL<=8) or 2x (LMUL<=4)
+        # stays spill-free while reading full cache lines when N has enough
+        # parallel strips to keep worker threads balanced.
+        candidates = ((4, 16), (2, 8), (1, 1)) if allow_widen else ((1, 1),)
+        for mult, min_tiles in candidates:
+            cand_size = base_vector_size * mult
+            if _should_run_matmul_decode_pass(
+                module_op, cand_size * matmul_vscale, min_tiles=min_tiles
+            ):
+                return cand_size
+        return None
+    if _should_run_matmul_decode_pass(module_op, base_vector_size):
+        return base_vector_size
+    return None
 
 
 class NodeType(Enum):
@@ -742,10 +1164,26 @@ class Graph:
             element_dtype=element_dtype,
         )
 
-    def lower_to_llvm_ir(self):
+    def lower_to_llvm_ir(
+        self,
+        *,
+        matmul_vector_size: int | None = None,
+        matmul_vector_type: str | None = None,
+        matmul_vscale: int | None = None,
+        matmul_rvv_extensions: Collection[str] | None = None,
+    ):
         """
         Lower graph to llvm ir.
+
+        Scalable matmul vectors require support from the compilation target.
         """
+        _validate_partial_matmul_vector_config(
+            matmul_vector_size,
+            matmul_vector_type,
+            matmul_vscale,
+            matmul_rvv_extensions,
+        )
+        explicit_vector_size = matmul_vector_size is not None
         if self._imported_module is None:
             self.lower_to_top_level_ir()
 
@@ -772,7 +1210,51 @@ class Graph:
             pm.add("func.func(eliminate-memref-copy)")
             pm.add("func.func(assume-tight-memref-layout)")
             pm.add("func.func(staticize-memref-layout)")
-            pm.add("matmul-vectorization")
+            pm.run(self._imported_module.operation)
+            module_op = self._imported_module.operation
+            resolved_size, resolved_type = _resolve_matmul_vector_config(
+                matmul_vector_size,
+                matmul_vector_type,
+                module_op=module_op,
+                matmul_vscale=matmul_vscale,
+                matmul_rvv_extensions=matmul_rvv_extensions,
+            )
+            # batchmatmul-optimize emits fixed vectors with a scalar N-tail
+            # loop; when target vscale is unspecified, size for minimum RVV 1.0
+            # VLEN=128 (vscale=2) so LMUL<=2 stays spill-free on any VLEN>=128.
+            effective_vl = (
+                resolved_size * (matmul_vscale or 2)
+                if resolved_type == "scalable"
+                else resolved_size
+            )
+            decode_size = _select_matmul_decode_vector_size(
+                module_op,
+                resolved_size,
+                resolved_type,
+                matmul_vscale,
+                allow_widen=not explicit_vector_size,
+            )
+            if decode_size is not None:
+                decode_pm = PassManager("builtin.module")
+                decode_pm.add(
+                    "matmul-vectorization-decode{"
+                    f"vector-size={decode_size} "
+                    f"vector-type={resolved_type}"
+                    "}"
+                )
+                decode_pm.add("canonicalize")
+                decode_pm.add("symbol-dce")
+                decode_pm.run(module_op)
+            pm = PassManager("builtin.module")
+            if _can_run_matmul_vectorization(module_op):
+                pm.add(
+                    "matmul-vectorization{"
+                    f"vector-size={resolved_size} "
+                    f"vector-type={resolved_type}"
+                    "}"
+                )
+            if _can_run_batchmatmul_optimize(module_op):
+                pm.add(f"batchmatmul-optimize{{vector-size={effective_vl}}}")
             pm.add("convert-linalg-to-affine-loops")
             pm.add("convert-vector-to-scf")
             pm.add("lower-affine")
@@ -796,12 +1278,24 @@ class Graph:
             pm.add("reconcile-unrealized-casts")
             pm.run(self._imported_module.operation)
 
-    def compile(self):
+    def compile(
+        self,
+        *,
+        matmul_vector_size: int | None = None,
+        matmul_vector_type: str | None = None,
+        matmul_vscale: int | None = None,
+        matmul_rvv_extensions: Collection[str] | None = None,
+    ):
         """
         Compile graph from Buddy Graph to LLVM IR.
         """
         self.lower_to_top_level_ir()
-        self.lower_to_llvm_ir()
+        self.lower_to_llvm_ir(
+            matmul_vector_size=matmul_vector_size,
+            matmul_vector_type=matmul_vector_type,
+            matmul_vscale=matmul_vscale,
+            matmul_rvv_extensions=matmul_rvv_extensions,
+        )
 
 
 class GraphImporter:

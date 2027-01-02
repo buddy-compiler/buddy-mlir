@@ -191,6 +191,19 @@ runner = dynamo_compiler.dynamo_run()
 out_tensors = runner(input_tensor_0, input_tensor_1, ...)
 ```
 
+Optional keyword arguments `matmul_vector_size` (positive `int`) and
+`matmul_vector_type` (`"fixed"` or `"scalable"`) can be passed to
+`DynamoCompiler(...)`, `dynamo_compiler.dynamo_run(...)`, or
+`make_default_torch_backend(...)` to configure `linalg.matmul` and
+`linalg.batch_matmul` vectorization during JIT lowering. When omitted during
+in-process JIT execution, RISC-V Vector 1.0 hosts default to zero-spill
+`LMUL <= 2` scalable vectors (`4` scalable lanes such as `vector<[4]xf32>`, or
+`2` scalable lanes for 64-bit contractions such as `vector<[2]xf64>`, falling
+back to zero-spill fixed vectors when `f16`/`bf16` contractions run without
+host `Zvfh`/`Zvfhmin` or `Zvfbfmin`), whereas direct
+`Graph.lower_to_llvm_ir()` calls remain target-neutral (`32` fixed lanes unless
+specified).
+
 Note: Ensure shared libraries like `libmlir_runner_utils`, `libmlir_c_runner_utils`, and `libomp` are visible locally (paths composed in `frontend.py` for `llvm/build/lib`).
 
 ---
