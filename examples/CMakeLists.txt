@@ -57,6 +57,10 @@ if (BUDDY_MOBILENETV3_EXAMPLES)
   add_subdirectory(BuddyMobileNetV3)
 endif()
 
+if(BUDDY_MIDAS_EXAMPLES)
+  add_subdirectory(BuddyMiDaS)
+endif()
+
 if (BUDDY_RESNET_EXAMPLES)
   add_subdirectory(BuddyResNet18)
 endif()
