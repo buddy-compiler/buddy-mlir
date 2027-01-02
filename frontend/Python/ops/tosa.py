@@ -3448,6 +3448,94 @@ def maxpool2d_op(node: MaxPool2dOp, symbol_table):
     return op
 
 
+def _conv1d(
+    x, weight, out_shape, stride, padding, dilation, transposed, groups
+):
+    """Lower NCW convolutions, including the polyphase form of ConvTranspose1d."""
+    batch, channels, width = ir.RankedTensorType(x.type).shape
+    filters, _, kernel = ir.RankedTensorType(weight.type).shape
+    element = ir.RankedTensorType(x.type).element_type
+
+    def tensor_type(shape):
+        return ir.RankedTensorType.get(shape, element)
+
+    def reshape(value, shape):
+        return tosa.ReshapeOp(value, _create_shape_operand(shape)).result
+
+    def pad(value, left, right):
+        if not (left or right):
+            return value
+        # Concatenating zero slices keeps padding independent of the
+        # accumulator when loop fusion runs after bufferization.
+        a, b, _ = ir.RankedTensorType(value.type).shape
+        parts = [value]
+        if left:
+            parts.insert(0, _create_zero_tensor(tensor_type([a, b, left])))
+        if right:
+            parts.append(_create_zero_tensor(tensor_type([a, b, right])))
+        return tosa.ConcatOp(parts, 2).result
+
+    def conv(op, inputs, weights, shape, step):
+        return op(
+            inputs,
+            weights,
+            outs=[_create_zero_tensor(tensor_type(shape))],
+            strides=ir._denseI64ArrayAttr([step], None),
+            dilations=ir._denseI64ArrayAttr([dilation], None),
+        )
+
+    if transposed:
+        if groups != 1 or dilation != 1:
+            raise NotImplementedError("grouped or dilated ConvTranspose1d")
+        # Tap k contributes to phase k % stride. Compute all phases as
+        # output channels of one stride-one convolution, then interleave.
+        filters = out_shape[1]
+        taps = (kernel + stride - 1) // stride
+        weight = pad(weight, 0, taps * stride - kernel)
+        weight = reshape(weight, [channels, filters, taps, stride])
+        weight = tosa.ReverseOp(weight.type, weight, 2).result
+        weight = tosa.TransposeOp(
+            tensor_type([filters, stride, channels, taps]),
+            weight,
+            [1, 3, 0, 2],
+        ).result
+        weight = reshape(weight, [filters * stride, channels, taps])
+        length = width + taps - 1
+        phases = conv(
+            linalg.conv_1d_ncw_fcw,
+            pad(x, taps - 1, taps - 1),
+            weight,
+            [batch, filters * stride, length],
+            1,
+        )
+        phases = reshape(phases, [batch, filters, stride, length])
+        result = tosa.TransposeOp(
+            tensor_type([batch, filters, length, stride]), phases, [0, 1, 3, 2]
+        ).result
+        result = reshape(result, [batch, filters, length * stride])
+        # output_padding can extend beyond the last nonzero tap.
+        result = pad(
+            result, 0, max(0, padding + out_shape[2] - length * stride)
+        )
+        result = tosa.SliceOp(
+            tensor_type(out_shape),
+            result,
+            _create_shape_operand([0, 0, padding]),
+            _create_shape_operand(out_shape),
+        ).result
+    else:
+        x = pad(x, padding, padding)
+        if groups == 1:
+            op = linalg.conv_1d_ncw_fcw
+        elif groups == channels == filters:
+            op = linalg.depthwise_conv_1d_ncw_cw
+            weight = reshape(weight, [channels, kernel])
+        else:
+            raise NotImplementedError("grouped Conv1d with channel multiplier")
+        result = conv(op, x, weight, out_shape, stride)
+    return result
+
+
 # TODO: Rename convolution2d_op -> convolution_op
 def convolution2d_op(node: Conv2dOp, symbol_table):
     """
@@ -3705,36 +3793,16 @@ def convolution2d_op(node: Conv2dOp, symbol_table):
             op = tosa.TransposeOp(permute_result_type, op.result, perms_attr)
     # Convolution 1D
     elif len(weight_shape) == 3:
-        # Prepare input with padding.
-        if input_padding[0] != 0:
-            input_shape = list(ir.RankedTensorType(input_val.type).shape)
-            padded_type = ir.RankedTensorType.get(
-                [
-                    input_shape[0],
-                    input_shape[1],
-                    input_shape[2] + 2 * input_padding[0],
-                ],
-                result_element_type,
-            )
-
-            pad_constant = _create_shape_operand(
-                [0, 0, 0, 0, input_padding[0], input_padding[0]]
-            )
-            ty = ir.Type.parse("tensor<1xf32>")
-            pad_zp = tosa.ConstOp(
-                ir.DenseElementsAttr.get_splat(ty, ir.FloatAttr.get_f32(0.0))
-            ).result
-            input_val = tosa.PadOp(padded_type, input_val, pad_constant, pad_zp)
         output_type = ir.RankedTensorType.get(out_shape, result_element_type)
-        output_conv = _create_zero_tensor(output_type)
-        assert groups == 1, "only support one group"
-        # Con1D Operation Without Bias
-        conv_op = linalg.conv_1d_ncw_fcw(
+        conv_op = _conv1d(
             input_val,
             weight_val,
-            outs=[output_conv],
-            strides=stride_attr,
-            dilations=dilation_attr,
+            list(out_shape),
+            stride[0],
+            input_padding[0],
+            dilation[0],
+            is_kernel_transposed,
+            groups,
         )
         output = tensor.EmptyOp(list(out_shape), result_element_type)
         generic_map = ir.AffineMap.get_permutation(

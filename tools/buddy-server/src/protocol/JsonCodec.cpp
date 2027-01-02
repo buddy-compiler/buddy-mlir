@@ -19,6 +19,8 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -256,6 +258,49 @@ DecodedCompletionRequest parseCompletionRequest(const std::string &body) {
   return decoded;
 }
 
+AudioGenerationRequest parseAudioGenerationRequest(const std::string &body,
+                                                   bool speech) {
+  const auto root = parseValue(body);
+  const auto &object = asObject(root);
+  for (const auto &field : object)
+    if (field.first != "model" &&
+        (speech ? (field.first != "input" && field.first != "seed")
+                : field.first != "latents"))
+      throw JsonCodecError("unsupported audio field: " + field.first.str());
+  AudioGenerationRequest result;
+  if (auto model = object.getString("model"))
+    result.model = model->str();
+  else if (object.find("model") != object.end())
+    throw JsonCodecError("model must be a string");
+  if (speech) {
+    const auto input = object.getString("input");
+    if (!input || input->empty() || input->size() > 16384)
+      throw JsonCodecError(
+          "input must be a nonempty string of at most 16384 bytes");
+    result.input = input->str();
+    if (const auto *value = object.get("seed")) {
+      auto seed = value->getAsUINT64();
+      if (!seed)
+        throw JsonCodecError("seed must be a nonnegative integer");
+      result.seed = *seed;
+    }
+    return result;
+  }
+  const auto *latents = object.getArray("latents");
+  if (!latents || latents->empty() || latents->size() > 1048576)
+    throw JsonCodecError(
+        "latents must be a nonempty flat array of at most 1048576 floats");
+  result.latents.reserve(latents->size());
+  for (const auto &value : *latents) {
+    const auto number = value.getAsNumber();
+    if (!number || !std::isfinite(*number) ||
+        std::abs(*number) > std::numeric_limits<float>::max())
+      throw JsonCodecError("latents must contain finite float32 numbers");
+    result.latents.push_back(static_cast<float>(*number));
+  }
+  return result;
+}
+
 DecodedEmbeddingRequest parseEmbeddingRequest(const std::string &body) {
   json::Value value = parseValue(body);
   const json::Object &obj = asObject(value);
@@ -371,6 +416,21 @@ TokenizeRequest parseTokenizeRequest(const std::string &body) {
   request.addSpecial = getBool(obj, "add_special", request.addSpecial);
   request.countOnly = getBool(obj, "count_only", request.countOnly);
   return request;
+}
+
+std::string toJson(const VocoderResult &result) {
+  json::Array audio;
+  audio.reserve(result.samples.size());
+  for (float sample : result.samples) {
+    if (!std::isfinite(sample))
+      throw std::runtime_error("vocoder returned a non-finite waveform");
+    audio.push_back(static_cast<double>(sample));
+  }
+  return serialize(json::Object{{"model", result.model},
+                                {"sample_rate", result.sampleRate},
+                                {"channels", 1},
+                                {"audio", std::move(audio)},
+                                {"inference_ms", result.inferenceMs}});
 }
 
 std::string toJson(const ModelStatus &status) {

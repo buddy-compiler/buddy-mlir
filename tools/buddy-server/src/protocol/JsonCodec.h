@@ -22,8 +22,10 @@
 #include "buddy/runtime/core/MaskedLMTypes.h"
 #include "buddy/runtime/core/ServingTypes.h"
 
+#include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace buddy {
 namespace server {
@@ -33,6 +35,24 @@ public:
   explicit JsonCodecError(const std::string &message)
       : std::runtime_error(message) {}
 };
+
+struct AudioGenerationRequest {
+  std::string model;
+  std::string input;
+  uint64_t seed = 0;
+  std::vector<float> latents;
+};
+
+struct VocoderResult {
+  std::string model;
+  std::vector<float> samples;
+  uint32_t sampleRate = 0;
+  double inferenceMs = 0;
+};
+
+AudioGenerationRequest parseAudioGenerationRequest(const std::string &body,
+                                                   bool speech);
+std::string toJson(const VocoderResult &result);
 
 struct DecodedAudioTranscriptionRequest {
   buddy::runtime::AudioTranscriptionRequest request;
