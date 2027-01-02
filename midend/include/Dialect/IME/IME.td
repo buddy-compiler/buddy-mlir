@@ -125,6 +125,8 @@ def GemmF16Op : IME_Op<"gemm_f16"> {
   let description = [{
     Computes a tile_m x 32 block of C += A*B. A is packed as [M/8][K/8][8][8],
     B is a single [K/8][4][8][8] panel, and C is contiguous row-major F16.
+    For a blocked reduction, tile_m=8 with a 4x64 F32 destination at
+    row=column=0 and n=32 holds the four partial sums in register order.
     A tile_m of 8 uses four 8x8 FP32 accumulators. A tile_m of 16 uses eight
     accumulators and reuses each B load across two 8-row subtiles, targeting
     contiguous row-major F16 output.
@@ -135,7 +137,7 @@ def GemmF16Op : IME_Op<"gemm_f16"> {
     Requires A100 VLEN=1024, K%8=0 and N>=32. The caller must select a complete
     tile within C.
   }];
-  let arguments = (ins MemRefRankOf<[F16], [2]>:$vd,
+  let arguments = (ins MemRefRankOf<[F16, F32], [2]>:$vd,
                        MemRefRankOf<[F16], [1]>:$vs1,
                        MemRefRankOf<[F16], [1]>:$vs2,
                        Index:$row, Index:$column, I64Attr:$k, I64Attr:$n,

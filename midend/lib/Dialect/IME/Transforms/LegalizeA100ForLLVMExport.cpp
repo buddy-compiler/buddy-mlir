@@ -244,16 +244,18 @@ struct IMEVfwmadotLowering : public ConvertOpToLLVMPattern<VfwmadotOp> {
 };
 
 // Include view offsets: model weights are subviews of a single large blob.
-static Value getF16Pointer(ConversionPatternRewriter &rewriter, Location loc,
-                           Value memref, Value extra) {
+static Value getElementPointer(ConversionPatternRewriter &rewriter,
+                               Location loc, Value memref, Value extra) {
   auto metadata =
       memref::ExtractStridedMetadataOp::create(rewriter, loc, memref);
   Value aligned =
       memref::ExtractAlignedPointerAsIndexOp::create(rewriter, loc, memref);
   Value offset =
       arith::AddIOp::create(rewriter, loc, metadata.getOffset(), extra);
-  Value two = arith::ConstantIndexOp::create(rewriter, loc, 2);
-  Value bytes = arith::MulIOp::create(rewriter, loc, offset, two);
+  auto type = cast<MemRefType>(memref.getType());
+  Value width = arith::ConstantIndexOp::create(
+      rewriter, loc, type.getElementTypeBitWidth() / 8);
+  Value bytes = arith::MulIOp::create(rewriter, loc, offset, width);
   Value address = arith::AddIOp::create(rewriter, loc, aligned, bytes);
   Value integer =
       arith::IndexCastOp::create(rewriter, loc, rewriter.getI64Type(), address);
@@ -294,8 +296,8 @@ struct IMEPackBF16Lowering : public ConvertOpToLLVMPattern<PackBF16Op> {
                                           colBytes);
     Value blocks = arith::ConstantIntOp::create(rewriter, loc, k / 8, 64);
     SmallVector<Value> operands{
-        getF16Pointer(rewriter, loc, op.getPacked(), zero),
-        getF16Pointer(rewriter, loc, op.getSource(), offset), rowBytes,
+        getElementPointer(rewriter, loc, op.getPacked(), zero),
+        getElementPointer(rewriter, loc, op.getSource(), offset), rowBytes,
         colBytes, blocks};
     std::string assembly = "mv t1, $1\n\tmv t2, $0\n\tmv t3, $4\n\t"
                            "slli t0, $2, 3\n\t"
@@ -350,34 +352,45 @@ struct IMEGemmF16Lowering : public ConvertOpToLLVMPattern<GemmF16Op> {
     auto outputType = cast<MemRefType>(op.getVd().getType());
     // Paired 16-row tiles target contiguous row-major F16 output; keep any
     // non-F16 accumulator layout (e.g. K-blocked packed F32 tiles) on tile_m=8.
-    if (!outputType.getElementType().isF16()) {
-      if (tileM != 8)
-        return op.emitError(
-            "A100 GEMM requires tile_m = 8 for non-F16 accumulators");
-      return op.emitError("A100 GEMM requires row-major F16 output");
-    }
+    const bool packedC = outputType.getElementType().isF32();
+    if (packedC && tileM != 8)
+      return op.emitError(
+          "A100 GEMM requires tile_m = 8 for non-F16 accumulators");
     // GemmF16Op is emitted only for complete tile_m-row tiles. The containing
     // matmul may have a short scalar row tail in the same output buffer.
     SmallVector<int64_t> strides;
     int64_t offset;
-    if (!outputType.hasStaticShape() || outputType.getDimSize(0) < tileM ||
-        outputType.getDimSize(1) != n ||
-        failed(outputType.getStridesAndOffset(strides, offset)) ||
-        strides != SmallVector<int64_t>{n, 1} ||
-        !contiguousBuffer(op.getVs2(), k * 32))
-      return op.emitError(
-          "A100 GEMM requires row-major C and matching packed A/B buffers");
-    const bool zeroRow = matchPattern(op.getRow(), m_Zero());
-    const int64_t aRowBlocks =
-        zeroRow ? (tileM / 8) : (outputType.getDimSize(0) / 8);
-    const int64_t minAElements = ((aRowBlocks - 1) * effectiveAKStride + k) * 8;
-    const bool validA =
-        aKStrideAttr == 0 && !zeroRow
-            ? contiguousBuffer(op.getVs1(), outputType.getDimSize(0) * k)
-            : contiguousBufferAtLeast(op.getVs1(), minAElements);
-    if (!validA)
-      return op.emitError(
-          "A100 GEMM requires row-major C and matching packed A/B buffers");
+    if (packedC) {
+      if (outputType.getShape() != ArrayRef<int64_t>({4, 64}) || n != 32 ||
+          failed(outputType.getStridesAndOffset(strides, offset)) ||
+          strides != SmallVector<int64_t>{64, 1} ||
+          !matchPattern(op.getRow(), m_Zero()) ||
+          !matchPattern(op.getColumn(), m_Zero()) ||
+          !contiguousBuffer(op.getVs1(), 8 * k) ||
+          !contiguousBuffer(op.getVs2(), k * 32))
+        return op.emitError("A100 GEMM requires row-major C or a packed 4x64 "
+                            "FP32 tile at (0,0), and matching packed A/B");
+    } else {
+      if (!outputType.hasStaticShape() || outputType.getDimSize(0) < tileM ||
+          outputType.getDimSize(1) != n ||
+          failed(outputType.getStridesAndOffset(strides, offset)) ||
+          strides != SmallVector<int64_t>{n, 1} ||
+          !contiguousBuffer(op.getVs2(), k * 32))
+        return op.emitError(
+            "A100 GEMM requires row-major C and matching packed A/B buffers");
+      const bool zeroRow = matchPattern(op.getRow(), m_Zero());
+      const int64_t aRowBlocks =
+          zeroRow ? (tileM / 8) : (outputType.getDimSize(0) / 8);
+      const int64_t minAElements =
+          ((aRowBlocks - 1) * effectiveAKStride + k) * 8;
+      const bool validA =
+          aKStrideAttr == 0 && !zeroRow
+              ? contiguousBuffer(op.getVs1(), outputType.getDimSize(0) * k)
+              : contiguousBufferAtLeast(op.getVs1(), minAElements);
+      if (!validA)
+        return op.emitError(
+            "A100 GEMM requires row-major C and matching packed A/B buffers");
+    }
     auto index = [&](int64_t value) -> Value {
       return arith::ConstantIndexOp::create(rewriter, loc, value);
     };
@@ -387,9 +400,9 @@ struct IMEGemmF16Lowering : public ConvertOpToLLVMPattern<GemmF16Op> {
     cOffset = arith::AddIOp::create(rewriter, loc, cOffset, op.getColumn());
     const bool paired = tileM == 16;
     SmallVector<Value> operands{
-        getF16Pointer(rewriter, loc, op.getVs1(), aOffset),
-        getF16Pointer(rewriter, loc, op.getVs2(), index(0)),
-        getF16Pointer(rewriter, loc, op.getVd(), cOffset),
+        getElementPointer(rewriter, loc, op.getVs1(), aOffset),
+        getElementPointer(rewriter, loc, op.getVs2(), index(0)),
+        getElementPointer(rewriter, loc, op.getVd(), cOffset),
         arith::ConstantIntOp::create(rewriter, loc, k / 8, 64),
         arith::ConstantIntOp::create(rewriter, loc, n * 2, 64)};
     if (paired)
@@ -402,12 +415,21 @@ struct IMEGemmF16Lowering : public ConvertOpToLLVMPattern<GemmF16Op> {
     if (paired)
       assembly += "add t5, t1, $5\n\t"
                   "slli t6, $4, 3\n\tadd t6, t3, t6\n\t";
-    assembly += "vsetvli t0, zero, e32, m2, ta, ma\n\t"
-                "vid.v v4\n\tvsrl.vi v4, v4, 3\n\tvmul.vx v4, v4, $4\n\t"
-                "vid.v v6\n\tvand.vi v6, v6, 7\n\tvsll.vi v6, v6, 1\n\t"
-                "vadd.vv v4, v4, v6\n\t"
-                "vsetvli t0, zero, e16, m1, ta, ma\n\t";
+    if (!packedC)
+      assembly += "vsetvli t0, zero, e32, m2, ta, ma\n\t"
+                  "vid.v v4\n\tvsrl.vi v4, v4, 3\n\tvmul.vx v4, v4, $4\n\t"
+                  "vid.v v6\n\tvand.vi v6, v6, 7\n\tvsll.vi v6, v6, 1\n\t"
+                  "vadd.vv v4, v4, v6\n\t"
+                  "vsetvli t0, zero, e16, m1, ta, ma\n\t";
     auto emitOutputTile = [&](bool store) {
+      if (packedC) {
+        for (int panel = 0; panel < 4; ++panel) {
+          assembly += "addi t0, t3, " + std::to_string(panel * 256) + "\n\t";
+          assembly += store ? "vs2r.v v" : "vl2re32.v v";
+          assembly += std::to_string(16 + panel * 2) + ", (t0)\n\t";
+        }
+        return;
+      }
       for (int row = 0; row < tileM / 8; ++row) {
         for (int panel = 0; panel < 4; ++panel) {
           const char *base = row == 0 ? "t3" : "t6";
@@ -424,6 +446,8 @@ struct IMEGemmF16Lowering : public ConvertOpToLLVMPattern<GemmF16Op> {
       }
     };
     emitOutputTile(false);
+    if (packedC)
+      assembly += "vsetvli t0, zero, e16, m1, ta, ma\n\t";
     assembly += "1:\n\tvle16.v v2, (t1)\n\t";
     if (paired) {
       // Preserve the packed B layout. Its four K8 panels occupy one aligned

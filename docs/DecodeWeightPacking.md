@@ -266,3 +266,51 @@ parameter file, `arg0-decode-plain.data`, for Decode. Both files use the same
 parameter offsets. The weight reuse manifest records the Prefill layout
 and the indices and shapes of packed parameters to distinguish layouts of
 the same size.
+
+### Optional K blocking for FP16 Prefill
+
+In an FP16 model spec with `ime_prefill_shapes` or `ime_prefill_packing`,
+set `"ime_prefill_k_block": 3072` to block the reduction. Optionally add
+`"ime_prefill_double_buffer": true` to stage the next panel. The defaults
+are zero and false. Double buffering requires a positive block depth.
+The model build links the panel runtime automatically for either blocked
+schedule, including when `BUDDY_SPACEMIT_TCM=0` selects heap storage.
+Blocked reductions use eight-row tiles. The optional 16-row kernel still
+applies to full-K projections in the same model.
+
+For a static FP16 matmul on K3, the following pass options split the
+reduction into blocks of 256 elements and stage the next B panel between
+eight-row GEMMs. Link the generated code with
+`runtime/spacemit/BuddySpacemitTcm.c` and use `-llvm-request-c-wrappers`
+in the LLVM lowering pipeline.
+
+```shell
+buddy-opt input.mlir -lower-linalg-to-ime="target=k3 a100-fp16=true a100-gemm=true gemm-k-block=256 gemm-double-buffer=true"
+```
+
+The block depth must be a multiple of eight. Zero (the default) leaves
+the existing full-K lowering in place. A block covering the whole K also
+uses that lowering. To pack and consume one panel at a time, omit
+`gemm-double-buffer`. Both schedules preserve the K order, start with
+the incoming C values and convert the FP32 partial sums to FP16 only
+after the final block.
+Only complete 8x32 tiles of ordinary matmul use this schedule. The existing
+row tail handles any remaining rows. Transposed B, batch matmul and
+convolution keep their existing schedules.
+
+Each worker needs 64 bytes per K row for a 32-column FP16 B panel.
+Two slots need `64 * min(K, 2 * block)` bytes. For example, two 3072-row
+panels fit in a 384 KiB half-region. With a block of 3328 and K = 6152,
+the two panels need 512 bytes more than that limit. The runtime uses
+ordinary memory for an oversized request, an occupied pair or an
+unavailable TCM device. Set `BUDDY_SPACEMIT_TCM=0` to test that path.
+Pin workers to their local core pairs for performance. A region used by
+the persistent activation API and a region used for transient scratch
+remain separate for the lifetime of the library.
+
+With offline Prefill packing enabled, full-K GEMM reads the packed B panel
+directly. When K blocking is requested and K exceeds the block size, the
+lowering copies contiguous slices of the packed panel into the reserved
+slots. It neither unpacks the weight nor repeats the online B transform.
+This extra copy can cost more than direct reads. Measure both paths before
+enabling blocking on a model.

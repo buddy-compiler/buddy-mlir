@@ -1,6 +1,8 @@
 // RUN: buddy-opt %s -eliminate-empty-tensors -empty-tensor-to-alloc-tensor -one-shot-bufferize="bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map" -lower-linalg-to-ime="target=k3 a100-fp16=true a100-gemm=true" | FileCheck %s
 // RUN: buddy-opt %s -eliminate-empty-tensors -empty-tensor-to-alloc-tensor -one-shot-bufferize="bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map" -lower-linalg-to-ime="target=k3 a100-fp16=true a100-gemm=true a100-gemm-tile-m=16" | FileCheck %s --check-prefix=TILE16
 // RUN: buddy-opt %s -eliminate-empty-tensors -empty-tensor-to-alloc-tensor -one-shot-bufferize="bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map" -lower-linalg-to-ime="target=k3 a100-fp16=true a100-gemm=true" -lower-ime="target=k3" | FileCheck %s --check-prefix=LOWER
+// RUN: buddy-opt %s -eliminate-empty-tensors -empty-tensor-to-alloc-tensor -one-shot-bufferize="bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map" -lower-linalg-to-ime="target=k3 a100-fp16=true a100-gemm=true gemm-k-block=8 gemm-double-buffer=true" | FileCheck %s --check-prefix=BLOCK
+// RUN: buddy-opt %s -eliminate-empty-tensors -empty-tensor-to-alloc-tensor -one-shot-bufferize="bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map" -lower-linalg-to-ime="target=k3 a100-fp16=true a100-gemm=true gemm-k-block=8 gemm-double-buffer=true" -lower-ime="target=k3" | FileCheck %s --check-prefix=STAGED
 // RUN: not buddy-opt %s -lower-linalg-to-ime="target=k3" 2>&1 | FileCheck %s --check-prefix=ERROR
 
 func.func @offline(%a: tensor<16x24xf16>,
@@ -32,6 +34,20 @@ func.func @offline(%a: tensor<16x24xf16>,
 // LOWER-LABEL: func.func @offline
 // LOWER-NOT: vsseg8e16.v
 // LOWER: smt.vfwmadot
+// BLOCK-LABEL: func.func @offline
+// BLOCK-NOT: linalg.unpack
+// BLOCK-NOT: ime.pack_b_f16
+// BLOCK: %[[B:.*]] = memref.reinterpret_cast
+// BLOCK: call @buddy_spacemit_acquire_panels
+// BLOCK: %[[SLICE:.*]] = memref.subview %[[B]][
+// BLOCK: memref.copy %[[SLICE]],
+// BLOCK: ime.gemm_f16
+// BLOCK: memref.copy
+// BLOCK: ime.gemm_f16
+// BLOCK: call @buddy_spacemit_release_panels
+// STAGED-LABEL: func.func @offline
+// STAGED-NOT: vsseg8e16.v
+// STAGED: smt.vfwmadot
 // ERROR: A100 Prefill packed weight requires a compatible IME GEMM
 
 // CHECK-LABEL: func.func @online

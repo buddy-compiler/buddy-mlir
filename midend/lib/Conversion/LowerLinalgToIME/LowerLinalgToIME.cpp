@@ -35,6 +35,9 @@
 #include "Dialect/IME/IMEDialect.h"
 #include "Dialect/IME/IMEOps.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
+
+#include <algorithm>
 
 using namespace mlir;
 using namespace buddy::ime;
@@ -171,6 +174,201 @@ static Value checkGemvStrides(PatternRewriter &rewriter, Location loc,
   return memref::CastOp::create(rewriter, loc, checked, value);
 }
 
+static Value acquirePanelSlots(PatternRewriter &b, Location loc,
+                               int64_t bytesPerSlot, bool doubleBuffer) {
+  auto bufferType = MemRefType::get({ShapedType::kDynamic}, b.getI8Type());
+  StringRef acquire = "buddy_spacemit_acquire_panels";
+  StringRef release = "buddy_spacemit_release_panels";
+  {
+    OpBuilder::InsertionGuard guard(b);
+    auto module =
+        b.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
+    b.setInsertionPointToStart(module.getBody());
+    for (auto [name, type] :
+         {std::make_pair(acquire,
+                         b.getFunctionType({b.getI64Type(), b.getI64Type()},
+                                           {bufferType})),
+          std::make_pair(release, b.getFunctionType({bufferType}, {}))})
+      if (!module.lookupSymbol<func::FuncOp>(name)) {
+        auto decl = func::FuncOp::create(b, loc, name, type);
+        decl.setPrivate();
+        decl->setAttr("llvm.emit_c_interface", b.getUnitAttr());
+      }
+  }
+  Value bytes = arith::ConstantIntOp::create(b, loc, bytesPerSlot, 64);
+  Value slots = arith::ConstantIntOp::create(b, loc, doubleBuffer ? 2 : 1, 64);
+  return func::CallOp::create(b, loc, acquire, TypeRange{bufferType},
+                              ValueRange{bytes, slots})
+      .getResult(0);
+}
+
+// Only loop-carried slots must have identical types. Stage the next panel
+// between row tiles. A single slot keeps the same tile computation without
+// overlap.
+static void runPanelBlocks(
+    PatternRewriter &b, Location loc, int64_t k, int64_t blockK, Value panel,
+    Value other, llvm::function_ref<void(Value, Value, Value, int64_t)> pack,
+    llvm::function_ref<void(Value, Value, int64_t, Value, int64_t)> emitRows) {
+  auto index = [&](int64_t v) {
+    return arith::ConstantIndexOp::create(b, loc, v);
+  };
+  Value zero = index(0);
+  int64_t end = k - k % blockK;
+  if (other) {
+    pack(zero, panel, zero, blockK);
+    Value current = panel, next = other;
+    if (end > blockK) {
+      auto blocks = scf::ForOp::create(b, loc, zero, index(end - blockK),
+                                       index(blockK), ValueRange{panel, other});
+      b.setInsertionPointToStart(blocks.getBody());
+      ValueRange slots = blocks.getRegionIterArgs();
+      emitRows(blocks.getInductionVar(), slots[0], blockK, slots[1], blockK);
+      scf::YieldOp::create(b, loc, ValueRange{slots[1], slots[0]});
+      b.setInsertionPointAfter(blocks);
+      current = blocks.getResult(0);
+      next = blocks.getResult(1);
+    }
+    emitRows(index(end - blockK), current, blockK, next, k - end);
+    if (end != k)
+      emitRows(index(end), next, k - end, {}, 0);
+  } else {
+    auto serialBlock = [&](Value begin, int64_t len) {
+      pack(begin, panel, zero, len);
+      emitRows(begin, panel, len, {}, 0);
+    };
+    auto loop = scf::ForOp::create(b, loc, zero, index(end), index(blockK));
+    b.setInsertionPointToStart(loop.getBody());
+    serialBlock(loop.getInductionVar(), blockK);
+    b.setInsertionPointAfter(loop);
+    if (end != k)
+      serialBlock(index(end), k - end);
+  }
+}
+
+// Keep one short B panel hot across all eight-row output tiles. A partial C
+// stays in FP32 between K blocks and is narrowed just once at the end.
+static void emitBlockedGemmPanel(PatternRewriter &b, Location loc,
+                                 Value packedA, Value B, Value C, Value column,
+                                 int64_t m, int64_t k, int64_t n,
+                                 int64_t blockK, bool doubleBuffer,
+                                 Value prepackedPanel) {
+  OpBuilder::InsertionGuard guard(b);
+  auto index = [&](int64_t v) {
+    return arith::ConstantIndexOp::create(b, loc, v);
+  };
+  auto attr = [&](int64_t v) { return b.getIndexAttr(v); };
+  Value zero = index(0), one = index(1), eight = index(8), rows = index(m);
+  auto panelType = MemRefType::get({blockK * 32}, b.getF16Type());
+  // When only the tail follows the first block, the second panel never
+  // rotates back into the loop. Lease one contiguous span for the two
+  // unequal views so an unused suffix cannot force a TCM fallback.
+  const int64_t otherK = std::min(blockK, k - blockK);
+  const bool shortPair = doubleBuffer && otherK < blockK;
+  const int64_t leaseK = shortPair ? k : blockK;
+  Value buffer =
+      acquirePanelSlots(b, loc, leaseK * 32 * 2, doubleBuffer && !shortPair);
+  Value panel =
+      memref::ViewOp::create(b, loc, panelType, buffer, zero, ValueRange{});
+  // One row of acc is a whole IME accumulator (8 x 8 FP32 lanes).
+  Value acc = memref::AllocOp::create(
+      b, loc, MemRefType::get({m / 8 * 4, 64}, b.getF32Type()));
+  auto f16 = VectorType::get({8}, b.getF16Type());
+  auto f32 = VectorType::get({8}, b.getF32Type());
+  auto tileBase = [&](Value row) -> Value {
+    Value block = arith::DivUIOp::create(b, loc, row, eight);
+    return arith::MulIOp::create(b, loc, block, index(4));
+  };
+  auto transferC = [&](bool initialize) {
+    OpBuilder::InsertionGuard guard(b);
+    auto loop = scf::ForOp::create(b, loc, zero, rows, one);
+    b.setInsertionPointToStart(loop.getBody());
+    Value row = loop.getInductionVar();
+    Value tile = tileBase(row);
+    Value inner = arith::RemUIOp::create(b, loc, row, eight);
+    Value lane = arith::MulIOp::create(b, loc, inner, eight);
+    for (int group = 0; group < 4; ++group) {
+      Value groupRow = arith::AddIOp::create(b, loc, tile, index(group));
+      Value col = arith::AddIOp::create(b, loc, column, index(8 * group));
+      if (initialize) {
+        Value v = vector::LoadOp::create(b, loc, f16, C, ValueRange{row, col});
+        v = arith::ExtFOp::create(b, loc, f32, v);
+        vector::StoreOp::create(b, loc, v, acc, ValueRange{groupRow, lane});
+      } else {
+        Value v = vector::LoadOp::create(b, loc, f32, acc,
+                                         ValueRange{groupRow, lane});
+        v = arith::TruncFOp::create(b, loc, f16, v);
+        vector::StoreOp::create(b, loc, v, C, ValueRange{row, col});
+      }
+    }
+  };
+  transferC(true);
+  auto view = [&](Value source, ArrayRef<OpFoldResult> offsets,
+                  ArrayRef<OpFoldResult> sizes) -> Value {
+    SmallVector<OpFoldResult> strides(sizes.size(), attr(1));
+    return memref::SubViewOp::create(b, loc, source, offsets, sizes, strides);
+  };
+  // A K fragment of 8 rows occupies 8*32 consecutive packed elements.
+  auto pack = [&](Value begin, Value slot, Value slotK, int64_t len) {
+    Value dest = slot;
+    if (len != blockK) {
+      Value offset = arith::MulIOp::create(b, loc, slotK, index(32));
+      dest = view(slot, {offset}, {attr(len * 32)});
+    }
+    if (prepackedPanel) {
+      Value offset = arith::MulIOp::create(b, loc, begin, index(32));
+      Value source = view(prepackedPanel, {offset}, {attr(len * 32)});
+      memref::CopyOp::create(b, loc, source, dest);
+      return;
+    }
+    Value blockB = view(B, {begin, attr(0)}, {attr(len), attr(n)});
+    PackBF16Op::create(b, loc, dest, blockB, column, b.getI64IntegerAttr(len));
+  };
+  auto emitRows = [&](Value begin, Value current, int64_t len, Value next,
+                      int64_t nextLen) {
+    Value packedB =
+        len == blockK ? current : view(current, {attr(0)}, {attr(len * 32)});
+    Value kBase = arith::MulIOp::create(b, loc, begin, eight);
+    Value nextK = arith::AddIOp::create(b, loc, begin, index(len));
+    auto rowRange = [&](int64_t first, int64_t end, int64_t perRow,
+                        int64_t extraK) {
+      if (first == end)
+        return;
+      OpBuilder::InsertionGuard guard(b);
+      auto loop = scf::ForOp::create(b, loc, index(first), index(end), eight);
+      b.setInsertionPointToStart(loop.getBody());
+      Value row = loop.getInductionVar();
+      Value rowBase = arith::MulIOp::create(b, loc, row, index(k));
+      Value offset = arith::AddIOp::create(b, loc, rowBase, kBase);
+      Value a = view(packedA, {offset}, {attr(8 * len)});
+      Value dest = view(acc, {tileBase(row), attr(0)}, {attr(4), attr(64)});
+      GemmF16Op::create(b, loc, dest, a, packedB, zero, zero,
+                        b.getI64IntegerAttr(len), b.getI64IntegerAttr(32));
+      if (perRow) {
+        Value dstK = arith::MulIOp::create(b, loc, row, index(perRow));
+        dstK = arith::AddIOp::create(b, loc, dstK, index(extraK));
+        Value srcK = arith::AddIOp::create(b, loc, nextK, dstK);
+        pack(srcK, next, dstK, perRow * 8);
+      }
+    };
+    // Distribute whole K8 tiles across current 8-row GEMMs. At most two
+    // constant fragment sizes are needed even when the next panel is a tail.
+    int64_t perRow = nextLen / m, extraK = nextLen % m;
+    rowRange(0, extraK, perRow + 1, 0);
+    rowRange(extraK, m, perRow, extraK);
+  };
+  Value other;
+  if (doubleBuffer) {
+    auto otherType = MemRefType::get({otherK * 32}, b.getF16Type());
+    other = memref::ViewOp::create(b, loc, otherType, buffer,
+                                   index(blockK * 32 * 2), ValueRange{});
+  }
+  runPanelBlocks(b, loc, k, blockK, panel, other, pack, emitRows);
+  transferC(false);
+  memref::DeallocOp::create(b, loc, acc);
+  func::CallOp::create(b, loc, "buddy_spacemit_release_panels", TypeRange{},
+                       ValueRange{buffer});
+}
+
 static constexpr llvm::StringLiteral prepackedGemmBAttr =
     "ime.prefill_packed_b";
 
@@ -237,7 +435,8 @@ static bool isRowMajor2D(MemRefType ty, int64_t N) {
 static void emitA100FastGemmF16(PatternRewriter &rewriter, Location loc,
                                 Value A, Value B, Value C, int64_t M, int64_t K,
                                 int64_t N, bool transposeB, bool useParallel,
-                                int64_t gemmTileM = 8,
+                                int64_t gemmTileM = 8, int64_t kBlock = 0,
+                                bool doubleBuffer = false,
                                 Value prepackedB = Value()) {
   assert((!prepackedB || (!transposeB && M % 8 == 0 && N % 32 == 0)) &&
          "prepacked B requires non-transposed full-tile A100 GEMM");
@@ -347,61 +546,70 @@ static void emitA100FastGemmF16(PatternRewriter &rewriter, Location loc,
         rewriter, loc, panelType, packedMetadata.getBaseBuffer(), offset,
         ArrayRef<OpFoldResult>{rewriter.getIndexAttr(panelSize)},
         ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1)});
+  }
+  // A prepacked panel is already in IME order. Stage slices only when the
+  // caller explicitly requests K blocking, otherwise consume it in place.
+  if (!transposeB && kBlock && K > kBlock) {
+    emitBlockedGemmPanel(rewriter, loc, packedA, B, C, colVar, tiledM, K, N,
+                         kBlock, doubleBuffer, packedB);
   } else {
-    packedB = memref::AllocOp::create(rewriter, loc,
-                                      MemRefType::get({panelSize}, elemTy));
-  }
-  if (!prepackedB && !transposeB) {
-    PackBF16Op::create(rewriter, loc, packedB, B, colVar,
-                       rewriter.getI64IntegerAttr(K));
-  } else if (transposeB) {
-    auto packBK = scf::ForOp::create(rewriter, loc, zero, boundK, eight);
-    rewriter.setInsertionPointToStart(packBK.getBody());
-    Value kbB = packBK.getInductionVar();
-    Value kBlockOff = arith::MulIOp::create(rewriter, loc, kbB, thirtyTwo);
-    auto packBN = scf::ForOp::create(rewriter, loc, zero, thirtyTwo, one);
-    rewriter.setInsertionPointToStart(packBN.getBody());
-    Value localN = packBN.getInductionVar();
-    Value srcRow = arith::AddIOp::create(rewriter, loc, colVar, localN);
-    Value dstOff = arith::AddIOp::create(
-        rewriter, loc, kBlockOff,
-        arith::MulIOp::create(rewriter, loc, localN, eight));
-    if (bUnit) {
-      Value vec =
-          vector::LoadOp::create(rewriter, loc, VectorType::get({8}, elemTy), B,
-                                 ValueRange{srcRow, kbB});
-      vector::StoreOp::create(rewriter, loc, vec, packedB, ValueRange{dstOff});
-    } else {
-      auto packBKK = scf::ForOp::create(rewriter, loc, zero, eight, one);
-      rewriter.setInsertionPointToStart(packBKK.getBody());
-      Value kk = packBKK.getInductionVar();
-      Value val = memref::LoadOp::create(
-          rewriter, loc, B,
-          ValueRange{srcRow, arith::AddIOp::create(rewriter, loc, kbB, kk)});
-      memref::StoreOp::create(
-          rewriter, loc, val, packedB,
-          ValueRange{arith::AddIOp::create(rewriter, loc, dstOff, kk)});
+    if (!prepackedB) {
+      packedB = memref::AllocOp::create(rewriter, loc,
+                                        MemRefType::get({panelSize}, elemTy));
     }
-    rewriter.setInsertionPointAfter(packBK);
+    if (!prepackedB && !transposeB) {
+      PackBF16Op::create(rewriter, loc, packedB, B, colVar,
+                         rewriter.getI64IntegerAttr(K));
+    } else if (transposeB) {
+      auto packBK = scf::ForOp::create(rewriter, loc, zero, boundK, eight);
+      rewriter.setInsertionPointToStart(packBK.getBody());
+      Value kbB = packBK.getInductionVar();
+      Value kBlockOff = arith::MulIOp::create(rewriter, loc, kbB, thirtyTwo);
+      auto packBN = scf::ForOp::create(rewriter, loc, zero, thirtyTwo, one);
+      rewriter.setInsertionPointToStart(packBN.getBody());
+      Value localN = packBN.getInductionVar();
+      Value srcRow = arith::AddIOp::create(rewriter, loc, colVar, localN);
+      Value dstOff = arith::AddIOp::create(
+          rewriter, loc, kBlockOff,
+          arith::MulIOp::create(rewriter, loc, localN, eight));
+      if (bUnit) {
+        Value vec =
+            vector::LoadOp::create(rewriter, loc, VectorType::get({8}, elemTy),
+                                   B, ValueRange{srcRow, kbB});
+        vector::StoreOp::create(rewriter, loc, vec, packedB,
+                                ValueRange{dstOff});
+      } else {
+        auto packBKK = scf::ForOp::create(rewriter, loc, zero, eight, one);
+        rewriter.setInsertionPointToStart(packBKK.getBody());
+        Value kk = packBKK.getInductionVar();
+        Value val = memref::LoadOp::create(
+            rewriter, loc, B,
+            ValueRange{srcRow, arith::AddIOp::create(rewriter, loc, kbB, kk)});
+        memref::StoreOp::create(
+            rewriter, loc, val, packedB,
+            ValueRange{arith::AddIOp::create(rewriter, loc, dstOff, kk)});
+      }
+      rewriter.setInsertionPointAfter(packBK);
+    }
+    const int64_t tileRows = std::min(gemmTileM, tiledM);
+    const int64_t fullRows = tiledM - tiledM % tileRows;
+    Value rowLimit = fullRows == tiledM ? boundM : index(fullRows);
+    Value rowStep = tileRows == 8 ? eight : index(tileRows);
+    auto emitGemm = [&](Value row, int64_t numRows) {
+      GemmF16Op::create(rewriter, loc, C, packedA, packedB, row, colVar,
+                        rewriter.getI64IntegerAttr(K),
+                        rewriter.getI64IntegerAttr(N),
+                        rewriter.getI64IntegerAttr(numRows));
+    };
+    auto rows = scf::ForOp::create(rewriter, loc, zero, rowLimit, rowStep);
+    rewriter.setInsertionPointToStart(rows.getBody());
+    emitGemm(rows.getInductionVar(), tileRows);
+    rewriter.setInsertionPointAfter(rows);
+    if (fullRows != tiledM)
+      emitGemm(rowLimit, 8);
+    if (!prepackedB)
+      memref::DeallocOp::create(rewriter, loc, packedB);
   }
-  const int64_t tileRows = std::min(gemmTileM, tiledM);
-  const int64_t fullRows = tiledM - tiledM % tileRows;
-  Value rowLimit = fullRows == tiledM ? boundM : index(fullRows);
-  Value rowStep = tileRows == 8 ? eight : index(tileRows);
-  auto emitGemm = [&](Value row, int64_t numRows) {
-    GemmF16Op::create(rewriter, loc, C, packedA, packedB, row, colVar,
-                      rewriter.getI64IntegerAttr(K),
-                      rewriter.getI64IntegerAttr(N),
-                      rewriter.getI64IntegerAttr(numRows));
-  };
-  auto rows = scf::ForOp::create(rewriter, loc, zero, rowLimit, rowStep);
-  rewriter.setInsertionPointToStart(rows.getBody());
-  emitGemm(rows.getInductionVar(), tileRows);
-  rewriter.setInsertionPointAfter(rows);
-  if (fullRows != tiledM)
-    emitGemm(rowLimit, 8);
-  if (!prepackedB)
-    memref::DeallocOp::create(rewriter, loc, packedB);
   rewriter.setInsertionPointAfter(columnsOp);
   memref::DeallocOp::create(rewriter, loc, packedA);
 
@@ -556,12 +764,13 @@ public:
                       int64_t packedWidth = 0, bool parallelTiles = false,
                       bool verifyFP16 = false, bool a100 = false,
                       bool fastGemv = false, bool fastGemm = false,
-                      int64_t gemmPanelWidth = 32, int64_t gemmTileM = 8)
+                      int64_t gemmPanelWidth = 32, int64_t gemmTileM = 8,
+                      int64_t kBlock = 0, bool doubleBuffer = false)
       : OpRewritePattern(context), k3(k3), shapes(shapes.str()),
         packedWidth(packedWidth), parallelTiles(parallelTiles),
         verifyFP16(verifyFP16), a100(a100), fastGemv(fastGemv),
         fastGemm(fastGemm), gemmPanelWidth(gemmPanelWidth),
-        gemmTileM(gemmTileM) {}
+        gemmTileM(gemmTileM), kBlock(kBlock), doubleBuffer(doubleBuffer) {}
 
   LogicalResult matchAndRewrite(linalg::MatmulOp matmulOp,
                                 PatternRewriter &rewriter) const override {
@@ -679,6 +888,7 @@ public:
       linalg::UnPackOp prepacked = findPrepackedGemmB(matmulOp, B, M, K, N);
       emitA100FastGemmF16(rewriter, loc, A, B, C, M, K, N,
                           /*transposeB=*/false, /*useParallel=*/true, gemmTileM,
+                          kBlock, doubleBuffer,
                           prepacked ? prepacked.getSource() : Value());
       rewriter.eraseOp(matmulOp);
       if (prepacked) {
@@ -982,6 +1192,8 @@ private:
   bool fastGemm;
   int64_t gemmPanelWidth;
   int64_t gemmTileM;
+  int64_t kBlock;
+  bool doubleBuffer;
 };
 
 class GenericMatmulToIMELowering : public OpRewritePattern<linalg::GenericOp> {
@@ -1928,6 +2140,17 @@ public:
       llvm::cl::desc("Runtime Prefill packing panel width (only 32 supported)"),
       llvm::cl::init(32)};
 
+  Option<int64_t> kBlock{
+      *this, "gemm-k-block",
+      llvm::cl::desc("K elements per online A100 B panel (0 uses full K)"),
+      llvm::cl::init(0)};
+
+  Option<bool> doubleBuffer{
+      *this, "gemm-double-buffer",
+      llvm::cl::desc(
+          "Stage the next online B panel between eight-row IME GEMMs"),
+      llvm::cl::init(false)};
+
   Option<bool> a100Gemm{
       *this, "a100-gemm",
       llvm::cl::desc("Use packed Prefill panels and register-resident GEMM"),
@@ -1947,7 +2170,7 @@ public:
       llvm::cl::init(false)};
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<IMEDialect>();
+    registry.insert<IMEDialect, func::FuncDialect>();
     registry.insert<linalg::LinalgDialect>();
     registry.insert<scf::SCFDialect>();
     registry.insert<arith::ArithDialect>();
@@ -2483,6 +2706,15 @@ void LowerLinalgToIMEPass::runOnOperation() {
     module.emitError("packed-vector-size must be nonnegative");
     return signalPassFailure();
   }
+  if (kBlock < 0 || kBlock % 8 || (kBlock && !a100Gemm)) {
+    module.emitError(
+        "gemm-k-block requires a100-gemm and a nonnegative multiple of 8");
+    return signalPassFailure();
+  }
+  if (doubleBuffer && !kBlock) {
+    module.emitError("gemm-double-buffer requires gemm-k-block");
+    return signalPassFailure();
+  }
   if (gemmPanelWidth != 32) {
     module.emitError("A100 Prefill packing only supports gemm-panel-width=32");
     return signalPassFailure();
@@ -2505,9 +2737,10 @@ void LowerLinalgToIMEPass::runOnOperation() {
     if (fuseAttention)
       ime_lowering::rewriteTiledAttention(module, verifyFP16);
   }
-  patterns.add<MatmulToIMELowering>(
-      context, k3, matmulShapes, packedVectorSize, parallelTiles, verifyFP16,
-      a100FP16, a100Gemv, a100Gemm, gemmPanelWidth, a100GemmTileM);
+  patterns.add<MatmulToIMELowering>(context, k3, matmulShapes, packedVectorSize,
+                                    parallelTiles, verifyFP16, a100FP16,
+                                    a100Gemv, a100Gemm, gemmPanelWidth,
+                                    a100GemmTileM, kBlock, doubleBuffer);
   if (a100Gemm) {
     patterns.add<MatmulTransposeBFastGemmLowering>(context, matmulShapes,
                                                    verifyFP16);
