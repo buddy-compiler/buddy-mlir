@@ -579,7 +579,17 @@ def export_qwen4_ngram_table(model, output_dir: str, file_name: str) -> dict:
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-def compile_graphs(model, config: dict):
+def _trace_input(model, tokens, hidden_input):
+    if hidden_input:
+        return {
+            "inputs_embeds": torch.zeros(
+                (1, tokens, model.config.hidden_size), dtype=model.dtype
+            )
+        }
+    return {"input_ids": torch.zeros((1, tokens), dtype=torch.int64)}
+
+
+def compile_graphs(model, config: dict, *, hidden_input: bool = False):
     """Run DynamoCompiler to produce prefill and decode graphs."""
     max_token_len = config["shape"]["max_token_len"]
 
@@ -595,24 +605,22 @@ def compile_graphs(model, config: dict):
     )
 
     with torch.no_grad():
-        data_prefill = {
-            "input_ids": torch.zeros((1, max_token_len), dtype=torch.int64)
-        }
-        data_decode = {"input_ids": torch.zeros((1, 1), dtype=torch.int64)}
         cache_position = decode_trace_position(max_token_len)
 
         graphs_prefill = prefill_compiler.importer(
             model,
-            input_ids=data_prefill["input_ids"],
+            **_trace_input(model, max_token_len, hidden_input),
             use_cache=True,
             cache_implementation="static",
         )
 
-        past_kv_decode = _warmed_static_cache(model, max_token_len)
+        past_kv_decode = _warmed_static_cache(
+            model, max_token_len, hidden_input=hidden_input
+        )
 
         graphs_decode = decode_compiler.importer(
             model,
-            input_ids=data_decode["input_ids"],
+            **_trace_input(model, 1, hidden_input),
             use_cache=True,
             cache_position=cache_position,
             past_key_values=past_kv_decode,
@@ -639,14 +647,14 @@ def decode_trace_position(max_token_len: int) -> torch.Tensor:
     return torch.tensor([min(1, max_token_len - 1)], dtype=torch.int64)
 
 
-def _warmed_static_cache(model, max_token_len: int):
+def _warmed_static_cache(model, max_token_len: int, *, hidden_input=False):
     """A StaticCache whose layers are allocated: StaticCache allocates them on
     the first update, and a cache passed to a trace must already hold its
     tensors so that they become graph inputs. Allocated by a one-token call
     at position 0, which also advances the cache by one token."""
     cache = StaticCache(config=model.config, max_cache_len=max_token_len)
     model(
-        input_ids=torch.zeros((1, 1), dtype=torch.int64),
+        **_trace_input(model, 1, hidden_input),
         past_key_values=cache,
         use_cache=True,
         cache_implementation="static",
