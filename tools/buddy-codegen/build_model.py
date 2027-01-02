@@ -203,12 +203,13 @@ def main() -> int:
         "paddleocr",
         "yolov8",
         "ltx_video",
+        "mms",
     }:
         print(
             "error: unsupported model_family in spec: "
             f"{model_family!r} (supported: deepseek_r1, qwen3, whisper, qwen3_vl, "
             "qwen3_vl_moe, qwen4_moe, bge_m3, proteinglm, paddleocr, yolov8, "
-            "ltx_video)",
+            "ltx_video, mms)",
             file=sys.stderr,
         )
         return 1
@@ -485,6 +486,21 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
+
+    elif model_family == "mms":
+        cmake_args.extend(
+            [
+                f"-DBUDDY_MMS_SPEC={spec}",
+                "-DBUDDY_BUILD_MMS_MODEL=ON",
+                f"-DBUDDY_MMS_MODEL_PATH={local_model or ''}",
+            ]
+        )
+        if args.hf_config is not None:
+            print(
+                "warning: --hf-config is ignored for mms; the importer "
+                "reads config.json from the model snapshot.",
+                file=sys.stderr,
+            )
 
     if args.is_rvv_crosscompile:
         cmake_args.extend(
