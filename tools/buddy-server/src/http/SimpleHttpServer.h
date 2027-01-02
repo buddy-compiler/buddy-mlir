@@ -17,9 +17,14 @@
 #ifndef BUDDY_TOOLS_BUDDY_SERVER_SIMPLEHTTPSERVER_H
 #define BUDDY_TOOLS_BUDDY_SERVER_SIMPLEHTTPSERVER_H
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <string>
+#include <utility>
 
 namespace buddy {
 namespace server {
@@ -41,7 +46,9 @@ struct HttpResponse {
 
 class ResponseWriter {
 public:
-  explicit ResponseWriter(int fd);
+  explicit ResponseWriter(int fd, std::chrono::seconds timeout = {},
+                          bool headersOnly = false);
+  bool cancelled() noexcept;
 
   bool sendResponse(const HttpResponse &response);
   bool startSse(int status = 200);
@@ -52,7 +59,10 @@ public:
   bool isSse() const { return sseStarted; }
 
 private:
-  int fd = -1;
+  int fd;
+  std::chrono::seconds timeout;
+  bool headersOnly;
+  std::atomic<bool> failed{false};
   bool responseStarted = false;
   bool sseStarted = false;
 };
@@ -64,12 +74,23 @@ public:
   void get(const std::string &path, HttpHandler handler);
   void post(const std::string &path, HttpHandler handler);
 
-  void listen(const std::string &host, int port);
+  // A custom router owns all path and method decisions for its deployment.
+  SimpleHttpServer() = default;
+  SimpleHttpServer(HttpHandler router, std::chrono::seconds timeout)
+      : router(std::move(router)), timeout(timeout) {}
+  void listen(const std::string &host, int port,
+              std::function<void()> onListening = {});
+  void stop();
 
 private:
   std::map<std::string, HttpHandler> getHandlers;
   std::map<std::string, HttpHandler> postHandlers;
 
+  HttpHandler router;
+  std::chrono::seconds timeout{0};
+  std::mutex mutex;
+  std::condition_variable stopped;
+  int listener = -1;
   void handleClient(int clientFd);
 };
 

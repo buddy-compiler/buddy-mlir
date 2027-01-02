@@ -14,8 +14,8 @@ chooses the entry once. The server chooses each fully versioned operation.
 | Exported descriptors | Default | `--abi-version 1` | `--abi-version 2` |
 | --- | --- | --- | --- |
 | V1 | Serve V1 | Serve V1 | Fail |
-| V2 | Fail with selection hint | Fail | Inspect V2 |
-| Both | Serve V1 | Serve V1 | Inspect V2 |
+| V2 | Fail with selection hint | Fail | Serve V2 |
+| Both | Serve V1 | Serve V1 | Serve V2 |
 
 A missing, damaged or incompatible selected entry fails startup. There is no
 fallback to the other version. The older `buddy_model_plugin_descriptor_v1`
@@ -25,12 +25,18 @@ entry is unsupported.
 build/bin/buddy-server --model model.rax --abi-version 2
 ```
 
-This command loads dependencies, calls `open`, runs `buddy.describe@1`,
-validates and prints the instance description, closes the instance and exits.
-V2 requires UTF-8 for deployment paths, model names and manifest attributes.
-Invalid strings produce a diagnostic and a nonzero exit before plugin loading.
-V2 has no HTTP routes or SSE transport yet. Existing production plugins use V1.
-The runner library, RAX format and `buddy-cli` are unchanged.
+The server listens first and loads dependencies, calls `open`, runs
+`buddy.describe@1` and validates the description in the background.
+It publishes the instance and its HTTP capabilities together. Until then
+`GET /health` and the other V2 routes return 503. Discovery and loading
+failures stop the listener, drain connections and exit with an error.
+Deployment paths, model names and manifest attributes must be UTF-8.
+The server passes the nonempty `--model-type` override or the manifest
+name as `model_name` and rejects missing names before `open`.
+
+See [V2 text generation](README.md#v2-text-generation) for curl and Python
+examples, including streaming and errors. Existing production plugins use
+V1. The runner library, RAX format and `buddy-cli` are unchanged.
 
 ## Implement a plugin
 
@@ -43,7 +49,7 @@ Fixed string and byte views retain their array strides. Add optional record
 fields only at the end. Changing ownership, layout of existing fields or
 synchronous callback semantics requires separate ABI version review.
 
-1. `open` borrows a payload for the duration of the call. Server inspection
+1. `open` borrows a payload for the duration of the call. The server
    supplies `rax_path`, `model_name`, `model_so_path`, `weight_paths`,
    `vocab_path`, `chat_template_path` and `attributes`. Copy retained values.
    On failure clean up partial resources and leave the output handle null.
@@ -171,6 +177,51 @@ link `buddy_runtime_llm`, pass plugin defaults and mandatory stop IDs to
 controller callbacks and return `finalResult` once. The controller matches
 raw stop bytes across tokens and accounts for usage.
 
+## HTTP mapping
+
+`GET /v1/models` and `GET /v1/models/{model}/capabilities` use cached
+data without taking an execution slot. HTTP exposes only text operations.
+`POST /v1/completions` selects `buddy.completion@1` and
+`POST /v1/chat/completions` selects `buddy.chat@1`. No conversion between
+operations takes place. Chat strings become individual text blocks.
+The host validates client options against the frozen rules before opening
+SSE. The loader still validates the translated request on admission.
+
+For example, the HTTP request below maps to the completion payload in
+[Discover and validate](#discover-and-validate).
+
+```json
+{"model":"demo","prompt":"Hello","seed":0,
+ "buddy":{"max_new_tokens":0,"extensions":{"custom_sampling":0.8}}}
+```
+
+Model ID, `n`, `stream_options` and `buddy.include_token_id` stay in the
+HTTP layer. Public budget aliases become `generation.max_new_tokens`.
+The plugin declares one `max_new_tokens` rule. HTTP discovery reports its
+requirement once in `budget.required` and lists the mutually exclusive
+names in `budget.aliases`. Each alias keeps its own value constraints.
+Public aliases appear only when at least one positive integer is valid.
+
+The HTTP service uses `ModelServiceV2(0)` with the instance's concurrency
+limit. Streaming clients receive HTTP 200 before admission. If admission
+or execution fails, the host sends a single `data:` error frame on a
+writable stream. Only a successful invocation can produce a finish block,
+an optional usage block and `[DONE]`. If the plugin emitted no nonempty
+delta, the host first sends any nonempty final text once. The first chat
+delta carries `"role": "assistant"` exactly once, even when its text is empty.
+If a successful chat call emitted no chunks and returned empty content, the
+host sends `{"role":"assistant","content":""}` as the delta before the finish
+block.
+
+Writes are synchronous. A write failure cancels the call and returns
+`BUDDY_EMIT_CANCEL_V2` from an active event callback. Both response modes
+supply a nonblocking cancellation probe and set `deadlineUnixNs` to zero.
+The probe detects a reset or socket failure. Read EOF alone can mean the
+client closed its write side and is waiting for output. A graceful close
+may therefore go undetected during prefill until a subsequent write fails.
+The CLI write timeout applies to individual writes of whole responses,
+headers or frames. It leaves prefill and between-frame generation unlimited.
+
 ## Completion and shutdown
 
 Only streaming calls can emit `CHUNK` events with `delta` and optional
@@ -200,9 +251,12 @@ leaves no published instance or stale capabilities.
 
 ## Verify and migrate
 
-With tests enabled, run from the repository root on Linux.
+With tests enabled, install the SDK into the Python environment used by
+CMake and run from the repository root on Linux. The SDK test prints its
+version and uses a local server with retries disabled.
 
 ```sh
+python -m pip install openai==2.54.0
 ninja -C build check-buddy-server
 ctest --test-dir build -V -R '^buddy-server-v2-'
 ninja -C build buddy-serving-generation-test buddy-legacy-generation-test
@@ -225,7 +279,9 @@ build/bin/buddy-server-v2-host "$PWD/build/standalone-v2.so" \
 | generation, chat | T04–T06, real controller with scripted execution and ordered blocks |
 | events | T07, success, rejection, malformed sequences and recovery |
 | lifecycle | T08–T09, bounded concurrency, unload and failed replacement |
-| versions | T10, deployment matrix and V1 HTTP regression |
+| versions | T10, deployment matrix, UTF-8, V1 HTTP regression and Linux accept retry for both ABIs |
+| http | V2 startup, discovery, budget aliases, input mapping, exact numeric values, wire framing, status mapping, half-close, reset cancellation and write deadlines |
+| openai-sdk | Official Python client, both generation routes, extra options, usage, HTTP and stream errors |
 
 Numeric layout baselines cover Linux x86-64 LP64. Same-version tests do
 not establish historical binary interoperability. Scripted sessions and

@@ -6,9 +6,12 @@ add_library(buddy-server-core STATIC
   src/BuddyServerApp.cpp
   src/ModelServiceV2.cpp
   src/http/SimpleHttpServer.cpp
+  src/http/RoutesV2.cpp
   src/plugin/ServerModelPluginHandle.cpp
   src/plugin/ServerModelV2.cpp
   src/protocol/AudioTranscriptionJsonCodec.cpp
+  src/protocol/HttpJsonV2.cpp
+  src/protocol/HttpResponseV2.cpp
   src/protocol/JsonCodec.cpp
 )
 target_compile_features(buddy-server-core PUBLIC cxx_std_17)

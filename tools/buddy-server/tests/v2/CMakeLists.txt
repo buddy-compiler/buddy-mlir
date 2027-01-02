@@ -52,6 +52,19 @@ target_link_libraries(buddy-server-v2-broken-v1 PRIVATE buddy_server_adapter)
 
 add_dependencies(buddy-server-v2-tests buddy-server buddy-server-v2-dual
   buddy-server-v2-broken-v1 buddy-server-model-service-fixtures)
+
+# Exercise transient accept(2) errors without a fault hook in the server.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(buddy-server-accept-fault ../../src/buddy-server.cpp AcceptFault.c)
+  target_compile_definitions(buddy-server-accept-fault PRIVATE
+    BUDDY_VERSION="${BUDDY_PACKAGE_VERSION}")
+  target_link_libraries(buddy-server-accept-fault PRIVATE buddy-server-core CLI11)
+  target_link_options(buddy-server-accept-fault PRIVATE "LINKER:--wrap=accept")
+  add_dependencies(buddy-server-v2-tests buddy-server-accept-fault)
+  set(_accept_fault_args $<TARGET_FILE:buddy-server-accept-fault>
+    $<TARGET_FILE:buddy-server-v2-http-plugin>)
+endif()
+
 add_test(NAME buddy-server-v2-versions COMMAND ${CMAKE_COMMAND} -E env
   "PYTHONPATH=${_BUDDY_SERVER_INTEGRATION_DIR}"
   ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/Versions.py
@@ -60,7 +73,23 @@ add_test(NAME buddy-server-v2-versions COMMAND ${CMAKE_COMMAND} -E env
   $<TARGET_FILE:buddy-server-v2-registry-plugin>
   $<TARGET_FILE:buddy-server-v2-dual>
   $<TARGET_FILE:buddy-server-v2-broken-v1>
-  $<TARGET_FILE:buddy-server-legacy-model-plugin>)
+  $<TARGET_FILE:buddy-server-legacy-model-plugin> ${_accept_fault_args})
 add_v2_test(prefixes PrefixesTest.cpp buddy-server-v2-registry-plugin)
 target_sources(buddy-server-v2-prefixes PRIVATE Layout.c)
 target_compile_features(buddy-server-v2-prefixes PRIVATE c_std_11)
+
+add_library(buddy-server-v2-http-plugin MODULE HttpPlugin.cpp)
+target_link_libraries(buddy-server-v2-http-plugin PRIVATE
+  buddy_server_protocol Threads::Threads)
+add_dependencies(buddy-server-v2-tests buddy-server-v2-http-plugin)
+
+function(add_v2_http_test name script)
+  add_test(NAME buddy-server-v2-${name}
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/${script}
+      $<TARGET_FILE:buddy-server> ${_RESIDENT_SERVICE_RAX}
+      $<TARGET_FILE:buddy-server-v2-http-plugin>)
+endfunction()
+add_v2_http_test(http Http.py)
+add_v2_http_test(openai-sdk OpenAISDK.py)
+set_tests_properties(buddy-server-v2-versions buddy-server-v2-http
+  buddy-server-v2-openai-sdk PROPERTIES TIMEOUT 90)

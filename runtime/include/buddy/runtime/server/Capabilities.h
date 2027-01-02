@@ -31,12 +31,17 @@ public:
   // zeroes and empty arrays, after generic checks succeed.
   json::Object validate(const BuddyRequestV2 &request) const;
 
-private:
   struct Operation {
     bool streaming;
     std::set<std::string> inputs;
     Rules parameters, extensions;
   };
+  const Operation *find(StringRef name) const {
+    auto it = operations.find(name.str());
+    return it == operations.end() ? nullptr : &it->second;
+  }
+
+private:
   std::map<std::string, Operation> operations;
   uint32_t concurrency = 1;
 };

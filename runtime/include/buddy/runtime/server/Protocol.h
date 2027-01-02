@@ -18,6 +18,7 @@
 #define BUDDY_RUNTIME_SERVER_PROTOCOL_H
 
 #include "buddy/runtime/core/ServerModelABIV2.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/Support/JSON.h"
 #include <map>
 #include <stdexcept>
@@ -65,11 +66,19 @@ float checkedFloat(double number, StringRef key);
 // JSON. Store them as integers before the description is serialized.
 void normalizeDeclarationIntegers(json::Value &value);
 Rules compileRules(const json::Object &declarations, bool extensions);
-void validateOptions(const Rules &rules, const json::Object &values);
+// On failure, report the option name separately from the diagnostic.
+void validateOptions(const Rules &rules, const json::Object &values,
+                     std::string *field = nullptr);
 
 uint32_t interruption(const BuddyRequestV2 &request) noexcept;
 StringRef operation(const BuddyRequestV2 *request);
-json::Object parseObject(StringRef bytes, const Rules *extensions = nullptr);
+// Transports can report range errors at the original field and check
+// inexact conversions before serialization turns 1.0000000000000001 into 1.
+enum class NumberIssue { OutOfRange, RoundedToInteger };
+using CheckNumber =
+    llvm::function_ref<void(StringRef group, StringRef key, NumberIssue issue)>;
+json::Object parseObject(StringRef bytes, const Rules *extensions = nullptr,
+                         CheckNumber checkNumber = nullptr);
 json::Object metadata(const BuddyPayloadV2 *payload,
                       const Rules *extensions = nullptr);
 BuddyBytesV2 checkedBuffer(const BuddyPayloadV2 &payload, uint64_t index,

@@ -30,6 +30,7 @@ void digits(StringRef &rest) {
 struct Number {
   json::Value value;
   bool roundedToInteger = false;
+  const char *rangeError = nullptr;
 };
 
 // LLVM JSON accepts strtod extensions and silently falls back to double on
@@ -56,8 +57,8 @@ Number number(StringRef &rest) {
     if (!token.getAsInteger(10, i))
       return {i};
     uint64_t u;
-    require(!token.starts_with("-") && !token.getAsInteger(10, u),
-            "JSON integer outside 64-bit range");
+    if (token.starts_with("-") || token.getAsInteger(10, u))
+      return {nullptr, false, "JSON integer outside 64-bit range"};
     return {u};
   }
 
@@ -70,10 +71,12 @@ Number number(StringRef &rest) {
     throw Error(BUDDY_STATUS_INVALID_ARGUMENT_V2,
                 llvm::toString(status.takeError()));
   double n = value.convertToDouble();
-  require(value.isFinite(), "JSON number overflows");
+  if (!value.isFinite())
+    return {nullptr, false, "JSON number overflows"};
   if (value.isInteger() && n >= -0x1p63 && n < 0x1p64) {
     if (*status & llvm::APFloat::opInexact) {
-      require(n != 0, "JSON number underflows");
+      if (n == 0)
+        return {nullptr, false, "JSON number underflows"};
       return {n, true};
     }
     // Preserve exact integer spellings across describe/parse round trips.
@@ -89,7 +92,8 @@ Number number(StringRef &rest) {
 // indices, then restore the checked values. Index every number so ordinary
 // input cannot collide with a marker, even when object keys are reordered.
 StringRef indexNumbers(StringRef rest, std::string &indexed,
-                       llvm::SmallVectorImpl<Number> &numbers) {
+                       llvm::SmallVectorImpl<Number> &numbers,
+                       bool deferRangeErrors) {
   StringRef pending = rest;
   bool quoted = false;
   while (!rest.empty()) {
@@ -103,6 +107,9 @@ StringRef indexNumbers(StringRef rest, std::string &indexed,
       indexed.append(pending.data(), pending.size() - rest.size());
       indexed += std::to_string(numbers.size());
       numbers.push_back(number(rest));
+      if (numbers.back().rangeError && !deferRangeErrors)
+        throw Error(BUDDY_STATUS_INVALID_ARGUMENT_V2,
+                    numbers.back().rangeError);
       pending = rest;
     } else {
       rest = rest.drop_front();
@@ -138,6 +145,7 @@ bool requiresInteger(StringRef group, StringRef key, const json::Object &owner,
 struct NumberReader {
   llvm::ArrayRef<Number> numbers;
   const Rules *extensions;
+  CheckNumber checkNumber;
 
   void restore(json::Value &value, const json::Object &owner, StringRef group,
                StringRef key) const {
@@ -151,7 +159,16 @@ struct NumberReader {
       auto index = value.getAsUINT64();
       require(index && *index < numbers.size(), "invalid JSON numeric index");
       const auto &number = numbers[*index];
-      if (number.roundedToInteger)
+      if (number.rangeError) {
+        // Only defer reporting until the owning field is known. The
+        // callback cannot allow an unrepresentable value through.
+        if (checkNumber)
+          checkNumber(group, key, NumberIssue::OutOfRange);
+        throw Error(BUDDY_STATUS_INVALID_ARGUMENT_V2, number.rangeError);
+      }
+      if (number.roundedToInteger && checkNumber)
+        checkNumber(group, key, NumberIssue::RoundedToInteger);
+      else if (number.roundedToInteger)
         require(!requiresInteger(group, key, owner, extensions),
                 key.str() + ": inexact integer");
       value = number.value;
@@ -160,17 +177,20 @@ struct NumberReader {
 };
 } // namespace
 
-json::Object parseObject(StringRef bytes, const Rules *extensions) {
+json::Object parseObject(StringRef bytes, const Rules *extensions,
+                         CheckNumber checkNumber) {
   std::string indexed;
   llvm::SmallVector<Number, 8> numbers;
-  auto parsed = json::parse(indexNumbers(bytes, indexed, numbers));
+  auto parsed =
+      json::parse(indexNumbers(bytes, indexed, numbers, bool(checkNumber)));
   if (!parsed)
     throw Error(BUDDY_STATUS_INVALID_ARGUMENT_V2,
                 llvm::toString(parsed.takeError()));
   auto *object = parsed->getAsObject();
   require(object, "expected a JSON object");
   if (!numbers.empty())
-    NumberReader{numbers, extensions}.restore(*parsed, *object, {}, {});
+    NumberReader{numbers, extensions, checkNumber}.restore(*parsed, *object, {},
+                                                           {});
   return std::move(*object);
 }
 

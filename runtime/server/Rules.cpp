@@ -223,15 +223,22 @@ Rules compileRules(const json::Object &declarations, bool extensions) {
   return rules;
 }
 
-void validateOptions(const Rules &rules, const json::Object &values) {
+void validateOptions(const Rules &rules, const json::Object &values,
+                     std::string *field) {
   for (const auto &item : values) {
     auto name = item.first.str();
+    if (field)
+      *field = name;
     auto it = rules.find(name);
     support(it != rules.end(), "unsupported option " + name);
     it->second.check(item.second, name);
   }
-  for (const auto &entry : rules)
-    require(!entry.second.required || values.get(entry.first),
-            "missing " + entry.first);
+  for (const auto &entry : rules) {
+    if (entry.second.required && !values.get(entry.first)) {
+      if (field)
+        *field = entry.first;
+      throw Error(BUDDY_STATUS_INVALID_ARGUMENT_V2, "missing " + entry.first);
+    }
+  }
 }
 } // namespace buddy::runtime::v2
