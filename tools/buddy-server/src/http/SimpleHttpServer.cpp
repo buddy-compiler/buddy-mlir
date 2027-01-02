@@ -15,13 +15,17 @@
 //===----------------------------------------------------------------------===//
 
 #include "SimpleHttpServer.h"
+#include "llvm/ADT/ScopeExit.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <climits>
 #include <cstring>
 #include <iostream>
+#include <list>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sstream>
 #include <stdexcept>
 #include <strings.h>
@@ -52,6 +56,21 @@ std::string lower(std::string value) {
   return value;
 }
 
+bool retryAcceptImmediately(int error) {
+  if (error == EINTR || error == EAGAIN || error == EWOULDBLOCK ||
+      error == ECONNABORTED || error == ECONNRESET || error == ETIMEDOUT)
+    return true;
+#ifdef __linux__
+  // Linux accept(2) can surface a pending error on the incoming connection.
+  // The listening socket remains usable.
+  return error == ENETDOWN || error == EPROTO || error == ENOPROTOOPT ||
+         error == EHOSTDOWN || error == ENONET || error == EHOSTUNREACH ||
+         error == EOPNOTSUPP || error == ENETUNREACH || error == EPERM;
+#else
+  return false;
+#endif
+}
+
 std::string reasonPhrase(int status) {
   switch (status) {
   case 200:
@@ -77,19 +96,35 @@ std::string reasonPhrase(int status) {
   }
 }
 
-bool sendAll(int fd, const char *data, size_t size) {
+bool sendAll(int fd, const std::string &data, std::chrono::seconds timeout) {
+  using namespace std::chrono;
+  const bool timed = timeout.count() != 0;
+  const auto deadline = steady_clock::now() + timeout;
   size_t sent = 0;
-  while (sent < size) {
-    ssize_t n = ::send(fd, data + sent, size - sent, MSG_NOSIGNAL);
-    if (n <= 0)
+  while (sent < data.size()) {
+    if (timed && steady_clock::now() >= deadline)
       return false;
-    sent += static_cast<size_t>(n);
+    auto n = ::send(fd, data.data() + sent, data.size() - sent,
+                    MSG_NOSIGNAL | (timed ? MSG_DONTWAIT : 0));
+    if (n > 0) {
+      sent += static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (!timed || !n || (errno != EAGAIN && errno != EWOULDBLOCK))
+      return false;
+
+    // poll takes an int in milliseconds. Long waits may need several polls.
+    auto left = ceil<milliseconds>(deadline - steady_clock::now()).count();
+    if (left <= 0)
+      return false;
+    pollfd socket{fd, POLLOUT, 0};
+    if (::poll(&socket, 1, std::min<decltype(left)>(left, INT_MAX)) < 0 &&
+        errno != EINTR)
+      return false;
   }
   return true;
-}
-
-bool sendAll(int fd, const std::string &data) {
-  return sendAll(fd, data.data(), data.size());
 }
 
 bool readHttpRequest(int fd, HttpRequest &request) {
@@ -156,7 +191,21 @@ bool readHttpRequest(int fd, HttpRequest &request) {
 
 } // namespace
 
-ResponseWriter::ResponseWriter(int fd) : fd(fd) {}
+ResponseWriter::ResponseWriter(int fd, std::chrono::seconds timeout,
+                               bool headersOnly)
+    : fd(fd), timeout(timeout), headersOnly(headersOnly) {}
+
+bool ResponseWriter::cancelled() noexcept {
+  if (!failed.load()) {
+    // A read EOF can be a client waiting for the response after SHUT_WR.
+    // Probe only for socket failures, without consuming data or blocking.
+    pollfd socket{fd, 0, 0};
+    if (::poll(&socket, 1, 0) > 0 &&
+        (socket.revents & (POLLERR | POLLHUP | POLLNVAL)))
+      failed.store(true);
+  }
+  return failed.load();
+}
 
 bool ResponseWriter::sendResponse(const HttpResponse &response) {
   if (responseStarted)
@@ -171,8 +220,9 @@ bool ResponseWriter::sendResponse(const HttpResponse &response) {
   for (const auto &kv : response.headers)
     os << kv.first << ": " << kv.second << "\r\n";
   os << "\r\n";
-  os << response.body;
-  return sendAll(fd, os.str());
+  if (!headersOnly)
+    os << response.body;
+  return writeRaw(os.str());
 }
 
 bool ResponseWriter::startSse(int status) {
@@ -187,7 +237,7 @@ bool ResponseWriter::startSse(int status) {
   os << "Connection: close\r\n";
   os << "X-Accel-Buffering: no\r\n";
   os << "\r\n";
-  return sendAll(fd, os.str());
+  return writeRaw(os.str());
 }
 
 bool ResponseWriter::writeSseData(const std::string &data) {
@@ -204,7 +254,11 @@ bool ResponseWriter::writeSseEvent(const std::string &event,
 }
 
 bool ResponseWriter::writeRaw(const std::string &data) {
-  return sendAll(fd, data);
+  if (failed.load() || !sendAll(fd, data, timeout)) {
+    failed.store(true);
+    return false;
+  }
+  return true;
 }
 
 void SimpleHttpServer::get(const std::string &path, HttpHandler handler) {
@@ -215,7 +269,18 @@ void SimpleHttpServer::post(const std::string &path, HttpHandler handler) {
   postHandlers[path] = std::move(handler);
 }
 
-void SimpleHttpServer::listen(const std::string &host, int port) {
+void SimpleHttpServer::stop() {
+  std::lock_guard<std::mutex> lock(mutex);
+  // The accepting thread owns close(). Wake it even when no clients arrive.
+  if (listener >= 0) {
+    ::shutdown(listener, SHUT_RDWR);
+    listener = -1;
+    stopped.notify_one();
+  }
+}
+
+void SimpleHttpServer::listen(const std::string &host, int port,
+                              std::function<void()> onListening) {
   int serverFd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (serverFd < 0)
     throw std::runtime_error("socket failed: " + std::string(strerror(errno)));
@@ -243,33 +308,115 @@ void SimpleHttpServer::listen(const std::string &host, int port) {
     throw std::runtime_error("listen failed: " + err);
   }
 
+  struct Connection {
+    int fd;
+    std::thread worker;
+  };
+  std::list<Connection> active, finished;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    listener = serverFd;
+  }
+  llvm::scope_exit cleanup([&] {
+    stop();
+    ::close(serverFd);
+    // After stop no worker can move between lists. Interrupt incomplete
+    // reads and join every worker before the app releases its plugins.
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      for (auto &client : active)
+        if (client.fd >= 0)
+          ::shutdown(client.fd, SHUT_RDWR);
+    }
+    for (auto &client : active)
+      client.worker.join();
+    for (auto &client : finished)
+      client.worker.join();
+  });
   std::cerr << "[buddy-server] listening on http://" << host << ":" << port
             << "\n";
+  if (onListening)
+    onListening();
 
+  using namespace std::chrono_literals;
+  constexpr auto initialBackoff = 10ms;
+  auto backoff = initialBackoff;
   while (true) {
     int clientFd = ::accept(serverFd, nullptr, nullptr);
-    if (clientFd < 0)
-      continue;
-    std::thread([this, clientFd] { handleClient(clientFd); }).detach();
+    const int error = errno;
+    std::unique_lock<std::mutex> lock(mutex);
+    if (listener < 0) {
+      if (clientFd >= 0)
+        ::close(clientFd);
+      return;
+    }
+    if (clientFd < 0) {
+      if (retryAcceptImmediately(error))
+        continue;
+      if (error == EMFILE || error == ENFILE || error == ENOBUFS ||
+          error == ENOMEM) {
+        // Leave the mutex free for workers to close their sockets and for
+        // stop() to interrupt the wait while resources are exhausted.
+        if (stopped.wait_for(lock, backoff, [this] { return listener < 0; }))
+          return;
+        backoff = std::min(backoff * 2, 500ms);
+        continue;
+      }
+      throw std::runtime_error("accept failed: " +
+                               std::string(strerror(error)));
+    }
+    backoff = initialBackoff;
+    auto client = active.end();
+    try {
+      client = active.insert(active.end(), Connection{clientFd, {}});
+      client->worker = std::thread([&, client] {
+        handleClient(client->fd);
+        std::lock_guard<std::mutex> lock(mutex);
+        ::close(client->fd);
+        client->fd = -1;
+        if (listener >= 0)
+          finished.splice(finished.end(), active, client);
+      });
+    } catch (...) {
+      ::close(clientFd);
+      if (client != active.end())
+        active.erase(client);
+      throw;
+    }
+    // Reap completed threads on each accept without blocking workers.
+    std::list<Connection> retired;
+    retired.swap(finished);
+    lock.unlock();
+    for (auto &connection : retired)
+      connection.worker.join();
   }
 }
 
 void SimpleHttpServer::handleClient(int clientFd) {
   HttpRequest request;
-  ResponseWriter writer(clientFd);
-
+  bool valid = false;
   try {
-    if (!readHttpRequest(clientFd, request)) {
-      writer.sendResponse(textResponse(400, "bad request\n"));
-      ::close(clientFd);
+    valid = readHttpRequest(clientFd, request);
+  } catch (const std::exception &ex) {
+    if (!router) {
+      ResponseWriter(clientFd).sendResponse(jsonResponse(
+          500, std::string("{\"error\":\"") + ex.what() + "\"}\n"));
       return;
     }
+  }
+  ResponseWriter writer(clientFd, timeout, router && request.method == "HEAD");
+  try {
+    if (!valid) {
+      writer.sendResponse(textResponse(400, "bad request\n"));
+      return;
+    }
+    if (router)
+      return router(request, writer);
 
     const auto &handlers = request.method == "GET" ? getHandlers : postHandlers;
     auto it = handlers.find(request.path);
     if (it == handlers.end()) {
       writer.sendResponse(jsonResponse(404, "{\"error\":\"not found\"}\n"));
-      ::close(clientFd);
       return;
     }
 
@@ -279,8 +426,6 @@ void SimpleHttpServer::handleClient(int clientFd) {
       writer.sendResponse(jsonResponse(500, std::string("{\"error\":\"") +
                                                 ex.what() + "\"}\n"));
   }
-
-  ::close(clientFd);
 }
 
 HttpResponse jsonResponse(int status, const std::string &body) {

@@ -17,9 +17,9 @@
 #include "BuddyServerApp.h"
 
 #include "JsonCodec.h"
+#include "RoutesV2.h"
 #include "ServerModelPluginHandle.h"
 #include "ServerModelRequest.h"
-#include "ServerModelV2.h"
 #include "SimpleHttpServer.h"
 
 #include "buddy/runtime/core/ModelManifest.h"
@@ -185,10 +185,36 @@ void validateV2Manifest(const buddy::runtime::ModelManifest &manifest) {
   requireV2UTF8(manifest.modelName, "model_name");
 }
 
-// V2 is deployment validation only until a separate HTTP integration.
-void inspectV2(const buddy::runtime::ModelManifest &manifest,
-               const buddy::server::BuddyServerOptions &options,
-               const std::string &modelName) {
+// Keep the dependency libraries mapped until the model has closed.
+struct Deployment {
+  buddy::runtime::ModelManifest manifest;
+  std::string modelName;
+  std::unique_ptr<buddy::runtime::RaxDependenciesHandle> dependencies;
+
+  void load(const buddy::server::BuddyServerOptions &options) {
+    if (options.abiVersion == 2) {
+      requireV2UTF8(options.modelPath, "--model");
+      requireV2UTF8(options.modelType, "--model-type");
+      requireV2UTF8(options.chatTemplatePath, "--chat-template");
+    }
+    manifest = buddy::runtime::ModelManifest::loadFromRax(options.modelPath);
+    if (options.abiVersion == 2)
+      validateV2Manifest(manifest);
+    if (manifest.modelLibraryPath.empty())
+      throw std::runtime_error("model manifest is missing model_library");
+    modelName =
+        options.modelType.empty() ? manifest.modelName : options.modelType;
+    if (options.abiVersion == 2 && modelName.empty())
+      throw std::runtime_error(
+          "missing model name (model_name or --model-type)");
+    dependencies = std::make_unique<buddy::runtime::RaxDependenciesHandle>(
+        manifest.dependentSoPaths, "buddy-server");
+  }
+};
+
+std::string configV2(const Deployment &deployment,
+                     const buddy::server::BuddyServerOptions &options) {
+  const auto &manifest = deployment.manifest;
   namespace v2 = buddy::runtime::v2;
   v2::json::Object attributes;
   for (const auto &pair : manifest.moduleAttrs)
@@ -196,18 +222,45 @@ void inspectV2(const buddy::runtime::ModelManifest &manifest,
   v2::json::Array weights;
   for (const auto &path : manifest.weightPaths)
     weights.push_back(path);
-  auto config = v2::serialize(
+  return v2::serialize(
       v2::json::Object{{"rax_path", options.modelPath},
-                       {"model_name", modelName},
+                       {"model_name", deployment.modelName},
                        {"model_so_path", manifest.soPath},
                        {"weight_paths", std::move(weights)},
                        {"vocab_path", manifest.vocabPath},
                        {"chat_template_path", options.chatTemplatePath},
                        {"attributes", std::move(attributes)}});
-  BuddyPayloadV2 payload{
-      sizeof(payload), {config.data(), config.size()}, nullptr, 0};
-  buddy::server::ServerModelV2 model(manifest.modelLibraryPath, payload);
-  std::cout << model.description() << "\n";
+}
+
+int serveV2(const buddy::server::BuddyServerOptions &options) {
+  Deployment deployment;
+  buddy::server::RoutesV2 routes;
+  SimpleHttpServer server(std::ref(routes),
+                          std::chrono::seconds(options.writeTimeout));
+  std::thread loader;
+  try {
+    server.listen(options.host, options.port, [&] {
+      loader = std::thread([&] {
+        try {
+          deployment.load(options);
+          routes.load(deployment.manifest.modelLibraryPath,
+                      deployment.modelName, configV2(deployment, options));
+          std::cerr << "[buddy-server] model loaded\n";
+        } catch (const std::exception &e) {
+          routes.fail();
+          std::cerr << "[buddy-server] failed to load model: " << e.what()
+                    << "\n";
+          server.stop();
+        }
+      });
+    });
+  } catch (const std::exception &e) {
+    std::cerr << "[buddy-server] " << e.what() << "\n";
+  }
+  if (loader.joinable())
+    loader.join();
+  // The only requested stop is a failed load.
+  return 1;
 }
 
 struct LoadArgsStorage {
@@ -609,30 +662,15 @@ buddy::server::BuddyServerApp::BuddyServerApp(BuddyServerOptions options)
     : options(std::move(options)) {}
 
 int buddy::server::BuddyServerApp::run() {
-  buddy::runtime::ModelManifest manifest;
-  std::string modelName;
-  std::unique_ptr<buddy::runtime::RaxDependenciesHandle> raxDependencies;
-  std::unique_ptr<ServerModelPluginHandle> model;
+  if (options.abiVersion == 2)
+    return serveV2(options);
 
+  Deployment deployment;
+  auto &manifest = deployment.manifest;
+  auto &modelName = deployment.modelName;
+  std::unique_ptr<ServerModelPluginHandle> model;
   try {
-    if (options.abiVersion == 2) {
-      requireV2UTF8(options.modelPath, "--model");
-      requireV2UTF8(options.modelType, "--model-type");
-      requireV2UTF8(options.chatTemplatePath, "--chat-template");
-    }
-    manifest = buddy::runtime::ModelManifest::loadFromRax(options.modelPath);
-    if (options.abiVersion == 2)
-      validateV2Manifest(manifest);
-    if (manifest.modelLibraryPath.empty())
-      throw std::runtime_error("model manifest is missing model_library");
-    modelName =
-        options.modelType.empty() ? manifest.modelName : options.modelType;
-    raxDependencies = std::make_unique<buddy::runtime::RaxDependenciesHandle>(
-        manifest.dependentSoPaths, "buddy-server");
-    if (options.abiVersion == 2) {
-      inspectV2(manifest, options, modelName);
-      return 0;
-    }
+    deployment.load(options);
     if (options.abiVersion != 1)
       throw std::invalid_argument("unsupported model ABI version");
     model =
