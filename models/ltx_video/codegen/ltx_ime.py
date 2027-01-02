@@ -42,15 +42,26 @@
 # ===----------------------------------------------------------------------===//
 
 import numpy
+from buddy_mlir import ir
+from buddy_mlir.dialects import arith, func, ime, llvm, math, vector
 from ltx_kernels import (
     BIAS_SHAPES,
+    F16,
+    F32,
+    I1,
+    I32,
+    I64,
+    INDEX,
+    LOC,
     PTR,
     V8F,
-    Body,
-    _exp,
+    _exp_or_zero,
     _kernel,
+    _reduce,
     _zero,
+    function,
     pad,
+    vec,
 )
 
 ROWS, COLS = 16, 32  # a tile
@@ -70,9 +81,9 @@ THREADS = 8
 # kernels read the same operands from memory.
 TCM_WORDS = 384 * 1024 // 4  # of a thread
 
-VH, VF = "vector<[4]xf16>", "vector<[4]xf32>"  # one block: 64 lanes
-VH2, VH4, VH8 = "vector<[8]xf16>", "vector<[16]xf16>", "vector<[32]xf16>"
-V8 = "vector<8xf32>"
+VH, VF = vec(4, F16), vec(4, F32)  # one block: 64 lanes
+VH2, VH4, VH8 = vec(8, F16), vec(16, F16), vec(32, F16)
+V8 = ir.VectorType.get([8], F32, loc=LOC)
 
 
 def pack_matrix(w: numpy.ndarray) -> numpy.ndarray:
@@ -96,42 +107,18 @@ def pack_bias(b: numpy.ndarray) -> numpy.ndarray:
     return out
 
 
-def _part(f, v, i, ty, whole):
-    """Block i of a group of registers."""
-    return f.op(f"vector.scalable.extract {v}[{i * 4}] : {ty} from {whole}")
+def _parts(v, n, ty=VH):
+    """The first n blocks of a group of registers."""
+    return [vector.scalable_extract(ty, v, 4 * i) for i in range(n)]
 
 
-def _madot(f, accs, a, b):
+def _madot(accs, a, b):
     """accs[m * 4 + n] += a[m] b[n]^T"""
     return [
-        f.op(
-            f'"ime.intr.vfmadot"({accs[m * 4 + n]}, {a[m]}, {b[n]}) : '
-            f"({VF}, {VH}, {VH}) -> {VF}"
-        )
+        ime.intr_vfmadot(VF, vd=accs[m * 4 + n], vs1=a[m], vs2=b[n])
         for m in range(len(a))
         for n in range(4)
     ]
-
-
-def _loop(f, lo, hi, step, inits, tys):
-    """f.loop with iteration arguments of different types."""
-    f.n += 1
-    iv, tag = f"%i{f.n}", f"%r{f.n}"
-    lo, hi, step = f.x(lo), f.x(hi), f.x(step)
-    args = [f"{tag}a{i}" for i in range(len(inits))]
-    pairs = ", ".join(f"{a} = {v}" for a, v in zip(args, inits))
-    f.emit(
-        f"{tag}:{len(inits)} = scf.for {iv} = {lo} to {hi} step {step} "
-        f"iter_args({pairs}) -> ({', '.join(tys)}) {{"
-    )
-    f.depth += 1
-    return iv, args, [f"{tag}#{i}" for i in range(len(inits))]
-
-
-def _end_loop(f, values, tys):
-    f.emit(f"scf.yield {', '.join(values)} : {', '.join(tys)}")
-    f.depth -= 1
-    f.emit("}")
 
 
 def _load_accs(f, p):
@@ -140,7 +127,7 @@ def _load_accs(f, p):
 
 def _store_accs(f, accs, p):
     for i, v in enumerate(accs):
-        f.store(v, p, i * 64, VF)
+        f.store(v, p, i * 64)
 
 
 def _finish(f, accs, p, last, scale, bias):
@@ -148,7 +135,7 @@ def _finish(f, accs, p, last, scale, bias):
     f.when(last)
     by = f.splat(scale, VF)
     out = [
-        f.fma(v, by, f.load(bias, i % 4 * 64, VF), VF)
+        math.fma(v, by, f.load(bias, i % 4 * 64, VF))
         for i, v in enumerate(accs)
     ]
     _store_accs(f, out, p)
@@ -157,64 +144,42 @@ def _finish(f, accs, p, last, scale, bias):
     f.end()
 
 
-FINISH = [("last", "i1"), ("scale", "f32"), ("bias", PTR)]
+FINISH = [I1, F32, PTR]  # last, scale, bias of _finish
 
 
-def _func(name, args, build) -> str:
-    f = Body()
-    build(f, *(f"%{a}" for a, _ in args))
-    f.emit("return")
-    sig = ", ".join(f"%{a}: {t}" for a, t in args)
-    return f"func.func private @{name}({sig}) {{\n{f.text()}\n}}\n"
+def _func(name, args, build, results=()) -> func.FuncOp:
+    return function(name, args, build, results, visibility="private")
 
 
-def _call(f, name, *args):
-    """(p,) is a pointer, (v, type) a value of that type, a float an f32,
-    the others are index values."""
-    vals, tys = [], []
-    for a in args:
-        if isinstance(a, tuple) and len(a) == 2:
-            vals.append(a[0])
-            tys.append(a[1])
-        elif isinstance(a, float):
-            vals.append(f.const(a, "f32"))
-            tys.append("f32")
-        else:
-            ptr = isinstance(a, tuple)
-            vals.append(a[0] if ptr else f.x(a))
-            tys.append(PTR if ptr else "index")
-    f.emit(f"func.call @{name}({', '.join(vals)}) : ({', '.join(tys)}) -> ()")
-
-
-def _split(f, v, ty, hty):
+def _split(v, hty):
     """f32 -> (hi, lo) fp16"""
-    hi = f.op(f"arith.truncf {v} : {ty} to {hty}")
-    back = f.op(f"arith.extf {hi} : {hty} to {ty}")
-    rest = f.fbin("subf", v, back, ty)
-    return hi, f.op(f"arith.truncf {rest} : {ty} to {hty}")
+    hi = arith.truncf(hty, v)
+    back = arith.extf(v.type, hi)
+    rest = arith.subf(v, back)
+    return hi, arith.truncf(hty, rest)
 
 
 def _block_scale(f, x, xs, rows, k, lanes):
     """(scale, 1 / scale) of the block x [rows][k] f32: the power of two that
     takes its largest magnitude to [2^14, 2^15)."""
-    ty = f"vector<[{lanes}]xf32>"
-    r, a, res = f.loop(0, rows, 1, [f.const(0.0, ty)], ty)
-    j, b, inner = f.loop(0, k, f.lanes(lanes), [a[0]], ty)
+    ty = vec(lanes, F32)
+    r, a, res = f.loop(0, rows, 1, [f.const(0.0, ty)])
+    j, b, inner = f.loop(0, k, f.lanes(lanes), [a[0]])
     v = f.load(f.ptr(x, f.mul(r, xs)), j, ty)
-    v = f.op(f"math.absf {v} : {ty}")
-    f.end([f.fbin("maxnumf", b[0], v, ty)], ty)
-    f.end([inner[0]], ty)
-    top = f.op(f"vector.reduction <maxnumf>, {res[0]} : {ty} into f32")
-    bits = f.op(f"arith.bitcast {top} : f32 to i32")
-    e = f.op(f"arith.shrui {bits}, {f.const(23, 'i32')} : i32")
-    e = f.op(f"arith.maxui {e}, {f.const(27, 'i32')} : i32")  # 2^-100
+    v = math.absf(v)
+    f.end([arith.maxnumf(b[0], v)])
+    f.end([inner[0]])
+    top = _reduce("maxnumf", res[0])
+    bits = arith.bitcast(I32, top)
+    e = arith.shrui(bits, f.const(23, I32))
+    e = arith.maxui(e, f.const(27, I32))  # 2^-100
     out = []
     for up in (True, False):
         # 2^(14 - (e - 127)) and its inverse
-        a, b = (f.const(268, "i32"), e) if up else (e, f.const(14, "i32"))
-        n = f.op(f"arith.subi {a}, {b} : i32")
-        n = f.op(f"arith.shli {n}, {f.const(23, 'i32')} : i32")
-        out.append(f.op(f"arith.bitcast {n} : i32 to f32"))
+        a, b = (f.const(268, I32), e) if up else (e, f.const(14, I32))
+        n = arith.subi(a, b)
+        n = arith.shli(n, f.const(23, I32))
+        out.append(arith.bitcast(F32, n))
     return out
 
 
@@ -223,7 +188,7 @@ def _block_scale(f, x, xs, rows, k, lanes):
 # ---------------------------------------------------------------------------
 
 
-def gemm_two(name) -> str:
+def gemm_two(name) -> func.FuncOp:
     """One tile of x W, x split: out = init + sum over ks (even) K steps of
     x [ks][hi0, hi1, lo0, lo1], w [ks][4]. Software pipelined: the operands
     of a step are loaded during the previous one (the core is in order); the
@@ -231,60 +196,56 @@ def gemm_two(name) -> str:
 
     def build(f, x, w, init, out, ks, *finish):
         accs = _load_accs(f, init)
-        tys = [VF] * 8 + [VH4, VH4]
         inits = accs + [f.load(x, 0, VH4), f.load(w, 0, VH4)]
 
         def step(accs, a, b, at=None):
             """One K step; loads the operands of the next one from `at`."""
             na = None if at is None else f.load(x, at, VH4)
-            aa = [_part(f, a, j, VH, VH4) for j in range(4)]
-            bb = [_part(f, b, j, VH, VH4) for j in range(4)]
-            accs = _madot(f, accs, aa[:2], bb)
+            aa = _parts(a, 4)
+            bb = _parts(b, 4)
+            accs = _madot(accs, aa[:2], bb)
             nb = None if at is None else f.load(w, at, VH4)
-            return _madot(f, accs, aa[2:], bb), na, nb
+            return _madot(accs, aa[2:], bb), na, nb
 
-        i, args, res = _loop(f, 0, f.sub(ks, 2), 2, inits, tys)
+        i, args, res = f.loop(0, f.sub(ks, 2), 2, inits)
         state = args[:8], args[8], args[9]
         base = f.mul(i, 128)
         for n in (1, 2):
             state = step(*state, f.add(base, n * 128))
-        _end_loop(f, state[0] + [state[1], state[2]], tys)
+        f.end(state[0] + [state[1], state[2]])
         state = step(res[:8], res[8], res[9], f.mul(f.sub(ks, 1), 128))
         _finish(f, step(*state)[0], out, *finish)
 
-    args = [(a, PTR) for a in ("x", "w", "init", "out")] + [("ks", "index")]
-    return _func(name, args + FINISH, build)
+    return _func(name, [PTR] * 4 + [INDEX] + FINISH, build)
 
 
-def gemm_pair(name) -> str:
+def gemm_pair(name) -> func.FuncOp:
     """One tile of a b^T, both split: out = sum over ks K steps of
     a [ks][hi0, hi1, lo0, lo1] and b [bs words per step][4 hi at 0, 4 lo at
     bl words], times `scale`."""
 
     def build(f, a, b, bs, bl, out, ks, scale):
         zero = f.const(0.0, VF)
-        tys = [VF] * 8
-        i, accs, res = _loop(f, 0, ks, 1, [zero] * 8, tys)
+        i, accs, res = f.loop(0, ks, 1, [zero] * 8)
         va = f.load(a, f.mul(i, 128), VH4)
         o = f.mul(i, bs)
         vh = f.load(b, o, VH4)
         vl = f.load(b, f.add(o, bl), VH4)
-        aa = [_part(f, va, j, VH, VH4) for j in range(4)]
-        hh = [_part(f, vh, j, VH, VH4) for j in range(4)]
-        ll = [_part(f, vl, j, VH, VH4) for j in range(4)]
-        accs = _madot(f, accs, aa[:2], hh)
-        accs = _madot(f, accs, aa[2:], hh)
-        accs = _madot(f, accs, aa[:2], ll)
-        _end_loop(f, accs, tys)
+        aa = _parts(va, 4)
+        hh = _parts(vh, 4)
+        ll = _parts(vl, 4)
+        accs = _madot(accs, aa[:2], hh)
+        accs = _madot(accs, aa[2:], hh)
+        accs = _madot(accs, aa[:2], ll)
+        f.end(accs)
         by = f.splat(scale, VF)
-        _store_accs(f, [f.fbin("mulf", v, by, VF) for v in res], out)
+        _store_accs(f, [arith.mulf(v, by) for v in res], out)
 
-    args = [("a", PTR), ("b", PTR), ("bs", "index"), ("bl", "index")]
-    args += [("out", PTR), ("ks", "index"), ("scale", "f32")]
+    args = [PTR, PTR, INDEX, INDEX, PTR, INDEX, F32]
     return _func(name, args, build)
 
 
-def gemm_conv(name) -> str:
+def gemm_conv(name) -> func.FuncOp:
     """One tile of three neighbouring filter taps (kx = 0, 1, 2) over all
     input channels: x [c / 8][xs words of a row][8 channels] fp16, 16
     voxels from `x` on; w [3][c / 8][4]; cb = c / 8 is even. Software
@@ -292,53 +253,51 @@ def gemm_conv(name) -> str:
     of the next one (of tap 0 again after the last, which are not used)."""
 
     def build(f, x, xs, w, init, out, cb, *finish):
-        tys = [VF] * 8 + [VH2, VH4]
         inits = _load_accs(f, init) + [f.load(x, 0, VH2), f.load(w, 0, VH4)]
 
         def step(state, xo, wo):
             """One K step; loads the operands of the next one."""
             accs, a, b = state[:8], state[8], state[9]
-            aa = [_part(f, a, j, VH, VH2) for j in range(2)]
-            bb = [_part(f, b, j, VH, VH4) for j in range(4)]
+            aa = _parts(a, 2)
+            bb = _parts(b, 4)
             na = f.load(x, xo, VH2)
-            accs[:4] = _madot(f, accs[:4], aa[:1], bb)
+            accs[:4] = _madot(accs[:4], aa[:1], bb)
             nb = f.load(w, wo, VH4)
-            accs[4:] = _madot(f, accs[4:], aa[1:], bb)
+            accs[4:] = _madot(accs[4:], aa[1:], bb)
             return accs + [na, nb]
 
-        kx, state, res = _loop(f, 0, 3, 1, inits, tys)
+        kx, state, res = f.loop(0, 3, 1, inits)
         xt, wt = f.mul(kx, 4), f.mul(f.mul(kx, cb), 128)
-        c, inner, r2 = _loop(f, 0, f.sub(cb, 2), 2, state, tys)
+        c, inner, r2 = f.loop(0, f.sub(cb, 2), 2, state)
         state = list(inner)
         for n in (1, 2):
             i = f.add(c, n)
             at = f.add(xt, f.mul(i, xs))
             state = step(state, at, f.add(wt, f.mul(i, 128)))
-        _end_loop(f, state, tys)
+        f.end(state)
         i = f.sub(cb, 1)
         at = f.add(xt, f.mul(i, xs))
         state = step(list(r2), at, f.add(wt, f.mul(i, 128)))
         nx = f.bin("remui", f.add(kx, 1), 3)
         state = step(state, f.mul(nx, 4), f.mul(f.mul(nx, cb), 128))
-        _end_loop(f, state, tys)
+        f.end(state)
         _finish(f, res[:8], out, *finish)
 
-    args = [("x", PTR), ("xs", "index"), ("w", PTR), ("init", PTR)]
-    args += [("out", PTR), ("cb", "index")]
+    args = [PTR, INDEX, PTR, PTR, PTR, INDEX]
     return _func(name, args + FINISH, build)
 
 
-def pack_two(name, blocks, lanes) -> str:
+def pack_two(name, blocks, lanes) -> func.FuncOp:
     """Splits 8 * blocks rows of ks * 8 f32 (row stride xs), those from
     `rows` on zero, times a power of two, whose inverse goes to `inv`, to out [ks][hi x blocks, lo x blocks][8 rows][8]. tmp:
     ks * 8 words. Vectors of [lanes] f32."""
-    ty, hty = f"vector<[{lanes}]xf32>", f"vector<[{lanes}]xf16>"
+    ty, hty = vec(lanes, F32), vec(lanes, F16)
 
     def build(f, x, xs, rows, ks, out, tmp, inv):
         k = f.mul(ks, 8)
         rows = f.min(rows, 8 * blocks)
         scale, back = _block_scale(f, x, xs, rows, k, lanes)
-        f.store(back, inv, 0, "f32")
+        f.store(back, inv, 0)
         by = f.splat(scale, ty)
         low = f.ptr(tmp, f.mul(ks, 4))
         r, _, _ = f.loop(0, 8 * blocks)
@@ -346,32 +305,32 @@ def pack_two(name, blocks, lanes) -> str:
         f.when(valid)
         src = f.ptr(x, f.mul(r, xs))
         j, _, _ = f.loop(0, k, f.lanes(lanes))
-        val = f.fbin("mulf", f.load(src, j, ty), by, ty)
-        hi, lo = _split(f, val, ty, hty)
+        val = arith.mulf(f.load(src, j, ty), by)
+        hi, lo = _split(val, hty)
         half = f.bin("divui", j, 2)
-        f.store(hi, tmp, half, hty)
-        f.store(lo, low, half, hty)
+        f.store(hi, tmp, half)
+        f.store(lo, low, half)
         f.end()
         f.otherwise()
         j, _, _ = f.loop(0, k, f.lanes(lanes))
-        f.store(f.const(0.0, ty), tmp, j, ty)
+        f.store(f.const(0.0, ty), tmp, j)
         f.end()
         f.end()
         dst = f.ptr(out, f.mul(r, 4))
         i, _, _ = f.loop(0, ks)
         s, d = f.mul(i, 4), f.mul(i, 2 * blocks * BLOCK)
         for part, off in ((tmp, 0), (low, blocks * BLOCK)):
-            vals = [f.load(part, f.add(s, 2 * j), "i64") for j in (0, 1)]
+            vals = [f.load(part, f.add(s, 2 * j), I64) for j in (0, 1)]
             for j in (0, 1):
-                f.store(vals[j], dst, f.add(d, off + 2 * j), "i64")
+                f.store(vals[j], dst, f.add(d, off + 2 * j))
         f.end()
         f.end()
 
-    args = [("x", PTR), ("xs", "index"), ("rows", "index"), ("ks", "index")]
-    return _func(name, args + [("out", PTR), ("tmp", PTR), ("inv", PTR)], build)
+    args = [PTR, INDEX, INDEX, INDEX, PTR, PTR, PTR]
+    return _func(name, args, build)
 
 
-def store_tile(name) -> str:
+def store_tile(name) -> func.FuncOp:
     """The accumulators of a tile -> the f32 rows of out (row stride os):
     `rows` rows of cols (a multiple of 8) columns."""
 
@@ -389,14 +348,13 @@ def store_tile(name) -> str:
         dst = f.ptr(out, f.mul(m, os))
         n, _, _ = f.loop(0, nb)
         s, d = f.mul(n, 64), f.mul(n, 8)
-        vals = [f.load(src, f.add(s, 2 * j), "i64") for j in range(4)]
+        vals = [f.load(src, f.add(s, 2 * j), I64) for j in range(4)]
         for j in range(4):
-            f.store(vals[j], dst, f.add(d, 2 * j), "i64")
+            f.store(vals[j], dst, f.add(d, 2 * j))
         f.end()
         f.end()
 
-    args = [("acc", PTR), ("out", PTR), ("os", "index"), ("rows", "index")]
-    return _func(name, args + [("cols", "index")], build)
+    return _func(name, [PTR, PTR, INDEX, INDEX, INDEX], build)
 
 
 HELPERS = {
@@ -416,7 +374,7 @@ def _bias_tile(f, b, dst):
     v = f.load(b, f.mul(n, 8), V8)
     r, _, _ = f.loop(0, 8)
     o = f.add(f.mul(n, 64), f.mul(r, 8))
-    f.store(v, dst, o, V8)
+    f.store(v, dst, o)
     f.end()
     f.end()
 
@@ -426,25 +384,34 @@ def _bias_tile(f, b, dst):
 # ---------------------------------------------------------------------------
 
 
-def tcm_of(name) -> str:
+TCM_HERE, TCM_PAIR = "buddy_spacemit_tcm_here", "buddy_spacemit_tcm_pair"
+
+
+def runtime_functions():
+    """Declarations of what runtime/spacemit/BuddySpacemitTcm.c provides."""
+    fns = []
+    for name, n in ((TCM_HERE, 2), (TCM_PAIR, 3)):
+        ty = ir.FunctionType.get([I64] * n, [I64])
+        fn = func.FuncOp(name, ty, visibility="private", ip=False)
+        fn.attributes["llvm.emit_c_interface"] = ir.UnitAttr.get()
+        fns.append(fn)
+    return fns
+
+
+def tcm_of(name) -> func.FuncOp:
     """name(u): the TCM of core pair u / 2 for thread u of THREADS, null when
     there is none or the thread does not run on that pair (fewer threads or
     other cores): two threads never get the same half."""
-    return f"""func.func private @{name}(%u: index) -> {PTR} {{
-  %two = arith.constant 2 : index
-  %pair = arith.divui %u, %two : index
-  %p = arith.index_cast %pair : index to i64
-  %n = arith.constant {THREADS // 2} : i64
-  %bytes = arith.constant {8 * TCM_WORDS} : i64
-  %here = func.call @buddy_spacemit_tcm_here(%n, %bytes) : (i64, i64) -> i64
-  %want = func.call @buddy_spacemit_tcm_pair(%p, %n, %bytes) : (i64, i64, i64) -> i64
-  %same = arith.cmpi eq, %here, %want : i64
-  %zero = arith.constant 0 : i64
-  %at = arith.select %same, %here, %zero : i64
-  %ptr = llvm.inttoptr %at : i64 to {PTR}
-  return %ptr : {PTR}
-}}
-"""
+
+    def build(f, u):
+        pair = arith.index_cast(I64, f.bin("divui", u, 2))
+        n, size = f.const(THREADS // 2, I64), f.const(8 * TCM_WORDS, I64)
+        here = f.call(TCM_HERE, n, size, results=[I64])[0]
+        want = f.call(TCM_PAIR, pair, n, size, results=[I64])[0]
+        same = arith.cmpi(arith.CmpIPredicate.eq, here, want)
+        return llvm.inttoptr(PTR, arith.select(same, here, f.const(0, I64)))
+
+    return _func(name, [INDEX], build, [PTR])
 
 
 HELPERS["tcm_of"] = tcm_of
@@ -455,8 +422,8 @@ class _Near:
 
     def __init__(self, f, base, start, words):
         self.f, self.base, self.at, self.end = f, base, start, words
-        null = f.op(f"llvm.mlir.zero : {PTR}")
-        self.some = f.op(f'llvm.icmp "ne" {base}, {null} : {PTR}')
+        null = llvm.mlir_zero(PTR)
+        self.some = llvm.icmp(llvm.ICmpPredicate.ne, base, null)
         self.used = 0
 
     def buffer(self, words, other):
@@ -466,7 +433,7 @@ class _Near:
             return other
         at = self.f.ptr(self.base, self.f.add(self.at, self.used))
         self.used += words
-        return self.f.op(f"arith.select {self.some}, {at}, {other} : {PTR}")
+        return arith.select(self.some, at, other)
 
     def copy(self, src, dst, words):
         """`words`, rounded up to a multiple of 256, from src to a buffer whose
@@ -474,16 +441,16 @@ class _Near:
         f = self.f
         f.when(self.some)
         i, _, _ = f.loop(0, words, 256)
-        f.store(f.load(src, i, VH8), dst, i, VH8)
+        f.store(f.load(src, i, VH8), dst, i)
         f.end()
         f.end()
 
 
 def _tcm_base(f, helper, u):
-    return f.op(f"func.call @{helper('tcm_of')}({u}) : (index) -> {PTR}")
+    return f.call(helper("tcm_of"), u, results=[PTR])[0]
 
 
-def linear(name, helper, m, k, n) -> str:
+def linear(name, helper, m, k, n) -> func.FuncOp:
     if n % COLS or k % 128:
         raise ValueError(f"linear {k} -> {n}")
     pack, gemm, store = (
@@ -499,16 +466,15 @@ def linear(name, helper, m, k, n) -> str:
         t = f.parallel(tiles)
         tb, tmp = f.scratch(k)
         row = f.mul(t, ROWS)
-        _call(
-            f,
+        f.call(
             pack,
-            (f.ptr(x, f.mul(row, k)),),
+            f.ptr(x, f.mul(row, k)),
             k,
             f.sub(m, row),
             ks,
-            (f.ptr(xp, f.mul(t, ks * 128)),),
-            (tmp,),
-            (f.ptr(inv, t),),
+            f.ptr(xp, f.mul(t, ks * 128)),
+            tmp,
+            f.ptr(inv, t),
         )
         f.free(tb)
         f.end_parallel()
@@ -548,7 +514,7 @@ def linear(name, helper, m, k, n) -> str:
         near.used = 0
         wm = f.ptr(w, f.mul(f.add(f.mul(g, ks), k0), 128))
         wk = near.buffer(GROUP * KSTEPS * 128, wm)
-        ws = f.op(f"arith.select {near.some}, {f.x(KSTEPS)}, {f.x(ks)} : index")
+        ws = f.select(near.some, KSTEPS, ks)
         j, _, _ = f.loop(0, width)
         near.copy(
             f.ptr(wm, f.mul(f.mul(j, ks), 128)),
@@ -563,32 +529,30 @@ def linear(name, helper, m, k, n) -> str:
         xm = f.ptr(xp, f.mul(f.add(f.mul(t, ks), k0), 128))
         xk = near.buffer(KSTEPS * 128, xm)
         near.copy(xm, xk, f.mul(kn, 128))
-        scale = f.load(inv, t, "f32")
-        scale = f.fbin("mulf", scale, f.const(1 / W_SCALE, "f32"), "f32")
+        scale = f.load(inv, t, F32)
+        scale = arith.mulf(scale, f.const(1 / W_SCALE, F32))
         j, _, _ = f.loop(0, width)
         slot = f.add(f.mul(f.sub(t, t0), GROUP), j)
         a = f.ptr(acc, f.mul(slot, ACC))
-        init = f.op(f"arith.select {first}, {zero}, {a} : {PTR}")
+        init = arith.select(first, zero, a)
         p = f.add(g, j)
-        _call(
-            f,
+        f.call(
             gemm,
-            (xk,),
-            (f.ptr(wk, f.mul(f.mul(j, ws), 128)),),
-            (init,),
-            (a,),
+            xk,
+            f.ptr(wk, f.mul(f.mul(j, ws), 128)),
+            init,
+            a,
             kn,
-            (last, "i1"),
-            (scale, "f32"),
-            (f.ptr(bias, f.mul(j, 256)),),
+            last,
+            scale,
+            f.ptr(bias, f.mul(j, 256)),
         )
         f.when(last)
         row = f.mul(t, ROWS)
-        _call(
-            f,
+        f.call(
             store,
-            (a,),
-            (f.ptr(out, f.add(f.mul(row, n), f.mul(p, COLS))),),
+            a,
+            f.ptr(out, f.add(f.mul(row, n), f.mul(p, COLS))),
             n,
             f.sub(m, row),
             COLS,
@@ -629,7 +593,7 @@ def _conv_block(rows, tiles, cb, panels, line, tcm):
     return best and best[1:]
 
 
-def conv3d(name, helper, fr, h, w, c, n, tcm=TCM_WORDS) -> str:
+def conv3d(name, helper, fr, h, w, c, n, tcm=TCM_WORDS) -> func.FuncOp:
     """3 x 3 x 3, stride 1; zeros around each frame, the first and the last
     frame repeated in time. The input is packed to fp16
     [fr][h + 2][c / 8][w + 2, padded][8] with zeros around each frame: 16
@@ -656,14 +620,12 @@ def conv3d(name, helper, fr, h, w, c, n, tcm=TCM_WORDS) -> str:
         t, y = f.bin("divui", u, h + 2), f.bin("remui", u, h + 2)
         dst = f.ptr(xp, f.mul(u, line))
         i, _, _ = f.loop(0, line // 128 * 128, f.lanes(8))
-        f.store(f.const(0.0, V8F), dst, i, V8F)
+        f.store(f.const(0.0, V8F), dst, i)
         f.end()
         i, _, _ = f.loop(line // 128 * 128, line)
-        f.store(f.const(0.0, "f32"), dst, i, "f32")
+        f.store(f.const(0.0, F32), dst, i)
         f.end()
-        inside = f.op(
-            f"arith.andi {f.cmp('sge', y, 1)}, {f.cmp('sle', y, h)} : i1"
-        )
+        inside = arith.andi(f.cmp("sge", y, 1), f.cmp("sle", y, h))
         f.when(inside)
         tb, tmp = f.scratch(c // 2)
         src = f.ptr(x, f.mul(f.add(f.mul(t, h), f.sub(y, 1)), w * c))
@@ -671,15 +633,15 @@ def conv3d(name, helper, fr, h, w, c, n, tcm=TCM_WORDS) -> str:
         voxel = f.ptr(src, f.mul(xi, c))
         i, _, _ = f.loop(0, c, f.lanes(8))
         v = f.load(voxel, i, V8F)
-        v = f.op(f"arith.truncf {v} : {V8F} to {VH2}")
-        f.store(v, tmp, f.bin("divui", i, 2), VH2)
+        v = arith.truncf(VH2, v)
+        f.store(v, tmp, f.bin("divui", i, 2))
         f.end()
         col = f.ptr(dst, f.mul(f.add(xi, 1), 4))
         i, _, _ = f.loop(0, cb)
         s, d = f.mul(i, 4), f.mul(i, xs)
-        vals = [f.load(tmp, f.add(s, 2 * j), "i64") for j in (0, 1)]
+        vals = [f.load(tmp, f.add(s, 2 * j), I64) for j in (0, 1)]
         for j in (0, 1):
-            f.store(vals[j], col, f.add(d, 2 * j), "i64")
+            f.store(vals[j], col, f.add(d, 2 * j))
         f.end()
         f.end()
         f.free(tb)
@@ -694,11 +656,7 @@ def conv3d(name, helper, fr, h, w, c, n, tcm=TCM_WORDS) -> str:
         bb, bias = f.scratch(group * 256)
         zb, zero = f.scratch(ACC)
         _zero(f, zero, ACC)
-        base = (
-            _tcm_base(f, helper, u)
-            if block
-            else f.op(f"llvm.mlir.zero : {PTR}")
-        )
+        base = _tcm_base(f, helper, u) if block else llvm.mlir_zero(PTR)
         near = _Near(f, base, f.mul(f.bin("remui", u, 2), TCM_WORDS), tcm)
         unit, _, _ = f.loop(u, units, THREADS)
         q, g = f.bin("divui", unit, groups), f.bin("remui", unit, groups)
@@ -718,9 +676,7 @@ def conv3d(name, helper, fr, h, w, c, n, tcm=TCM_WORDS) -> str:
         near.used = 0
         wm = f.ptr(wt, f.mul(f.add(f.mul(p0, 9), tap), taps))
         wk = near.buffer(group * taps, wm)
-        ws = f.op(
-            f"arith.select {near.some}, {f.x(taps)}, {f.x(9 * taps)} : index"
-        )
+        ws = f.select(near.some, taps, 9 * taps)
         j, _, _ = f.loop(0, width)
         near.copy(
             f.ptr(wm, f.mul(j, 9 * taps)), f.ptr(wk, f.mul(j, taps)), taps
@@ -740,31 +696,24 @@ def conv3d(name, helper, fr, h, w, c, n, tcm=TCM_WORDS) -> str:
         i, _, _ = f.loop(0, tiles)
         at = f.add(f.mul(f.add(f.mul(r, group), j), tiles), i)
         a = f.ptr(ak, f.mul(at, ACC))
-        init = f.op(f"arith.select {first}, {zero}, {a} : {PTR}")
-        _call(
-            f,
+        init = arith.select(first, zero, a)
+        f.call(
             gemm,
-            (f.ptr(xk, f.mul(i, ROWS * 4)),),
+            f.ptr(xk, f.mul(i, ROWS * 4)),
             xs,
-            (f.ptr(wk, f.mul(j, ws)),),
-            (init,),
-            (a,),
+            f.ptr(wk, f.mul(j, ws)),
+            init,
+            a,
             cb,
-            (last, "i1"),
+            last,
             1 / W_SCALE,
-            (f.ptr(bias, f.mul(j, 256)),),
+            f.ptr(bias, f.mul(j, 256)),
         )
         f.when(last)
         x0, n0 = f.mul(i, ROWS), f.mul(f.add(p0, j), COLS)
         o = f.add(f.mul(f.add(f.mul(row, w), x0), n), n0)
-        _call(
-            f,
-            store,
-            (a,),
-            (f.ptr(out, o),),
-            n,
-            f.sub(w, x0),
-            f.min(f.sub(n, n0), COLS),
+        f.call(
+            store, a, f.ptr(out, o), n, f.sub(w, x0), f.min(f.sub(n, n0), COLS)
         )
         f.end()
         f.end()
@@ -787,29 +736,23 @@ def conv3d(name, helper, fr, h, w, c, n, tcm=TCM_WORDS) -> str:
 def _reduce_rows(f, v, tmp, kind):
     """v: two blocks (V8F). Per line of 8 the `kind` of its elements in both
     blocks, as f32 values."""
-    lo, hi = (_part(f, v, j, VF, V8F) for j in (0, 1))
-    op, red = {"max": ("maxnumf", "maxnumf"), "add": ("addf", "add")}[kind]
-    f.store(f.fbin(op, lo, hi, VF), tmp, 0, VF)
-    fast = "" if kind == "max" else " fastmath<reassoc>"
-    return [
-        f.op(
-            f"vector.reduction <{red}>, {f.load(tmp, r * 8, V8)}{fast} : "
-            f"{V8} into f32"
-        )
-        for r in range(8)
-    ]
+    lo, hi = _parts(v, 2, VF)
+    op = {"maxnumf": arith.maxnumf, "add": arith.addf}[kind]
+    f.store(op(lo, hi), tmp, 0)
+    fast = kind == "add"
+    return [_reduce(kind, f.load(tmp, r * 8, V8), fast) for r in range(8)]
 
 
 def _spread_rows(f, vals, tmp):
     """vals[r] in line r of two blocks."""
     for r, v in enumerate(vals):
         line = f.splat(v, V8)
-        f.store(line, tmp, r * 8, V8)
-        f.store(line, tmp, 64 + r * 8, V8)
+        f.store(line, tmp, r * 8)
+        f.store(line, tmp, 64 + r * 8)
     return f.load(tmp, 0, V8F)
 
 
-def attn(name, helper, m, s, d, heads, bias_kind) -> str:
+def attn(name, helper, m, s, d, heads, bias_kind) -> func.FuncOp:
     """softmax(q k^T / sqrt(hd) + bias) v per head, bias_kind as in
     ltx_kernels.attention. The scores stay in the blocks of the matrix
     engine: 8 rows are [s / 8][8 rows][8 columns] f32, which split to fp16
@@ -840,36 +783,33 @@ def attn(name, helper, m, s, d, heads, bias_kind) -> str:
             i, _, _ = f.loop(0, ks)
             b8 = f.load(rest[0], f.mul(i, 8), V8)
             r, _, _ = f.loop(0, 8)
-            f.store(b8, bias, f.add(f.mul(i, 64), f.mul(r, 8)), V8)
+            f.store(b8, bias, f.add(f.mul(i, 64), f.mul(r, 8)))
             f.end()
             f.end()
         # The TCM that every thread has now. The regions below use these
         # addresses and do not ask again: if a thread moved to another core in
         # between, they could disagree on where k and v are.
         u = f.parallel(THREADS)
-        base = f.op(f"llvm.ptrtoint {_tcm_base(f, helper, u)} : {PTR} to i64")
-        f.store(base, bases, f.mul(u, 2), "i64")
+        base = llvm.ptrtoint(I64, _tcm_base(f, helper, u))
+        f.store(base, bases, f.mul(u, 2))
         f.end_parallel()
 
         def half(u, total):
             """The range of thread u in the `total` parts of its pair."""
             odd = f.bin("remui", u, 2)
             lo = f.mul(odd, (total + 1) // 2)
-            hi = f.op(
-                f"arith.select {f.cmp('eq', odd, 0)}, "
-                f"{f.x((total + 1) // 2)}, {f.x(total)} : index"
-            )
+            hi = f.select(f.cmp("eq", odd, 0), (total + 1) // 2, total)
             return lo, hi
 
         def shared(u, group):
             """Head offset, near buffers and scales of the pair of u."""
             pair = f.bin("divui", u, 2)
             two = f.mul(pair, 4)
-            a, b = (f.load(bases, f.add(two, 2 * j), "i64") for j in (0, 1))
+            a, b = (f.load(bases, f.add(two, 2 * j), I64) for j in (0, 1))
             # Both have the address of the TCM of the pair or null; sharing
             # needs both threads on it.
-            both = f.op(f"arith.andi {a}, {b} : i64")
-            base = f.op(f"llvm.inttoptr {both} : i64 to {PTR}")
+            both = arith.andi(a, b)
+            base = llvm.inttoptr(PTR, both)
             near = _Near(f, base, 0, 2 * TCM_WORDS)
             kp = near.buffer(kw, f.ptr(km, f.mul(pair, kw)))
             vp = near.buffer(vw, f.ptr(vm, f.mul(pair, vw)))
@@ -884,36 +824,33 @@ def attn(name, helper, m, s, d, heads, bias_kind) -> str:
         lo, hi = half(u, panels)
         p, _, _ = f.loop(lo, hi)
         row = f.mul(p, COLS)
-        _call(
-            f,
+        f.call(
             pack_k,
-            (f.ptr(k, f.add(f.mul(row, d), h0)),),
+            f.ptr(k, f.add(f.mul(row, d), h0)),
             d,
             f.sub(s, row),
             8,
-            (f.ptr(kp, f.mul(p, 8 * 256)),),
-            (tmp,),
-            (f.ptr(iv, p),),
+            f.ptr(kp, f.mul(p, 8 * 256)),
+            tmp,
+            f.ptr(iv, p),
         )
         f.end()
         # v^T: per step of 8 rows of v, [hi, lo][64 columns][8]
         lo, hi = half(u, ks)
         vh = f.ptr(v, h0)
         scale, back = _block_scale(f, vh, d, s, hd, 4)
-        f.store(back, f.ptr(iv, panels), f.bin("remui", u, 2), "f32")
+        f.store(back, f.ptr(iv, panels), f.bin("remui", u, 2))
         by = f.splat(scale, VF)
         i, _, _ = f.loop(lo, hi)
         parts = []
         for r in range(8):
             val = f.load(vh, f.mul(f.add(f.mul(i, 8), r), d), VF)
-            parts.append(_split(f, f.fbin("mulf", val, by, VF), VF, VH))
+            parts.append(_split(arith.mulf(val, by), VH))
         for j in (0, 1):
-            vals = ", ".join(x[j] for x in parts)
-            t = f.op(
-                f'llvm.call_intrinsic "llvm.vector.interleave8"({vals}) : '
-                f"({', '.join([VH] * 8)}) -> {VH8}"
-            )
-            f.store(t, vp, f.add(f.mul(i, 512), j * 256), VH8)
+            vals = [x[j] for x in parts]
+            interleave = "llvm.vector.interleave8"
+            t = llvm.call_intrinsic(VH8, interleave, vals, [], [])
+            f.store(t, vp, f.add(f.mul(i, 512), j * 256))
         f.end()
         f.free(tb)
         f.end_parallel()
@@ -934,48 +871,30 @@ def attn(name, helper, m, s, d, heads, bias_kind) -> str:
             left,
         )
         sc, pp = own.buffer(sw, sc), own.buffer(pw, pp)
-        v_back = f.fbin(
-            "mulf",
-            f.load(iv, panels, "f32"),
-            f.const(1 / P_SCALE, "f32"),
-            "f32",
-        )
+        v_back = arith.mulf(f.load(iv, panels, F32), f.const(1 / P_SCALE, F32))
         lo, hi = half(u, tiles)
         t, _, _ = f.loop(lo, hi)
         row = f.mul(t, ROWS)
-        _call(
-            f,
+        f.call(
             pack_q,
-            (f.ptr(q, f.add(f.mul(row, d), h0)),),
+            f.ptr(q, f.add(f.mul(row, d), h0)),
             d,
             f.sub(m, row),
             8,
-            (qp,),
-            (tmp,),
-            (f.ptr(tmp, 64),),
+            qp,
+            tmp,
+            f.ptr(tmp, 64),
         )
-        q_back = f.fbin(
-            "mulf", f.load(tmp, 64, "f32"), f.const(hd**-0.5, "f32"), "f32"
-        )
+        q_back = arith.mulf(f.load(tmp, 64, F32), f.const(hd**-0.5, F32))
         p, _, _ = f.loop(0, panels)
-        scale = f.fbin("mulf", q_back, f.load(iv, p, "f32"), "f32")
-        _call(
-            f,
-            gemm,
-            (qp,),
-            (f.ptr(kp, f.mul(p, 8 * 256)),),
-            256,
-            128,
-            (acc,),
-            8,
-            (scale, "f32"),
-        )
+        scale = arith.mulf(q_back, f.load(iv, p, F32))
+        f.call(gemm, qp, f.ptr(kp, f.mul(p, 8 * 256)), 256, 128, acc, 8, scale)
         # accumulators (g, n) -> line g, block p * 4 + n
         for g in range(2):
             dst = f.ptr(sc, f.add(f.mul(p, 256), g * line))
             for n in (0, 2):
                 val = f.load(acc, g * 256 + n * 64, V8F)
-                f.store(val, dst, n * 64, V8F)
+                f.store(val, dst, n * 64)
         f.end()
         for g in range(2):
             sg = f.ptr(sc, g * line)
@@ -987,53 +906,37 @@ def attn(name, helper, m, s, d, heads, bias_kind) -> str:
                 block = f.ptr(sg, f.mul(i, 64))
                 for r in range(8):
                     b8 = f.load(own_bias, f.add(f.mul(i, 8), r * s), V8)
-                    b8 = f.fbin("addf", f.load(block, r * 8, V8), b8, V8)
-                    f.store(b8, block, r * 8, V8)
+                    b8 = arith.addf(f.load(block, r * 8, V8), b8)
+                    f.store(b8, block, r * 8)
                 f.end()
-            c, a, res = f.loop(0, size, 128, [f.const(-1e30, V8F)], V8F)
+            c, a, res = f.loop(0, size, 128, [f.const(-1e30, V8F)])
             val = f.load(sg, c, V8F)
             if bias_kind == "column":
-                val = f.fbin("addf", val, f.load(bias, c, V8F), V8F)
-                f.store(val, sg, c, V8F)
-            f.end([f.fbin("maxnumf", a[0], val, V8F)], V8F)
-            top = _spread_rows(f, _reduce_rows(f, res[0], tmp, "max"), tmp)
-            c, a, res = f.loop(0, size, 128, [f.const(0.0, V8F)], V8F)
-            e = f.fbin("subf", f.load(sg, c, V8F), top, V8F)
-            far = f.op(f"arith.cmpf olt, {e}, {f.const(-87.0, V8F)} : {V8F}")
-            e = _exp(f, e)
-            e = f.op(
-                f"arith.select {far}, {f.const(0.0, V8F)}, {e} : "
-                f"vector<[8]xi1>, {V8F}"
-            )
-            f.store(e, sg, c, V8F)
-            f.end([f.fbin("addf", a[0], e, V8F)], V8F)
-            one = f.const(P_SCALE, "f32")
+                val = arith.addf(val, f.load(bias, c, V8F))
+                f.store(val, sg, c)
+            f.end([arith.maxnumf(a[0], val)])
+            top = _spread_rows(f, _reduce_rows(f, res[0], tmp, "maxnumf"), tmp)
+            c, a, res = f.loop(0, size, 128, [f.const(0.0, V8F)])
+            e = arith.subf(f.load(sg, c, V8F), top)
+            e = _exp_or_zero(f, e)
+            f.store(e, sg, c)
+            f.end([arith.addf(a[0], e)])
+            one = f.const(P_SCALE, F32)
             sums = [
-                f.fbin("divf", one, x, "f32")
-                for x in _reduce_rows(f, res[0], tmp, "add")
+                arith.divf(one, x) for x in _reduce_rows(f, res[0], tmp, "add")
             ]
-            by = _part(f, _spread_rows(f, sums, tmp), 0, VF, V8F)
+            by = _parts(_spread_rows(f, sums, tmp), 1, VF)[0]
             i, _, _ = f.loop(0, ks)
-            val = f.fbin("mulf", f.load(sg, f.mul(i, 64), VF), by, VF)
-            hi, lo = _split(f, val, VF, VH)
+            val = arith.mulf(f.load(sg, f.mul(i, 64), VF), by)
+            hi, lo = _split(val, VH)
             o = f.add(f.mul(i, 128), g * BLOCK)
-            f.store(hi, pp, o, VH)
-            f.store(lo, pp, f.add(o, 2 * BLOCK), VH)
+            f.store(hi, pp, o)
+            f.store(lo, pp, f.add(o, 2 * BLOCK))
             f.end()
         for p in range(2):
-            _call(
-                f,
-                gemm,
-                (pp,),
-                (f.ptr(vp, p * 128),),
-                512,
-                256,
-                (acc,),
-                ks,
-                (v_back, "f32"),
-            )
+            f.call(gemm, pp, f.ptr(vp, p * 128), 512, 256, acc, ks, v_back)
             dst = f.add(f.add(f.mul(row, d), h0), p * COLS)
-            _call(f, store, (acc,), (f.ptr(out, dst),), d, f.sub(m, row), COLS)
+            f.call(store, acc, f.ptr(out, dst), d, f.sub(m, row), COLS)
         f.end()
         for buf in (qb, sb, pb, ab, tb):
             f.free(buf)
