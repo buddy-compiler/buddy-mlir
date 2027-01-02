@@ -1,0 +1,1294 @@
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" width="1600" height="134" onload="init(evt)" viewBox="0 0 1600 134" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<!-- Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples. -->
+<!-- NOTES:  -->
+<defs>
+	<linearGradient id="background" y1="0" y2="1" x1="0" x2="0" >
+		<stop stop-color="#eeeeee" offset="5%" />
+		<stop stop-color="#eeeeb0" offset="95%" />
+	</linearGradient>
+</defs>
+<style type="text/css">
+	text { font-family:Verdana; font-size:12px; fill:rgb(0,0,0); }
+	#search, #ignorecase { opacity:0.1; cursor:pointer; }
+	#search:hover, #search.show, #ignorecase:hover, #ignorecase.show { opacity:1; }
+	#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+	#title { text-anchor:middle; font-size:17px}
+	#unzoom { cursor:pointer; }
+	#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+	.hide { display:none; }
+	.parent { opacity:0.5; }
+</style>
+<script type="text/ecmascript">
+<![CDATA[
+	"use strict";
+	var details, searchbtn, unzoombtn, matchedtxt, svg, searching, currentSearchTerm, ignorecase, ignorecaseBtn;
+	function init(evt) {
+		details = document.getElementById("details").firstChild;
+		searchbtn = document.getElementById("search");
+		ignorecaseBtn = document.getElementById("ignorecase");
+		unzoombtn = document.getElementById("unzoom");
+		matchedtxt = document.getElementById("matched");
+		svg = document.getElementsByTagName("svg")[0];
+		searching = 0;
+		currentSearchTerm = null;
+
+		// use GET parameters to restore a flamegraphs state.
+		var params = get_params();
+		if (params.x && params.y)
+			zoom(find_group(document.querySelector('[x="' + params.x + '"][y="' + params.y + '"]')));
+                if (params.s) search(params.s);
+	}
+
+	// event listeners
+	window.addEventListener("click", function(e) {
+		var target = find_group(e.target);
+		if (target) {
+			if (target.nodeName == "a") {
+				if (e.ctrlKey === false) return;
+				e.preventDefault();
+			}
+			if (target.classList.contains("parent")) unzoom(true);
+			zoom(target);
+			if (!document.querySelector('.parent')) {
+				// we have basically done a clearzoom so clear the url
+				var params = get_params();
+				if (params.x) delete params.x;
+				if (params.y) delete params.y;
+				history.replaceState(null, null, parse_params(params));
+				unzoombtn.classList.add("hide");
+				return;
+			}
+
+			// set parameters for zoom state
+			var el = target.querySelector("rect");
+			if (el && el.attributes && el.attributes.y && el.attributes._orig_x) {
+				var params = get_params()
+				params.x = el.attributes._orig_x.value;
+				params.y = el.attributes.y.value;
+				history.replaceState(null, null, parse_params(params));
+			}
+		}
+		else if (e.target.id == "unzoom") clearzoom();
+		else if (e.target.id == "search") search_prompt();
+		else if (e.target.id == "ignorecase") toggle_ignorecase();
+	}, false)
+
+	// mouse-over for info
+	// show
+	window.addEventListener("mouseover", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = "Function: " + g_to_text(target);
+	}, false)
+
+	// clear
+	window.addEventListener("mouseout", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = ' ';
+	}, false)
+
+	// ctrl-F for search
+	// ctrl-I to toggle case-sensitive search
+	window.addEventListener("keydown",function (e) {
+		if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+			e.preventDefault();
+			search_prompt();
+		}
+		else if (e.ctrlKey && e.keyCode === 73) {
+			e.preventDefault();
+			toggle_ignorecase();
+		}
+	}, false)
+
+	// functions
+	function get_params() {
+		var params = {};
+		var paramsarr = window.location.search.substr(1).split('&');
+		for (var i = 0; i < paramsarr.length; ++i) {
+			var tmp = paramsarr[i].split("=");
+			if (!tmp[0] || !tmp[1]) continue;
+			params[tmp[0]]  = decodeURIComponent(tmp[1]);
+		}
+		return params;
+	}
+	function parse_params(params) {
+		var uri = "?";
+		for (var key in params) {
+			uri += key + '=' + encodeURIComponent(params[key]) + '&';
+		}
+		if (uri.slice(-1) == "&")
+			uri = uri.substring(0, uri.length - 1);
+		if (uri == '?')
+			uri = window.location.href.split('?')[0];
+		return uri;
+	}
+	function find_child(node, selector) {
+		var children = node.querySelectorAll(selector);
+		if (children.length) return children[0];
+	}
+	function find_group(node) {
+		var parent = node.parentElement;
+		if (!parent) return;
+		if (parent.id == "frames") return node;
+		return find_group(parent);
+	}
+	function orig_save(e, attr, val) {
+		if (e.attributes["_orig_" + attr] != undefined) return;
+		if (e.attributes[attr] == undefined) return;
+		if (val == undefined) val = e.attributes[attr].value;
+		e.setAttribute("_orig_" + attr, val);
+	}
+	function orig_load(e, attr) {
+		if (e.attributes["_orig_"+attr] == undefined) return;
+		e.attributes[attr].value = e.attributes["_orig_" + attr].value;
+		e.removeAttribute("_orig_"+attr);
+	}
+	function g_to_text(e) {
+		var text = find_child(e, "title").firstChild.nodeValue;
+		return (text)
+	}
+	function g_to_func(e) {
+		var func = g_to_text(e);
+		// if there's any manipulation we want to do to the function
+		// name before it's searched, do it here before returning.
+		return (func);
+	}
+	function update_text(e) {
+		var r = find_child(e, "rect");
+		var t = find_child(e, "text");
+		var w = parseFloat(r.attributes.width.value) -3;
+		var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+		t.attributes.x.value = parseFloat(r.attributes.x.value) + 3;
+
+		// Smaller than this size won't fit anything
+		if (w < 2 * 12 * 0.59) {
+			t.textContent = "";
+			return;
+		}
+
+		t.textContent = txt;
+		var sl = t.getSubStringLength(0, txt.length);
+		// check if only whitespace or if we can fit the entire string into width w
+		if (/^ *$/.test(txt) || sl < w)
+			return;
+
+		// this isn't perfect, but gives a good starting point
+		// and avoids calling getSubStringLength too often
+		var start = Math.floor((w/sl) * txt.length);
+		for (var x = start; x > 0; x = x-2) {
+			if (t.getSubStringLength(0, x + 2) <= w) {
+				t.textContent = txt.substring(0, x) + "..";
+				return;
+			}
+		}
+		t.textContent = "";
+	}
+
+	// zoom
+	function zoom_reset(e) {
+		if (e.attributes != undefined) {
+			orig_load(e, "x");
+			orig_load(e, "width");
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_reset(c[i]);
+		}
+	}
+	function zoom_child(e, x, ratio) {
+		if (e.attributes != undefined) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = (parseFloat(e.attributes.x.value) - x - 10) * ratio + 10;
+				if (e.tagName == "text")
+					e.attributes.x.value = find_child(e.parentNode, "rect[x]").attributes.x.value + 3;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseFloat(e.attributes.width.value) * ratio;
+			}
+		}
+
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_child(c[i], x - 10, ratio);
+		}
+	}
+	function zoom_parent(e) {
+		if (e.attributes) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = 10;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseInt(svg.width.baseVal.value) - (10 * 2);
+			}
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_parent(c[i]);
+		}
+	}
+	function zoom(node) {
+		var attr = find_child(node, "rect").attributes;
+		var width = parseFloat(attr.width.value);
+		var xmin = parseFloat(attr.x.value);
+		var xmax = parseFloat(xmin + width);
+		var ymin = parseFloat(attr.y.value);
+		var ratio = (svg.width.baseVal.value - 2 * 10) / width;
+
+		// XXX: Workaround for JavaScript float issues (fix me)
+		var fudge = 0.0001;
+
+		unzoombtn.classList.remove("hide");
+
+		var el = document.getElementById("frames").children;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var a = find_child(e, "rect").attributes;
+			var ex = parseFloat(a.x.value);
+			var ew = parseFloat(a.width.value);
+			var upstack;
+			// Is it an ancestor
+			if (0 == 0) {
+				upstack = parseFloat(a.y.value) > ymin;
+			} else {
+				upstack = parseFloat(a.y.value) < ymin;
+			}
+			if (upstack) {
+				// Direct ancestor
+				if (ex <= xmin && (ex+ew+fudge) >= xmax) {
+					e.classList.add("parent");
+					zoom_parent(e);
+					update_text(e);
+				}
+				// not in current path
+				else
+					e.classList.add("hide");
+			}
+			// Children maybe
+			else {
+				// no common path
+				if (ex < xmin || ex + fudge >= xmax) {
+					e.classList.add("hide");
+				}
+				else {
+					zoom_child(e, xmin, ratio);
+					update_text(e);
+				}
+			}
+		}
+		search();
+	}
+	function unzoom(dont_update_text) {
+		unzoombtn.classList.add("hide");
+		var el = document.getElementById("frames").children;
+		for(var i = 0; i < el.length; i++) {
+			el[i].classList.remove("parent");
+			el[i].classList.remove("hide");
+			zoom_reset(el[i]);
+			if(!dont_update_text) update_text(el[i]);
+		}
+		search();
+	}
+	function clearzoom() {
+		unzoom();
+
+		// remove zoom state
+		var params = get_params();
+		if (params.x) delete params.x;
+		if (params.y) delete params.y;
+		history.replaceState(null, null, parse_params(params));
+	}
+
+	// search
+	function toggle_ignorecase() {
+		ignorecase = !ignorecase;
+		if (ignorecase) {
+			ignorecaseBtn.classList.add("show");
+		} else {
+			ignorecaseBtn.classList.remove("show");
+		}
+		reset_search();
+		search();
+	}
+	function reset_search() {
+		var el = document.querySelectorAll("#frames rect");
+		for (var i = 0; i < el.length; i++) {
+			orig_load(el[i], "fill")
+		}
+		var params = get_params();
+		delete params.s;
+		history.replaceState(null, null, parse_params(params));
+	}
+	function search_prompt() {
+		if (!searching) {
+			var term = prompt("Enter a search term (regexp " +
+			    "allowed, eg: ^ext4_)"
+			    + (ignorecase ? ", ignoring case" : "")
+			    + "\nPress Ctrl-i to toggle case sensitivity", "");
+			if (term != null) search(term);
+		} else {
+			reset_search();
+			searching = 0;
+			currentSearchTerm = null;
+			searchbtn.classList.remove("show");
+			searchbtn.firstChild.nodeValue = "Search"
+			matchedtxt.classList.add("hide");
+			matchedtxt.firstChild.nodeValue = ""
+		}
+	}
+	function search(term) {
+		if (term) currentSearchTerm = term;
+		if (currentSearchTerm === null) return;
+
+		var re = new RegExp(currentSearchTerm, ignorecase ? 'i' : '');
+		var el = document.getElementById("frames").children;
+		var matches = new Object();
+		var maxwidth = 0;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var func = g_to_func(e);
+			var rect = find_child(e, "rect");
+			if (func == null || rect == null)
+				continue;
+
+			// Save max width. Only works as we have a root frame
+			var w = parseFloat(rect.attributes.width.value);
+			if (w > maxwidth)
+				maxwidth = w;
+
+			if (func.match(re)) {
+				// highlight
+				var x = parseFloat(rect.attributes.x.value);
+				orig_save(rect, "fill");
+				rect.attributes.fill.value = "rgb(230,0,230)";
+
+				// remember matches
+				if (matches[x] == undefined) {
+					matches[x] = w;
+				} else {
+					if (w > matches[x]) {
+						// overwrite with parent
+						matches[x] = w;
+					}
+				}
+				searching = 1;
+			}
+		}
+		if (!searching)
+			return;
+		var params = get_params();
+		params.s = currentSearchTerm;
+		history.replaceState(null, null, parse_params(params));
+
+		searchbtn.classList.add("show");
+		searchbtn.firstChild.nodeValue = "Reset Search";
+
+		// calculate percent matched, excluding vertical overlap
+		var count = 0;
+		var lastx = -1;
+		var lastw = 0;
+		var keys = Array();
+		for (k in matches) {
+			if (matches.hasOwnProperty(k))
+				keys.push(k);
+		}
+		// sort the matched frames by their x location
+		// ascending, then width descending
+		keys.sort(function(a, b){
+			return a - b;
+		});
+		// Step through frames saving only the biggest bottom-up frames
+		// thanks to the sort order. This relies on the tree property
+		// where children are always smaller than their parents.
+		var fudge = 0.0001;	// JavaScript floating point
+		for (var k in keys) {
+			var x = parseFloat(keys[k]);
+			var w = matches[keys[k]];
+			if (x >= lastx + lastw - fudge) {
+				count += w;
+				lastx = x;
+				lastw = w;
+			}
+		}
+		// display matched percent
+		matchedtxt.classList.remove("hide");
+		var pct = 100 * count / maxwidth;
+		if (pct != 100) pct = pct.toFixed(1)
+		matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+	}
+]]>
+</script>
+<rect x="0.0" y="0" width="1600.0" height="134.0" fill="url(#background)"  />
+<text id="title" x="800.00" y="24" >buddy-cli Qwen3-1.7B on K3 8xA100: phase > kernel > leaf symbol, cycles:u</text>
+<text id="details" x="10.00" y="117" > </text>
+<text id="unzoom" x="10.00" y="24" class="hide">Reset Zoom</text>
+<text id="search" x="1490.00" y="24" >Search</text>
+<text id="ignorecase" x="1574.00" y="24" >ic</text>
+<text id="matched" x="1490.00" y="117" > </text>
+<g id="frames">
+<g >
+<title>k3_q4_plain_m1_k6144_n2048_res..omp_par (24,397,866 cycles, 0.02%)</title><rect x="1091.1" y="37" width="0.4" height="15.0" fill="rgb(246,192,46)" rx="2" ry="2" />
+<text  x="1094.15" y="47.5" ></text>
+</g>
+<g >
+<title>sincosf32 (51,740,310 cycles, 0.05%)</title><rect x="225.9" y="37" width="0.8" height="15.0" fill="rgb(220,73,17)" rx="2" ry="2" />
+<text  x="228.88" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m64_k2048_n2048_ime..omp_par.1 (28,094,560 cycles, 0.03%)</title><rect x="1503.8" y="37" width="0.4" height="15.0" fill="rgb(218,61,14)" rx="2" ry="2" />
+<text  x="1506.80" y="47.5" ></text>
+</g>
+<g >
+<title>invoke (6,993,359 cycles, 0.01%)</title><rect x="1342.7" y="37" width="0.1" height="15.0" fill="rgb(251,214,51)" rx="2" ry="2" />
+<text  x="1345.70" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_multi_m1_k2048_n2048_1024_1024_rms__tile (7,837,112,776 cycles, 7.62%)</title><rect x="710.0" y="37" width="120.4" height="15.0" fill="rgb(238,155,37)" rx="2" ry="2" />
+<text  x="713.00" y="47.5" >k3_q4_multi_m1_..</text>
+</g>
+<g >
+<title>__kmpc_barrier (216,434,156 cycles, 0.21%)</title><rect x="1339.4" y="37" width="3.3" height="15.0" fill="rgb(214,43,10)" rx="2" ry="2" />
+<text  x="1342.37" y="47.5" ></text>
+</g>
+<g >
+<title>k3_attn_ime_qk (1,073,380,444 cycles, 1.04%)</title><rect x="1269.0" y="37" width="16.5" height="15.0" fill="rgb(209,22,5)" rx="2" ry="2" />
+<text  x="1272.00" y="47.5" ></text>
+</g>
+<g >
+<title>__kmpc_fork_call (14,059,300 cycles, 0.01%)</title><rect x="264.6" y="37" width="0.3" height="15.0" fill="rgb(235,139,33)" rx="2" ry="2" />
+<text  x="267.64" y="47.5" ></text>
+</g>
+<g >
+<title>__tls_get_addr@plt (7,039,699 cycles, 0.01%)</title><rect x="1253.0" y="53" width="0.1" height="15.0" fill="rgb(212,35,8)" rx="2" ry="2" />
+<text  x="1256.04" y="63.5" ></text>
+</g>
+<g >
+<title>k3_q4_glu_m1_k2048_n6144_rms (29,782,448,182 cycles, 28.97%)</title><rect x="240.3" y="53" width="457.7" height="15.0" fill="rgb(252,217,51)" rx="2" ry="2" />
+<text  x="243.28" y="63.5" >k3_q4_glu_m1_k2048_n6144_rms</text>
+</g>
+<g >
+<title>__kmpc_fork_call (10,427,512 cycles, 0.01%)</title><rect x="54.9" y="37" width="0.2" height="15.0" fill="rgb(235,139,33)" rx="2" ry="2" />
+<text  x="57.93" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_decode (31,208,298 cycles, 0.03%)</title><rect x="1250.9" y="37" width="0.5" height="15.0" fill="rgb(230,118,28)" rx="2" ry="2" />
+<text  x="1253.94" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m64_k2048_n2048_ime__tile (324,981,698 cycles, 0.32%)</title><rect x="1504.3" y="37" width="5.0" height="15.0" fill="rgb(216,50,12)" rx="2" ry="2" />
+<text  x="1507.34" y="47.5" ></text>
+</g>
+<g >
+<title>worker (179,279,185 cycles, 0.17%)</title><rect x="1587.2" y="37" width="2.8" height="15.0" fill="rgb(211,28,6)" rx="2" ry="2" />
+<text  x="1590.24" y="47.5" ></text>
+</g>
+<g >
+<title>free (libc.so.6) (31,514,437 cycles, 0.03%)</title><rect x="43.6" y="53" width="0.5" height="15.0" fill="rgb(231,122,29)" rx="2" ry="2" />
+<text  x="46.57" y="63.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m1_k6144_n2048_res (11,531,982,476 cycles, 11.22%)</title><rect x="1073.1" y="53" width="177.3" height="15.0" fill="rgb(236,142,34)" rx="2" ry="2" />
+<text  x="1076.14" y="63.5" >k3_q4_plain_m1_k6144_n2..</text>
+</g>
+<g >
+<title>k3_q4_multi_m64_k2048_n2048_1024_1024_ime_rms (2,614,216,731 cycles, 2.54%)</title><rect x="1438.0" y="53" width="40.1" height="15.0" fill="rgb(227,101,24)" rx="2" ry="2" />
+<text  x="1440.96" y="63.5" >k3_..</text>
+</g>
+<g >
+<title>k3_attn_ime_qk (10,512,046 cycles, 0.01%)</title><rect x="1569.7" y="37" width="0.1" height="15.0" fill="rgb(209,22,5)" rx="2" ry="2" />
+<text  x="1572.66" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_multi_m64_k2048_n2048_1024_1024_ime_rms__tile (517,409,871 cycles, 0.50%)</title><rect x="1469.4" y="37" width="8.0" height="15.0" fill="rgb(221,77,18)" rx="2" ry="2" />
+<text  x="1472.43" y="47.5" ></text>
+</g>
+<g >
+<title>__kmpc_fork_call (7,004,125 cycles, 0.01%)</title><rect x="1569.2" y="37" width="0.1" height="15.0" fill="rgb(235,139,33)" rx="2" ry="2" />
+<text  x="1572.17" y="47.5" ></text>
+</g>
+<g >
+<title>buddy::Sampler::greedySample(float const*, unsigned long) (31,118,632 cycles, 0.03%)</title><rect x="41.8" y="37" width="0.5" height="15.0" fill="rgb(239,160,38)" rx="2" ry="2" />
+<text  x="44.81" y="47.5" ></text>
+</g>
+<g >
+<title>__kmpc_for_static_fini (13,910,288 cycles, 0.01%)</title><rect x="264.4" y="37" width="0.2" height="15.0" fill="rgb(212,33,7)" rx="2" ry="2" />
+<text  x="267.38" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m1_k2048_n151936_rms__tile (10,707,723,497 cycles, 10.41%)</title><rect x="846.2" y="37" width="164.6" height="15.0" fill="rgb(244,181,43)" rx="2" ry="2" />
+<text  x="849.24" y="47.5" >k3_q4_plain_m1_k2048_..</text>
+</g>
+<g >
+<title>worker (29,503,872 cycles, 0.03%)</title><rect x="1437.5" y="37" width="0.5" height="15.0" fill="rgb(211,28,6)" rx="2" ry="2" />
+<text  x="1440.51" y="47.5" ></text>
+</g>
+<g >
+<title>[unknown] (27,711,106 cycles, 0.03%)</title><rect x="38.1" y="53" width="0.4" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="41.07" y="63.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m1_k2048_n151936_prefill_logits__tile (87,832,292 cycles, 0.09%)</title><rect x="1478.2" y="37" width="1.3" height="15.0" fill="rgb(218,63,15)" rx="2" ry="2" />
+<text  x="1481.19" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.40 (17,501,468 cycles, 0.02%)</title><rect x="1580.9" y="37" width="0.3" height="15.0" fill="rgb(206,9,2)" rx="2" ry="2" />
+<text  x="1583.91" y="47.5" ></text>
+</g>
+<g >
+<title>k3_attn_m64_h16_kv8_d128_c1024_qkn_ime..omp_par (216,852,618 cycles, 0.21%)</title><rect x="1285.5" y="37" width="3.3" height="15.0" fill="rgb(228,105,25)" rx="2" ry="2" />
+<text  x="1288.49" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.3 (28,094,315 cycles, 0.03%)</title><rect x="1577.0" y="37" width="0.4" height="15.0" fill="rgb(223,85,20)" rx="2" ry="2" />
+<text  x="1579.97" y="47.5" ></text>
+</g>
+<g >
+<title>logf (6,975,546 cycles, 0.01%)</title><rect x="225.8" y="37" width="0.1" height="15.0" fill="rgb(224,89,21)" rx="2" ry="2" />
+<text  x="228.77" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.35 (35,114,477 cycles, 0.03%)</title><rect x="1579.3" y="37" width="0.6" height="15.0" fill="rgb(231,120,28)" rx="2" ry="2" />
+<text  x="1582.34" y="47.5" ></text>
+</g>
+<g >
+<title>prefill (21,976,332,695 cycles, 21.37%)</title><rect x="1252.3" y="69" width="337.7" height="15.0" fill="rgb(218,62,14)" rx="2" ry="2" />
+<text  x="1255.28" y="79.5" >prefill</text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.38 (10,557,722 cycles, 0.01%)</title><rect x="1580.4" y="37" width="0.2" height="15.0" fill="rgb(211,31,7)" rx="2" ry="2" />
+<text  x="1583.42" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_glu_m64_k2048_n6144_ime_rms__tile (1,449,606,419 cycles, 1.41%)</title><rect x="1415.2" y="37" width="22.3" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="1418.23" y="47.5" >k..</text>
+</g>
+<g >
+<title>k3_ime_hp_step (742,543,181 cycles, 0.72%)</title><rect x="1489.6" y="37" width="11.4" height="15.0" fill="rgb(253,222,53)" rx="2" ry="2" />
+<text  x="1492.64" y="47.5" ></text>
+</g>
+<g >
+<title>[unknown] (14,070,481 cycles, 0.01%)</title><rect x="1252.5" y="37" width="0.2" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="1255.50" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.56 (24,578,757 cycles, 0.02%)</title><rect x="1584.9" y="37" width="0.4" height="15.0" fill="rgb(211,31,7)" rx="2" ry="2" />
+<text  x="1587.92" y="47.5" ></text>
+</g>
+<g >
+<title>__kmpc_barrier (195,821,282 cycles, 0.19%)</title><rect x="1254.0" y="37" width="3.0" height="15.0" fill="rgb(214,43,10)" rx="2" ry="2" />
+<text  x="1256.96" y="47.5" ></text>
+</g>
+<g >
+<title>invoke (13,916,465 cycles, 0.01%)</title><rect x="59.8" y="37" width="0.2" height="15.0" fill="rgb(251,214,51)" rx="2" ry="2" />
+<text  x="62.75" y="47.5" ></text>
+</g>
+<g >
+<title>k3_ime_hp_step (2,320,302,782 cycles, 2.26%)</title><rect x="1514.3" y="37" width="35.7" height="15.0" fill="rgb(253,222,53)" rx="2" ry="2" />
+<text  x="1517.31" y="47.5" >k3_..</text>
+</g>
+<g >
+<title>(no kernel) (582,723,167 cycles, 0.57%)</title><rect x="10.0" y="53" width="9.0" height="15.0" fill="rgb(215,46,11)" rx="2" ry="2" />
+<text  x="13.00" y="63.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.29 (13,922,812 cycles, 0.01%)</title><rect x="1576.8" y="37" width="0.2" height="15.0" fill="rgb(211,31,7)" rx="2" ry="2" />
+<text  x="1579.75" y="47.5" ></text>
+</g>
+<g >
+<title>__tls_get_addr@plt (24,391,879 cycles, 0.02%)</title><rect x="41.0" y="53" width="0.3" height="15.0" fill="rgb(212,35,8)" rx="2" ry="2" />
+<text  x="43.96" y="63.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,029,381 cycles, 0.01%)</title><rect x="1438.0" y="37" width="0.1" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="1440.96" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.46 (10,551,371 cycles, 0.01%)</title><rect x="1582.2" y="37" width="0.2" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="1585.20" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill (1,513,991,864 cycles, 1.47%)</title><rect x="1566.7" y="53" width="23.3" height="15.0" fill="rgb(239,158,37)" rx="2" ry="2" />
+<text  x="1569.73" y="63.5" >s..</text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.31 (21,094,057 cycles, 0.02%)</title><rect x="1577.8" y="37" width="0.4" height="15.0" fill="rgb(206,9,2)" rx="2" ry="2" />
+<text  x="1580.83" y="47.5" ></text>
+</g>
+<g >
+<title>worker (35,517,726 cycles, 0.03%)</title><rect x="1565.4" y="37" width="0.5" height="15.0" fill="rgb(211,28,6)" rx="2" ry="2" />
+<text  x="1568.38" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m1_k2048_n2048_res..omp_par (41,379,590 cycles, 0.04%)</title><rect x="1026.1" y="37" width="0.7" height="15.0" fill="rgb(253,222,53)" rx="2" ry="2" />
+<text  x="1029.14" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_multi_m1_k2048_n2048_1024_1024_rms (44,866,289 cycles, 0.04%)</title><rect x="707.9" y="37" width="0.7" height="15.0" fill="rgb(243,178,42)" rx="2" ry="2" />
+<text  x="710.92" y="47.5" ></text>
+</g>
+<g >
+<title>worker (1,050,457,295 cycles, 1.02%)</title><rect x="681.8" y="37" width="16.2" height="15.0" fill="rgb(211,28,6)" rx="2" ry="2" />
+<text  x="684.82" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_multi_m1_k2048_n2048_1024_1024_rms..omp_par (90,289,884 cycles, 0.09%)</title><rect x="708.6" y="37" width="1.4" height="15.0" fill="rgb(254,228,54)" rx="2" ry="2" />
+<text  x="711.61" y="47.5" ></text>
+</g>
+<g >
+<title>buddy::Sampler::greedySample(float const*, unsigned long) (deepseek_r1_runner.so) (31,118,632 cycles, 0.03%)</title><rect x="41.8" y="53" width="0.5" height="15.0" fill="rgb(206,8,2)" rx="2" ry="2" />
+<text  x="44.81" y="63.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.17 (24,589,969 cycles, 0.02%)</title><rect x="1572.8" y="37" width="0.4" height="15.0" fill="rgb(231,120,28)" rx="2" ry="2" />
+<text  x="1575.84" y="47.5" ></text>
+</g>
+<g >
+<title>__kmpc_barrier (623,735,160 cycles, 0.61%)</title><rect x="698.0" y="37" width="9.5" height="15.0" fill="rgb(214,43,10)" rx="2" ry="2" />
+<text  x="700.96" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.63 (10,479,156 cycles, 0.01%)</title><rect x="1585.9" y="37" width="0.2" height="15.0" fill="rgb(224,90,21)" rx="2" ry="2" />
+<text  x="1588.95" y="47.5" ></text>
+</g>
+<g >
+<title>__kmpc_fork_call (10,578,097 cycles, 0.01%)</title><rect x="1514.1" y="37" width="0.2" height="15.0" fill="rgb(235,139,33)" rx="2" ry="2" />
+<text  x="1517.14" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_multi_m1_k2048_n2048_1024_1024_rms (9,461,512,770 cycles, 9.20%)</title><rect x="698.0" y="53" width="145.4" height="15.0" fill="rgb(243,178,42)" rx="2" ry="2" />
+<text  x="700.96" y="63.5" >k3_q4_multi_m1_k20..</text>
+</g>
+<g >
+<title>k3_ime_hp_step (1,667,351,156 cycles, 1.62%)</title><rect x="1441.2" y="37" width="25.6" height="15.0" fill="rgb(253,222,53)" rx="2" ry="2" />
+<text  x="1444.19" y="47.5" >k..</text>
+</g>
+<g >
+<title>forward_decode (27,797,344 cycles, 0.03%)</title><rect x="43.1" y="53" width="0.5" height="15.0" fill="rgb(206,5,1)" rx="2" ry="2" />
+<text  x="46.15" y="63.5" ></text>
+</g>
+<g >
+<title>__kmpc_barrier (1,567,980,322 cycles, 1.53%)</title><rect x="240.3" y="37" width="24.1" height="15.0" fill="rgb(214,43,10)" rx="2" ry="2" />
+<text  x="243.28" y="47.5" >_..</text>
+</g>
+<g >
+<title>all (102,814,607,623 cycles, 100%)</title><rect x="10.0" y="85" width="1580.0" height="15.0" fill="rgb(213,39,9)" rx="2" ry="2" />
+<text  x="13.00" y="95.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.13 (21,107,680 cycles, 0.02%)</title><rect x="1571.6" y="37" width="0.3" height="15.0" fill="rgb(206,9,2)" rx="2" ry="2" />
+<text  x="1574.55" y="47.5" ></text>
+</g>
+<g >
+<title>_mlir_ciface_k3_q4_multi_m64_k2048_n2048_1024_1024_ime_rms__tile (7,043,306 cycles, 0.01%)</title><rect x="1253.7" y="37" width="0.1" height="15.0" fill="rgb(219,64,15)" rx="2" ry="2" />
+<text  x="1256.74" y="47.5" ></text>
+</g>
+<g >
+<title>operator delete(void*, unsigned long) (libstdc++.so.6.0.35) (13,889,997 cycles, 0.01%)</title><rect x="1250.5" y="53" width="0.2" height="15.0" fill="rgb(247,195,46)" rx="2" ry="2" />
+<text  x="1253.46" y="63.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m1_k2048_n2048_res (6,999,554 cycles, 0.01%)</title><rect x="1479.6" y="53" width="0.2" height="15.0" fill="rgb(242,172,41)" rx="2" ry="2" />
+<text  x="1482.65" y="63.5" ></text>
+</g>
+<g >
+<title>[none] (952,996,652 cycles, 0.93%)</title><rect x="19.0" y="37" width="14.6" height="15.0" fill="rgb(234,134,32)" rx="2" ry="2" />
+<text  x="21.95" y="47.5" ></text>
+</g>
+<g >
+<title>(no kernel) (10,562,149 cycles, 0.01%)</title><rect x="1252.3" y="53" width="0.1" height="15.0" fill="rgb(215,46,11)" rx="2" ry="2" />
+<text  x="1255.28" y="63.5" ></text>
+</g>
+<g >
+<title>k3_attn_ime_pv (765,594,486 cycles, 0.74%)</title><rect x="1257.2" y="37" width="11.8" height="15.0" fill="rgb(245,185,44)" rx="2" ry="2" />
+<text  x="1260.23" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_glu_m1_k2048_n6144_rms (65,793,214 cycles, 0.06%)</title><rect x="265.1" y="37" width="1.0" height="15.0" fill="rgb(252,217,51)" rx="2" ry="2" />
+<text  x="268.07" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_glu_m64_k2048_n6144_ime_rms..omp_par.9 (10,506,141 cycles, 0.01%)</title><rect x="1415.1" y="37" width="0.1" height="15.0" fill="rgb(230,118,28)" rx="2" ry="2" />
+<text  x="1418.07" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.50 (14,019,906 cycles, 0.01%)</title><rect x="1583.3" y="37" width="0.2" height="15.0" fill="rgb(250,209,50)" rx="2" ry="2" />
+<text  x="1586.30" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.53 (24,593,352 cycles, 0.02%)</title><rect x="1584.0" y="37" width="0.4" height="15.0" fill="rgb(231,120,28)" rx="2" ry="2" />
+<text  x="1587.01" y="47.5" ></text>
+</g>
+<g >
+<title>k3_ime_hp_step (4,461,433,117 cycles, 4.34%)</title><rect x="1343.0" y="37" width="68.6" height="15.0" fill="rgb(253,222,53)" rx="2" ry="2" />
+<text  x="1346.02" y="47.5" >k3_ime_..</text>
+</g>
+<g >
+<title>k3_q4_multi_m64_k2048_n2048_1024_1024_ime_rms..omp_par.7 (21,065,603 cycles, 0.02%)</title><rect x="1469.1" y="37" width="0.3" height="15.0" fill="rgb(235,139,33)" rx="2" ry="2" />
+<text  x="1472.11" y="47.5" ></text>
+</g>
+<g >
+<title>_mlir_ciface_k3_q4_glu_m64_k2048_n6144_ime_rms__tile (24,574,663 cycles, 0.02%)</title><rect x="1253.4" y="37" width="0.3" height="15.0" fill="rgb(227,103,24)" rx="2" ry="2" />
+<text  x="1256.36" y="47.5" ></text>
+</g>
+<g >
+<title>_mlir_ciface_subgraph0_decode (13,775,056 cycles, 0.01%)</title><rect x="41.5" y="53" width="0.2" height="15.0" fill="rgb(227,105,25)" rx="2" ry="2" />
+<text  x="44.50" y="63.5" ></text>
+</g>
+<g >
+<title>[unknown] (291,155,623 cycles, 0.28%)</title><rect x="33.6" y="37" width="4.5" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="36.60" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.8 (14,097,474 cycles, 0.01%)</title><rect x="1586.6" y="37" width="0.2" height="15.0" fill="rgb(241,166,39)" rx="2" ry="2" />
+<text  x="1589.60" y="47.5" ></text>
+</g>
+<g >
+<title>worker (535,190,816 cycles, 0.52%)</title><rect x="1010.8" y="37" width="8.2" height="15.0" fill="rgb(211,28,6)" rx="2" ry="2" />
+<text  x="1013.79" y="47.5" ></text>
+</g>
+<g >
+<title>[unknown] (libc.so.6) (291,155,623 cycles, 0.28%)</title><rect x="33.6" y="53" width="4.5" height="15.0" fill="rgb(228,109,26)" rx="2" ry="2" />
+<text  x="36.60" y="63.5" ></text>
+</g>
+<g >
+<title>__tls_get_addr@plt (24,391,879 cycles, 0.02%)</title><rect x="41.0" y="37" width="0.3" height="15.0" fill="rgb(212,35,8)" rx="2" ry="2" />
+<text  x="43.96" y="47.5" ></text>
+</g>
+<g >
+<title>forward_decode (27,797,344 cycles, 0.03%)</title><rect x="43.1" y="37" width="0.5" height="15.0" fill="rgb(206,5,1)" rx="2" ry="2" />
+<text  x="46.15" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.19 (10,571,250 cycles, 0.01%)</title><rect x="1573.5" y="37" width="0.2" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="1576.52" y="47.5" ></text>
+</g>
+<g >
+<title>pthread_mutex_lock (libc.so.6) (10,243,266 cycles, 0.01%)</title><rect x="1250.7" y="53" width="0.1" height="15.0" fill="rgb(216,50,12)" rx="2" ry="2" />
+<text  x="1253.68" y="63.5" ></text>
+</g>
+<g >
+<title>__kmpc_barrier (428,699,976 cycles, 0.42%)</title><rect x="1019.0" y="37" width="6.6" height="15.0" fill="rgb(214,43,10)" rx="2" ry="2" />
+<text  x="1022.02" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.42 (7,032,296 cycles, 0.01%)</title><rect x="1581.5" y="37" width="0.1" height="15.0" fill="rgb(244,179,42)" rx="2" ry="2" />
+<text  x="1584.50" y="47.5" ></text>
+</g>
+<g >
+<title>__tls_get_addr (ld-linux-riscv64-lp64d.so.1) (156,703,282 cycles, 0.15%)</title><rect x="38.6" y="53" width="2.4" height="15.0" fill="rgb(216,53,12)" rx="2" ry="2" />
+<text  x="41.56" y="63.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.32 (21,070,192 cycles, 0.02%)</title><rect x="1578.2" y="37" width="0.3" height="15.0" fill="rgb(250,209,50)" rx="2" ry="2" />
+<text  x="1581.15" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m64_k2048_n2048_ime..omp_par.2 (6,977,064 cycles, 0.01%)</title><rect x="1504.2" y="37" width="0.1" height="15.0" fill="rgb(211,31,7)" rx="2" ry="2" />
+<text  x="1507.23" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.47 (17,603,881 cycles, 0.02%)</title><rect x="1582.4" y="37" width="0.2" height="15.0" fill="rgb(211,31,7)" rx="2" ry="2" />
+<text  x="1585.36" y="47.5" ></text>
+</g>
+<g >
+<title>k3_attn_ime_qk (11,589,843 cycles, 0.01%)</title><rect x="1441.0" y="37" width="0.2" height="15.0" fill="rgb(209,22,5)" rx="2" ry="2" />
+<text  x="1444.01" y="47.5" ></text>
+</g>
+<g >
+<title>sched_getcpu (libc.so.6) (45,667,493 cycles, 0.04%)</title><rect x="1566.0" y="53" width="0.7" height="15.0" fill="rgb(229,113,27)" rx="2" ry="2" />
+<text  x="1568.98" y="63.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.21 (27,556,411 cycles, 0.03%)</title><rect x="1574.1" y="37" width="0.4" height="15.0" fill="rgb(213,38,9)" rx="2" ry="2" />
+<text  x="1577.11" y="47.5" ></text>
+</g>
+<g >
+<title>k3_attn_m64_h16_kv8_d128_c1024_qkn_ime..omp_par.6 (932,000,001 cycles, 0.91%)</title><rect x="1322.3" y="37" width="14.3" height="15.0" fill="rgb(232,124,29)" rx="2" ry="2" />
+<text  x="1325.28" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.26 (10,559,195 cycles, 0.01%)</title><rect x="1576.0" y="37" width="0.2" height="15.0" fill="rgb(231,120,28)" rx="2" ry="2" />
+<text  x="1579.00" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.15 (33,165,425 cycles, 0.03%)</title><rect x="1572.1" y="37" width="0.6" height="15.0" fill="rgb(244,179,42)" rx="2" ry="2" />
+<text  x="1575.14" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.45 (17,567,091 cycles, 0.02%)</title><rect x="1581.9" y="37" width="0.3" height="15.0" fill="rgb(224,90,21)" rx="2" ry="2" />
+<text  x="1584.93" y="47.5" ></text>
+</g>
+<g >
+<title>__tls_get_addr (156,703,282 cycles, 0.15%)</title><rect x="38.6" y="37" width="2.4" height="15.0" fill="rgb(246,191,45)" rx="2" ry="2" />
+<text  x="41.56" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.9 (28,164,401 cycles, 0.03%)</title><rect x="1586.8" y="37" width="0.4" height="15.0" fill="rgb(234,136,32)" rx="2" ry="2" />
+<text  x="1589.81" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_decode (86,996,800 cycles, 0.08%)</title><rect x="1250.9" y="53" width="1.3" height="15.0" fill="rgb(230,118,28)" rx="2" ry="2" />
+<text  x="1253.89" y="63.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.55 (14,012,280 cycles, 0.01%)</title><rect x="1584.7" y="37" width="0.2" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="1587.71" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.52 (14,055,973 cycles, 0.01%)</title><rect x="1583.8" y="37" width="0.2" height="15.0" fill="rgb(237,150,35)" rx="2" ry="2" />
+<text  x="1586.79" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.12 (10,562,995 cycles, 0.01%)</title><rect x="1571.4" y="37" width="0.2" height="15.0" fill="rgb(213,38,9)" rx="2" ry="2" />
+<text  x="1574.39" y="47.5" ></text>
+</g>
+<g >
+<title>worker (6,996,563 cycles, 0.01%)</title><rect x="1479.5" y="37" width="0.1" height="15.0" fill="rgb(211,28,6)" rx="2" ry="2" />
+<text  x="1482.54" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.51 (17,577,036 cycles, 0.02%)</title><rect x="1583.5" y="37" width="0.3" height="15.0" fill="rgb(244,179,42)" rx="2" ry="2" />
+<text  x="1586.52" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m1_k2048_n151936_rms..omp_par (52,152,430 cycles, 0.05%)</title><rect x="845.4" y="37" width="0.8" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="848.44" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_glu_m64_k2048_n6144_ime_rms..omp_par.10 (21,094,492 cycles, 0.02%)</title><rect x="1414.7" y="37" width="0.4" height="15.0" fill="rgb(222,80,19)" rx="2" ry="2" />
+<text  x="1417.75" y="47.5" ></text>
+</g>
+<g >
+<title>worker (841,296,869 cycles, 0.82%)</title><rect x="830.4" y="37" width="13.0" height="15.0" fill="rgb(211,28,6)" rx="2" ry="2" />
+<text  x="833.43" y="47.5" ></text>
+</g>
+<g >
+<title>_mlir_ciface_forward_decode (6,917,993 cycles, 0.01%)</title><rect x="41.3" y="37" width="0.1" height="15.0" fill="rgb(253,222,53)" rx="2" ry="2" />
+<text  x="44.34" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.5 (22,592,407 cycles, 0.02%)</title><rect x="1583.0" y="37" width="0.3" height="15.0" fill="rgb(210,25,6)" rx="2" ry="2" />
+<text  x="1585.96" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.33 (21,065,760 cycles, 0.02%)</title><rect x="1578.5" y="37" width="0.3" height="15.0" fill="rgb(244,179,42)" rx="2" ry="2" />
+<text  x="1581.48" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.48 (7,024,563 cycles, 0.01%)</title><rect x="1582.6" y="37" width="0.1" height="15.0" fill="rgb(205,1,0)" rx="2" ry="2" />
+<text  x="1585.63" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.11 (24,604,528 cycles, 0.02%)</title><rect x="1571.0" y="37" width="0.4" height="15.0" fill="rgb(219,68,16)" rx="2" ry="2" />
+<text  x="1574.01" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.4 (14,087,521 cycles, 0.01%)</title><rect x="1580.7" y="37" width="0.2" height="15.0" fill="rgb(217,55,13)" rx="2" ry="2" />
+<text  x="1583.69" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.16 (12,188,443 cycles, 0.01%)</title><rect x="1572.7" y="37" width="0.1" height="15.0" fill="rgb(237,150,35)" rx="2" ry="2" />
+<text  x="1575.65" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m64_k6144_n2048_ime__tile (388,928,310 cycles, 0.38%)</title><rect x="1559.4" y="37" width="6.0" height="15.0" fill="rgb(209,21,5)" rx="2" ry="2" />
+<text  x="1562.40" y="47.5" ></text>
+</g>
+<g >
+<title>k3_attn_ime_pv (203,172,332 cycles, 0.20%)</title><rect x="1482.9" y="37" width="3.1" height="15.0" fill="rgb(245,185,44)" rx="2" ry="2" />
+<text  x="1485.90" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m64_k2048_n2048_ime (1,950,668,230 cycles, 1.90%)</title><rect x="1479.8" y="53" width="29.9" height="15.0" fill="rgb(221,74,17)" rx="2" ry="2" />
+<text  x="1482.76" y="63.5" >k3..</text>
+</g>
+<g >
+<title>__kmpc_barrier (201,387,331 cycles, 0.20%)</title><rect x="1479.8" y="37" width="3.1" height="15.0" fill="rgb(214,43,10)" rx="2" ry="2" />
+<text  x="1482.76" y="47.5" ></text>
+</g>
+<g >
+<title>__tls_get_addr (21,144,226 cycles, 0.02%)</title><rect x="1252.7" y="37" width="0.3" height="15.0" fill="rgb(246,191,45)" rx="2" ry="2" />
+<text  x="1255.71" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_glu_m1_k2048_n6144_rms__tile (26,997,436,057 cycles, 26.26%)</title><rect x="266.9" y="37" width="414.9" height="15.0" fill="rgb(247,193,46)" rx="2" ry="2" />
+<text  x="269.94" y="47.5" >k3_q4_glu_m1_k2048_n6144_rms__tile</text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.30 (28,054,728 cycles, 0.03%)</title><rect x="1577.4" y="37" width="0.4" height="15.0" fill="rgb(213,38,9)" rx="2" ry="2" />
+<text  x="1580.40" y="47.5" ></text>
+</g>
+<g >
+<title>operator delete(void*, unsigned long) (13,889,997 cycles, 0.01%)</title><rect x="1250.5" y="37" width="0.2" height="15.0" fill="rgb(249,203,48)" rx="2" ry="2" />
+<text  x="1253.46" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.20 (24,613,762 cycles, 0.02%)</title><rect x="1573.7" y="37" width="0.4" height="15.0" fill="rgb(219,68,16)" rx="2" ry="2" />
+<text  x="1576.73" y="47.5" ></text>
+</g>
+<g >
+<title>k3_attn_m1_h16_kv8_d128_c1024_qkn (54,856,647 cycles, 0.05%)</title><rect x="60.0" y="37" width="0.8" height="15.0" fill="rgb(234,133,31)" rx="2" ry="2" />
+<text  x="62.97" y="47.5" ></text>
+</g>
+<g >
+<title>invoke (6,963,837 cycles, 0.01%)</title><rect x="707.8" y="37" width="0.1" height="15.0" fill="rgb(251,214,51)" rx="2" ry="2" />
+<text  x="710.81" y="47.5" ></text>
+</g>
+<g >
+<title>worker (52,296,330 cycles, 0.05%)</title><rect x="1251.4" y="37" width="0.8" height="15.0" fill="rgb(211,28,6)" rx="2" ry="2" />
+<text  x="1254.42" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m1_k6144_n2048_res (89,130,277 cycles, 0.09%)</title><rect x="1089.8" y="37" width="1.3" height="15.0" fill="rgb(236,142,34)" rx="2" ry="2" />
+<text  x="1092.78" y="47.5" ></text>
+</g>
+<g >
+<title>__kmpc_fork_call (10,355,190 cycles, 0.01%)</title><rect x="707.5" y="37" width="0.2" height="15.0" fill="rgb(235,139,33)" rx="2" ry="2" />
+<text  x="710.55" y="47.5" ></text>
+</g>
+<g >
+<title>__tls_get_addr@plt (7,039,699 cycles, 0.01%)</title><rect x="1253.0" y="37" width="0.1" height="15.0" fill="rgb(212,35,8)" rx="2" ry="2" />
+<text  x="1256.04" y="47.5" ></text>
+</g>
+<g >
+<title>__kmpc_barrier (151,762,006 cycles, 0.15%)</title><rect x="1566.7" y="37" width="2.4" height="15.0" fill="rgb(214,43,10)" rx="2" ry="2" />
+<text  x="1569.73" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.18 (19,457,888 cycles, 0.02%)</title><rect x="1573.2" y="37" width="0.3" height="15.0" fill="rgb(224,90,21)" rx="2" ry="2" />
+<text  x="1576.22" y="47.5" ></text>
+</g>
+<g >
+<title>__tls_get_addr (ld-linux-riscv64-lp64d.so.1) (21,144,226 cycles, 0.02%)</title><rect x="1252.7" y="53" width="0.3" height="15.0" fill="rgb(216,53,12)" rx="2" ry="2" />
+<text  x="1255.71" y="63.5" ></text>
+</g>
+<g >
+<title>sincosf32 (102,039,165 cycles, 0.10%)</title><rect x="1336.9" y="37" width="1.6" height="15.0" fill="rgb(220,73,17)" rx="2" ry="2" />
+<text  x="1339.92" y="47.5" ></text>
+</g>
+<g >
+<title>worker (724,011,319 cycles, 0.70%)</title><rect x="1239.2" y="37" width="11.2" height="15.0" fill="rgb(211,28,6)" rx="2" ry="2" />
+<text  x="1242.23" y="47.5" ></text>
+</g>
+<g >
+<title>worker (26,176,934 cycles, 0.03%)</title><rect x="1509.3" y="37" width="0.4" height="15.0" fill="rgb(211,28,6)" rx="2" ry="2" />
+<text  x="1512.33" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m64_k2048_n2048_ime..omp_par (178,818,894 cycles, 0.17%)</title><rect x="1501.0" y="37" width="2.8" height="15.0" fill="rgb(231,124,29)" rx="2" ry="2" />
+<text  x="1504.05" y="47.5" ></text>
+</g>
+<g >
+<title>buddy::Text&lt;unsigned long, 2ul&gt;::~Text() (deepseek_r1_runner.so) (52,224,859 cycles, 0.05%)</title><rect x="42.3" y="53" width="0.8" height="15.0" fill="rgb(227,105,25)" rx="2" ry="2" />
+<text  x="45.34" y="63.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill (24,794,107 cycles, 0.02%)</title><rect x="1569.8" y="37" width="0.4" height="15.0" fill="rgb(239,158,37)" rx="2" ry="2" />
+<text  x="1572.82" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m64_k6144_n2048_ime..omp_par.3 (94,873,876 cycles, 0.09%)</title><rect x="1557.9" y="37" width="1.5" height="15.0" fill="rgb(248,201,48)" rx="2" ry="2" />
+<text  x="1560.94" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_glu_m64_k2048_n6144_ime_rms..omp_par (206,016,235 cycles, 0.20%)</title><rect x="1411.6" y="37" width="3.1" height="15.0" fill="rgb(246,189,45)" rx="2" ry="2" />
+<text  x="1414.58" y="47.5" ></text>
+</g>
+<g >
+<title>worker (582,723,167 cycles, 0.57%)</title><rect x="10.0" y="37" width="9.0" height="15.0" fill="rgb(211,28,6)" rx="2" ry="2" />
+<text  x="13.00" y="47.5" ></text>
+</g>
+<g >
+<title>_mlir_ciface_buddy_spacemit_tcm_pair (7,045,589 cycles, 0.01%)</title><rect x="1253.2" y="53" width="0.1" height="15.0" fill="rgb(232,126,30)" rx="2" ry="2" />
+<text  x="1256.20" y="63.5" ></text>
+</g>
+<g >
+<title>__kmpc_for_static_init_8u (6,939,203 cycles, 0.01%)</title><rect x="54.8" y="37" width="0.1" height="15.0" fill="rgb(240,163,39)" rx="2" ry="2" />
+<text  x="57.83" y="47.5" ></text>
+</g>
+<g >
+<title>k3_attn_m64_h16_kv8_d128_c1024_qkn_ime (5,536,623,201 cycles, 5.39%)</title><rect x="1253.9" y="53" width="85.1" height="15.0" fill="rgb(217,56,13)" rx="2" ry="2" />
+<text  x="1256.90" y="63.5" >k3_attn_m6..</text>
+</g>
+<g >
+<title>__kmpc_barrier (135,406,159 cycles, 0.13%)</title><rect x="843.4" y="37" width="2.0" height="15.0" fill="rgb(214,43,10)" rx="2" ry="2" />
+<text  x="846.36" y="47.5" ></text>
+</g>
+<g >
+<title>k3_attn_ime_pv (21,050,701 cycles, 0.02%)</title><rect x="1569.3" y="37" width="0.4" height="15.0" fill="rgb(245,185,44)" rx="2" ry="2" />
+<text  x="1572.34" y="47.5" ></text>
+</g>
+<g >
+<title>worker (885,601,600 cycles, 0.86%)</title><rect x="226.7" y="37" width="13.6" height="15.0" fill="rgb(211,28,6)" rx="2" ry="2" />
+<text  x="229.67" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.24 (21,096,966 cycles, 0.02%)</title><rect x="1575.2" y="37" width="0.3" height="15.0" fill="rgb(244,179,42)" rx="2" ry="2" />
+<text  x="1578.18" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m1_k2048_n2048_res (31,067,963 cycles, 0.03%)</title><rect x="1025.7" y="37" width="0.4" height="15.0" fill="rgb(242,172,41)" rx="2" ry="2" />
+<text  x="1028.66" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.39 (6,989,255 cycles, 0.01%)</title><rect x="1580.6" y="37" width="0.1" height="15.0" fill="rgb(205,1,0)" rx="2" ry="2" />
+<text  x="1583.58" y="47.5" ></text>
+</g>
+<g >
+<title>logf (21,097,728 cycles, 0.02%)</title><rect x="1336.6" y="37" width="0.3" height="15.0" fill="rgb(224,89,21)" rx="2" ry="2" />
+<text  x="1339.60" y="47.5" ></text>
+</g>
+<g >
+<title>worker (49,065,401 cycles, 0.05%)</title><rect x="1477.4" y="37" width="0.7" height="15.0" fill="rgb(211,28,6)" rx="2" ry="2" />
+<text  x="1480.38" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.64 (14,031,824 cycles, 0.01%)</title><rect x="1586.1" y="37" width="0.2" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="1589.11" y="47.5" ></text>
+</g>
+<g >
+<title>worker (32,195,028 cycles, 0.03%)</title><rect x="1338.5" y="37" width="0.5" height="15.0" fill="rgb(211,28,6)" rx="2" ry="2" />
+<text  x="1341.49" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.37 (7,025,340 cycles, 0.01%)</title><rect x="1580.3" y="37" width="0.1" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="1583.31" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m1_k2048_n2048_res (3,521,893,767 cycles, 3.43%)</title><rect x="1019.0" y="53" width="54.1" height="15.0" fill="rgb(242,172,41)" rx="2" ry="2" />
+<text  x="1022.02" y="63.5" >k3_q4..</text>
+</g>
+<g >
+<title>_mlir_ciface_k3_q4_glu_m64_k2048_n6144_ime_rms__tile (24,574,663 cycles, 0.02%)</title><rect x="1253.4" y="53" width="0.3" height="15.0" fill="rgb(227,103,24)" rx="2" ry="2" />
+<text  x="1256.36" y="63.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.22 (28,031,836 cycles, 0.03%)</title><rect x="1574.5" y="37" width="0.5" height="15.0" fill="rgb(206,9,2)" rx="2" ry="2" />
+<text  x="1577.54" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m64_k6144_n2048_ime (3,656,514,726 cycles, 3.56%)</title><rect x="1509.7" y="53" width="56.2" height="15.0" fill="rgb(214,44,10)" rx="2" ry="2" />
+<text  x="1512.73" y="63.5" >k3_q4..</text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.59 (14,006,639 cycles, 0.01%)</title><rect x="1585.4" y="37" width="0.2" height="15.0" fill="rgb(242,172,41)" rx="2" ry="2" />
+<text  x="1588.35" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.6 (24,674,515 cycles, 0.02%)</title><rect x="1585.6" y="37" width="0.3" height="15.0" fill="rgb(254,226,54)" rx="2" ry="2" />
+<text  x="1588.57" y="47.5" ></text>
+</g>
+<g >
+<title>decode (80,838,274,928 cycles, 78.63%)</title><rect x="10.0" y="69" width="1242.3" height="15.0" fill="rgb(210,23,5)" rx="2" ry="2" />
+<text  x="13.00" y="79.5" >decode</text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.1 (34,998,190 cycles, 0.03%)</title><rect x="1570.2" y="37" width="0.5" height="15.0" fill="rgb(236,144,34)" rx="2" ry="2" />
+<text  x="1573.20" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m1_k2048_n151936_prefill_logits (98,346,641 cycles, 0.10%)</title><rect x="1478.1" y="53" width="1.5" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="1481.14" y="63.5" ></text>
+</g>
+<g >
+<title>_mlir_ciface_forward_decode (6,917,993 cycles, 0.01%)</title><rect x="41.3" y="53" width="0.1" height="15.0" fill="rgb(253,222,53)" rx="2" ry="2" />
+<text  x="44.34" y="63.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.54 (20,996,446 cycles, 0.02%)</title><rect x="1584.4" y="37" width="0.3" height="15.0" fill="rgb(224,90,21)" rx="2" ry="2" />
+<text  x="1587.38" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_multi_m64_k2048_n2048_1024_1024_ime_rms..omp_par (149,509,859 cycles, 0.15%)</title><rect x="1466.8" y="37" width="2.3" height="15.0" fill="rgb(237,151,36)" rx="2" ry="2" />
+<text  x="1469.81" y="47.5" ></text>
+</g>
+<g >
+<title>_mlir_memref_to_llvm_alloc (6,785,005 cycles, 0.01%)</title><rect x="41.7" y="37" width="0.1" height="15.0" fill="rgb(213,38,9)" rx="2" ry="2" />
+<text  x="44.71" y="47.5" ></text>
+</g>
+<g >
+<title>__kmpc_barrier (1,072,065,319 cycles, 1.04%)</title><rect x="1073.1" y="37" width="16.5" height="15.0" fill="rgb(214,43,10)" rx="2" ry="2" />
+<text  x="1076.14" y="47.5" ></text>
+</g>
+<g >
+<title>__kmpc_barrier (280,109,999 cycles, 0.27%)</title><rect x="1509.8" y="37" width="4.3" height="15.0" fill="rgb(214,43,10)" rx="2" ry="2" />
+<text  x="1512.84" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m1_k2048_n151936_rms (11,430,472,902 cycles, 11.12%)</title><rect x="843.4" y="53" width="175.6" height="15.0" fill="rgb(249,205,49)" rx="2" ry="2" />
+<text  x="846.36" y="63.5" >k3_q4_plain_m1_k2048_n..</text>
+</g>
+<g >
+<title>__kmpc_global_thread_num (6,907,221 cycles, 0.01%)</title><rect x="264.9" y="37" width="0.1" height="15.0" fill="rgb(246,189,45)" rx="2" ry="2" />
+<text  x="267.86" y="47.5" ></text>
+</g>
+<g >
+<title>k3_attn_ime_qk (10,553,072 cycles, 0.01%)</title><rect x="1342.9" y="37" width="0.1" height="15.0" fill="rgb(209,22,5)" rx="2" ry="2" />
+<text  x="1345.86" y="47.5" ></text>
+</g>
+<g >
+<title>k3_attn_ime_qk (235,031,245 cycles, 0.23%)</title><rect x="1486.0" y="37" width="3.6" height="15.0" fill="rgb(209,22,5)" rx="2" ry="2" />
+<text  x="1489.03" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.49 (14,052,264 cycles, 0.01%)</title><rect x="1582.7" y="37" width="0.3" height="15.0" fill="rgb(248,201,48)" rx="2" ry="2" />
+<text  x="1585.74" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.36 (28,122,222 cycles, 0.03%)</title><rect x="1579.9" y="37" width="0.4" height="15.0" fill="rgb(224,90,21)" rx="2" ry="2" />
+<text  x="1582.88" y="47.5" ></text>
+</g>
+<g >
+<title>sched_getcpu (45,667,493 cycles, 0.04%)</title><rect x="1566.0" y="37" width="0.7" height="15.0" fill="rgb(211,28,6)" rx="2" ry="2" />
+<text  x="1568.98" y="47.5" ></text>
+</g>
+<g >
+<title>_mlir_ciface_k3_q4_multi_m64_k2048_n2048_1024_1024_ime_rms__tile (7,043,306 cycles, 0.01%)</title><rect x="1253.7" y="53" width="0.1" height="15.0" fill="rgb(219,64,15)" rx="2" ry="2" />
+<text  x="1256.74" y="63.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m64_k6144_n2048_ime..omp_par (519,184,816 cycles, 0.50%)</title><rect x="1550.0" y="37" width="7.9" height="15.0" fill="rgb(225,94,22)" rx="2" ry="2" />
+<text  x="1552.96" y="47.5" ></text>
+</g>
+<g >
+<title>_mlir_ciface_subgraph0_decode (13,775,056 cycles, 0.01%)</title><rect x="41.5" y="37" width="0.2" height="15.0" fill="rgb(227,105,25)" rx="2" ry="2" />
+<text  x="44.50" y="47.5" ></text>
+</g>
+<g >
+<title>k3_attn_m1_h16_kv8_d128_c1024_qkn..omp_par (10,734,365,276 cycles, 10.44%)</title><rect x="60.8" y="37" width="165.0" height="15.0" fill="rgb(244,182,43)" rx="2" ry="2" />
+<text  x="63.81" y="47.5" >k3_attn_m1_h16_kv8_d1..</text>
+</g>
+<g >
+<title>_mlir_memref_to_llvm_alloc (6,785,005 cycles, 0.01%)</title><rect x="41.7" y="53" width="0.1" height="15.0" fill="rgb(213,38,9)" rx="2" ry="2" />
+<text  x="44.71" y="63.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m1_k2048_n2048_res__tile (2,773,925,412 cycles, 2.70%)</title><rect x="1026.8" y="37" width="42.6" height="15.0" fill="rgb(237,148,35)" rx="2" ry="2" />
+<text  x="1029.77" y="47.5" >k3_q..</text>
+</g>
+<g >
+<title>[unknown] (25,022,004 cycles, 0.02%)</title><rect x="1339.0" y="37" width="0.4" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="1341.99" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.41 (21,080,053 cycles, 0.02%)</title><rect x="1581.2" y="37" width="0.3" height="15.0" fill="rgb(250,209,50)" rx="2" ry="2" />
+<text  x="1584.17" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.14 (17,592,601 cycles, 0.02%)</title><rect x="1571.9" y="37" width="0.2" height="15.0" fill="rgb(250,209,50)" rx="2" ry="2" />
+<text  x="1574.87" y="47.5" ></text>
+</g>
+<g >
+<title>_mlir_ciface_buddy_spacemit_tcm_pair (7,045,589 cycles, 0.01%)</title><rect x="1253.2" y="37" width="0.1" height="15.0" fill="rgb(232,126,30)" rx="2" ry="2" />
+<text  x="1256.20" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.43 (14,088,289 cycles, 0.01%)</title><rect x="1581.6" y="37" width="0.2" height="15.0" fill="rgb(237,150,35)" rx="2" ry="2" />
+<text  x="1584.61" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.23 (14,067,446 cycles, 0.01%)</title><rect x="1575.0" y="37" width="0.2" height="15.0" fill="rgb(250,209,50)" rx="2" ry="2" />
+<text  x="1577.97" y="47.5" ></text>
+</g>
+<g >
+<title>__kmpc_barrier (697,281,581 cycles, 0.68%)</title><rect x="44.1" y="37" width="10.7" height="15.0" fill="rgb(214,43,10)" rx="2" ry="2" />
+<text  x="47.11" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.44 (7,015,624 cycles, 0.01%)</title><rect x="1581.8" y="37" width="0.1" height="15.0" fill="rgb(231,120,28)" rx="2" ry="2" />
+<text  x="1584.82" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.10 (17,523,916 cycles, 0.02%)</title><rect x="1570.7" y="37" width="0.3" height="15.0" fill="rgb(226,98,23)" rx="2" ry="2" />
+<text  x="1573.74" y="47.5" ></text>
+</g>
+<g >
+<title>[none] ([none]) (952,996,652 cycles, 0.93%)</title><rect x="19.0" y="53" width="14.6" height="15.0" fill="rgb(224,91,21)" rx="2" ry="2" />
+<text  x="21.95" y="63.5" ></text>
+</g>
+<g >
+<title>expf (296,102,127 cycles, 0.29%)</title><rect x="55.2" y="37" width="4.6" height="15.0" fill="rgb(253,223,53)" rx="2" ry="2" />
+<text  x="58.20" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.28 (14,045,411 cycles, 0.01%)</title><rect x="1576.5" y="37" width="0.3" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="1579.54" y="47.5" ></text>
+</g>
+<g >
+<title>__kmpc_barrier (187,666,507 cycles, 0.18%)</title><rect x="1438.1" y="37" width="2.9" height="15.0" fill="rgb(214,43,10)" rx="2" ry="2" />
+<text  x="1441.07" y="47.5" ></text>
+</g>
+<g >
+<title>pthread_mutex_lock (10,243,266 cycles, 0.01%)</title><rect x="1250.7" y="37" width="0.1" height="15.0" fill="rgb(247,196,46)" rx="2" ry="2" />
+<text  x="1253.68" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.27 (24,481,317 cycles, 0.02%)</title><rect x="1576.2" y="37" width="0.3" height="15.0" fill="rgb(224,90,21)" rx="2" ry="2" />
+<text  x="1579.16" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.34 (35,110,441 cycles, 0.03%)</title><rect x="1578.8" y="37" width="0.5" height="15.0" fill="rgb(237,150,35)" rx="2" ry="2" />
+<text  x="1581.80" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_glu_m1_k2048_n6144_rms..omp_par (55,509,560 cycles, 0.05%)</title><rect x="266.1" y="37" width="0.8" height="15.0" fill="rgb(212,36,8)" rx="2" ry="2" />
+<text  x="269.08" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_plain_m1_k6144_n2048_res__tile (9,612,014,986 cycles, 9.35%)</title><rect x="1091.5" y="37" width="147.7" height="15.0" fill="rgb(230,119,28)" rx="2" ry="2" />
+<text  x="1094.52" y="47.5" >k3_q4_plain_m1_k61..</text>
+</g>
+<g >
+<title>worker (243,409,337 cycles, 0.24%)</title><rect x="1069.4" y="37" width="3.7" height="15.0" fill="rgb(211,28,6)" rx="2" ry="2" />
+<text  x="1072.40" y="47.5" ></text>
+</g>
+<g >
+<title>free (31,514,437 cycles, 0.03%)</title><rect x="43.6" y="37" width="0.5" height="15.0" fill="rgb(213,38,9)" rx="2" ry="2" />
+<text  x="46.57" y="47.5" ></text>
+</g>
+<g >
+<title>k3_q4_glu_m64_k2048_n6144_ime_rms (6,440,695,760 cycles, 6.26%)</title><rect x="1339.0" y="53" width="99.0" height="15.0" fill="rgb(235,139,33)" rx="2" ry="2" />
+<text  x="1341.99" y="63.5" >k3_q4_glu_m..</text>
+</g>
+<g >
+<title>[unknown] (27,711,106 cycles, 0.03%)</title><rect x="38.1" y="37" width="0.4" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="41.07" y="47.5" ></text>
+</g>
+<g >
+<title>k3_attn_m1_h16_kv8_d128_c1024_qkn (12,765,157,275 cycles, 12.42%)</title><rect x="44.1" y="53" width="196.2" height="15.0" fill="rgb(234,133,31)" rx="2" ry="2" />
+<text  x="47.11" y="63.5" >k3_attn_m1_h16_kv8_d128_c..</text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.25 (31,857,276 cycles, 0.03%)</title><rect x="1575.5" y="37" width="0.5" height="15.0" fill="rgb(237,150,35)" rx="2" ry="2" />
+<text  x="1578.51" y="47.5" ></text>
+</g>
+<g >
+<title>k3_attn_m64_h16_kv8_d128_c1024_qkn_ime..omp_par.5 (2,176,568,539 cycles, 2.12%)</title><rect x="1288.8" y="37" width="33.5" height="15.0" fill="rgb(238,154,36)" rx="2" ry="2" />
+<text  x="1291.83" y="47.5" >k3..</text>
+</g>
+<g >
+<title>[unknown] (14,070,481 cycles, 0.01%)</title><rect x="1252.5" y="53" width="0.2" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="1255.50" y="63.5" ></text>
+</g>
+<g >
+<title>_mlir_memref_to_llvm_alloc (10,528,939 cycles, 0.01%)</title><rect x="1257.0" y="37" width="0.2" height="15.0" fill="rgb(213,38,9)" rx="2" ry="2" />
+<text  x="1260.02" y="47.5" ></text>
+</g>
+<g >
+<title>subgraph0_prefill..omp_par.7 (17,610,401 cycles, 0.02%)</title><rect x="1586.3" y="37" width="0.3" height="15.0" fill="rgb(247,196,46)" rx="2" ry="2" />
+<text  x="1589.32" y="47.5" ></text>
+</g>
+<g >
+<title>[unknown] (7,019,120 cycles, 0.01%)</title><rect x="1509.7" y="37" width="0.1" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="1512.73" y="47.5" ></text>
+</g>
+<g >
+<title>buddy::Text&lt;unsigned long, 2ul&gt;::~Text() (52,224,859 cycles, 0.05%)</title><rect x="42.3" y="37" width="0.8" height="15.0" fill="rgb(211,27,6)" rx="2" ry="2" />
+<text  x="45.34" y="47.5" ></text>
+</g>
+</g>
+</svg>
