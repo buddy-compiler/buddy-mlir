@@ -601,12 +601,14 @@ def compile_graphs(model, config: dict):
         data_decode = {"input_ids": torch.zeros((1, 1), dtype=torch.int64)}
         cache_position = decode_trace_position(max_token_len)
 
-        graphs_prefill = prefill_compiler.importer(
-            model,
-            input_ids=data_prefill["input_ids"],
-            use_cache=True,
-            cache_implementation="static",
-        )
+        # Decode warms its own cache and never uses the prefill output.
+        with torch._subclasses.FakeTensorMode(allow_non_fake_inputs=True):
+            graphs_prefill = prefill_compiler.importer(
+                model,
+                input_ids=data_prefill["input_ids"],
+                use_cache=True,
+                cache_implementation="static",
+            )
 
         past_kv_decode = _warmed_static_cache(model, max_token_len)
 
