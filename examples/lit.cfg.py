@@ -36,6 +36,11 @@ config.name = "BUDDY-EXAMPLES"
 
 config.test_format = lit.formats.ShTest(execute_external=False)
 
+# The CMake option as a bool: the string "OFF" is true in Python.
+config.buddy_mlir_enable_python_packages = lit.util.pythonize_bool(
+    config.buddy_mlir_enable_python_packages
+)
+
 # suffixes: A list of file extensions to treat as test files.
 config.suffixes = [".mlir"]
 if config.buddy_mlir_enable_python_packages:
