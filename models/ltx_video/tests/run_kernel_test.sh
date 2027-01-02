@@ -16,7 +16,7 @@ build() {
   local name="$1" threads="$2" gen=() llc=(); shift 2
   while [ "$1" != -- ]; do gen+=("$1"); shift; done; shift
   while [ "$1" != -- ]; do llc+=("$1"); shift; done; shift
-  python3 "$H/gen_kernel_test.py" "$S/$name.mlir" "${gen[@]}"
+  PYTHONPATH="$B/python_packages" "${PYTHON:-python3}" "$H/gen_kernel_test.py" "$S/$name.mlir" "${gen[@]}"
   bash "$H/../codegen/lower_kernels.sh" "$B/bin/buddy-opt" "$L" "$S/$name.mlir" "$S/$name.ll" "$threads"
   "$L/llc" -mtriple=riscv64 -target-abi=lp64d -mattr=+m,+a,+f,+d,+c,+v "${llc[@]}" \
     -O3 -filetype=obj -relocation-model=pic "$S/$name.ll" -o "$S/$name.o"
