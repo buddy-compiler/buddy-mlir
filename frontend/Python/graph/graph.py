@@ -984,13 +984,14 @@ class GraphImporter:
                     self._import_op(node)
 
             @func.FuncOp.from_py_func(*arguments, name=self._func_name)
-            def generated_func(*args):
+            def generated_func(*args, func_op):
                 args_list = list(args)
-                func_op = self._module.body.operations[0]
+                block = func_op.entry_block if self._verbose else None
                 for node in self._body:
                     if node in extern_func:
                         continue
-                    old_ops = [op for op in func_op.body.blocks[0].operations]
+                    if block is not None:
+                        old_ops = [op for op in block.operations]
                     if isinstance(node, OutputOp):
                         output_node_args = node.args
                         returns = [
@@ -1007,8 +1008,8 @@ class GraphImporter:
                         self._symbol_table[(str(node.name), 0)] = value
                     else:
                         self._import_op(node)
-                    new_ops = [op for op in func_op.body.blocks[0].operations]
-                    if self._verbose:
+                    if block is not None:
+                        new_ops = [op for op in block.operations]
                         self._print_verbose_node(node, old_ops, new_ops)
 
                 return self._symbol_table.get(("output", 0))
