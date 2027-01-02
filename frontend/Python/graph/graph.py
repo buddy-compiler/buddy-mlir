@@ -100,6 +100,175 @@ def make_output_memref_descriptor(ranks, dtypes):
     return OutputDescriptor
 
 
+_READONLY_MEMREF_OPS = frozenset(
+    {
+        "affine.load",
+        "memref.dim",
+        "memref.load",
+        "memref.rank",
+        "vector.gather",
+        "vector.load",
+        "vector.maskedload",
+        "vector.transfer_read",
+    }
+)
+
+_MEMREF_VIEW_OPS = frozenset(
+    {
+        "memref.cast",
+        "memref.collapse_shape",
+        "memref.expand_shape",
+        "memref.extract_strided_metadata",
+        "memref.memory_space_cast",
+        "memref.reinterpret_cast",
+        "memref.reshape",
+        "memref.subview",
+        "memref.transpose",
+    }
+)
+
+
+def _is_readonly_memref_arg(arg) -> bool:
+    """Return whether a bufferized entry argument is only read and unreturned."""
+    if not isinstance(arg.type, ir.MemRefType):
+        return False
+    worklist = [arg]
+    seen = [arg]
+    while worklist:
+        current = worklist.pop()
+        for use in current.uses:
+            op = getattr(use.owner, "operation", use.owner)
+            idx = use.operand_number
+            name = op.name
+            if name in _READONLY_MEMREF_OPS:
+                continue
+            if name == "memref.copy":
+                if idx != 0:
+                    return False
+                continue
+            if name in _MEMREF_VIEW_OPS:
+                for res in op.results:
+                    if isinstance(res.type, ir.MemRefType) and not any(
+                        res == item for item in seen
+                    ):
+                        seen.append(res)
+                        worklist.append(res)
+                continue
+            if name.startswith("linalg.") and name != "linalg.yield":
+                if "operandSegmentSizes" in op.attributes:
+                    seg = ir.DenseI32ArrayAttr(
+                        op.attributes["operandSegmentSizes"]
+                    )
+                    if (
+                        len(seg) == 2
+                        and int(seg[0]) + int(seg[1]) == len(op.operands)
+                        and idx < int(seg[0])
+                    ):
+                        continue
+                elif name in (
+                    "linalg.broadcast",
+                    "linalg.copy",
+                    "linalg.softmax",
+                    "linalg.transpose",
+                ):
+                    if idx == 0:
+                        continue
+                elif name == "linalg.reduce":
+                    if idx < len(op.operands) // 2:
+                        continue
+            return False
+    return True
+
+
+def _analyze_readonly_inputs(module_op, func_name: str):
+    """Identify entry memref arguments that are never written or returned."""
+    for region in module_op.regions:
+        for block in region.blocks:
+            for child in block.operations:
+                op = child.operation
+                if op.name != "func.func" or "sym_name" not in op.attributes:
+                    continue
+                name = ir.StringAttr(op.attributes["sym_name"]).value
+                if name != func_name:
+                    continue
+                if not op.regions or not len(op.regions[0].blocks):
+                    return None
+                entry = op.regions[0].blocks[0]
+                return tuple(
+                    _is_readonly_memref_arg(arg) for arg in entry.arguments
+                )
+    return None
+
+
+def _is_heap_or_arg_return_memref(val, entry_args) -> bool:
+    """Return True if a returned MemRef roots at memref.alloc or an entry arg."""
+    cur = val
+    seen = [cur]
+    while True:
+        if not isinstance(cur.type, ir.MemRefType):
+            return False
+        if ir.MemRefType(cur.type).memory_space is not None:
+            return False
+        down = cur.maybe_downcast()
+        if isinstance(down, ir.BlockArgument):
+            return any(cur == arg for arg in entry_args)
+        if not isinstance(down, ir.OpResult):
+            return False
+        owner = getattr(down.owner, "operation", down.owner)
+        if owner.name in ("memref.alloc", "bufferization.clone"):
+            return True
+        if owner.name in _MEMREF_VIEW_OPS and len(owner.operands) >= 1:
+            nxt = owner.operands[0]
+            if any(nxt == item for item in seen):
+                return False
+            seen.append(nxt)
+            cur = nxt
+            continue
+        return False
+
+
+def _analyze_non_global_outputs(module_op, func_name: str) -> bool:
+    """Return True when every MemRef returned by func_name is heap or input."""
+    for region in module_op.regions:
+        for block in region.blocks:
+            for child in block.operations:
+                op = child.operation
+                if op.name != "func.func" or "sym_name" not in op.attributes:
+                    continue
+                name = ir.StringAttr(op.attributes["sym_name"]).value
+                if name != func_name:
+                    continue
+                if not op.regions or not len(op.regions[0].blocks):
+                    return False
+                entry = op.regions[0].blocks[0]
+                entry_args = list(entry.arguments)
+                found_return = False
+                regions = [op.regions[0]]
+                while regions:
+                    reg = regions.pop()
+                    for blk in reg.blocks:
+                        for inner in blk.operations:
+                            inner_op = inner.operation
+                            if inner_op.name == "func.func":
+                                continue
+                            if inner_op.name == "func.return":
+                                found_return = True
+                                for operand in inner_op.operands:
+                                    if isinstance(
+                                        operand.type, ir.UnrankedMemRefType
+                                    ):
+                                        return False
+                                    if isinstance(
+                                        operand.type, ir.MemRefType
+                                    ) and not _is_heap_or_arg_return_memref(
+                                        operand, entry_args
+                                    ):
+                                        return False
+                            regions.extend(inner_op.regions)
+                return found_return
+    return False
+
+
 class NodeType(Enum):
     FakeNode = auto()
     InputNode = auto()
@@ -180,6 +349,8 @@ class Graph:
         self._ctx = ir.Context()
         self._output_memref = None
         self._output_descriptor = None
+        self._readonly_inputs: tuple[bool, ...] | None = None
+        self._non_global_outputs: bool | None = None
         self.execution_engine = None
         self.op_groups: dict[str, list[Op]] = {}
         self.group_map_device: dict[str, DeviceType] = {}
@@ -772,6 +943,14 @@ class Graph:
             pm.add("func.func(eliminate-memref-copy)")
             pm.add("func.func(assume-tight-memref-layout)")
             pm.add("func.func(staticize-memref-layout)")
+            pm.run(self._imported_module.operation)
+            self._readonly_inputs = _analyze_readonly_inputs(
+                self._imported_module.operation, self._func_name
+            )
+            self._non_global_outputs = _analyze_non_global_outputs(
+                self._imported_module.operation, self._func_name
+            )
+            pm = PassManager("builtin.module")
             pm.add("matmul-vectorization")
             pm.add("convert-linalg-to-affine-loops")
             pm.add("convert-vector-to-scf")
